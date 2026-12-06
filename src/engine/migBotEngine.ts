@@ -1,0 +1,3591 @@
+import type {
+  BotConnectionStatus,
+  BotPublicState,
+  BotRole,
+  DuelKickSettings,
+  DuelRunStatus,
+  DuelStats,
+  EngineSnapshot,
+  FlatRunStatus,
+  KickCountdownState,
+  ProtocolLogEntry,
+  RoomParticipant,
+  RoomTextEvent,
+  TargetOrder,
+  TrackedJob,
+  WalletInfo,
+} from "../types";
+
+export const SOCKET_OPEN = 1;
+export const SOCKET_CLOSED = 3;
+
+export interface EngineSocket {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  terminate?: () => void;
+  removeAllListeners?: () => void;
+  on(event: "open", listener: () => void): void;
+  on(event: "message", listener: (data: string | { toString(): string }) => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+  on(event: "close", listener: (code: number, reason?: { toString(): string }) => void): void;
+}
+
+export type SocketFactory = (url: string) => EngineSocket;
+
+const MIG33_WS_URL = 'wss://developer.mig33.id/developer/ws';
+const PING_INTERVAL_MS = 25_000;
+const WALLET_RATE_LIMIT_MAX = 10;
+const WALLET_RATE_LIMIT_WINDOW_MS = 1000;
+const KICK_RATE_LIMIT_WINDOW_MS = 500;
+const KICK_RATE_LIMIT_MAX_SAFE = 49; // Menyentuh 50/500ms menyebabkan socket suspend; batas aman <= 49
+const KICK_RATE_LIMIT_GUARD_BASE_MS = 20; // Buffer presisi timer & jitter jaringan agar server tidak melihat 50/500ms
+const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
+const MAX_LOGS = 60;
+const MAX_JOBS = 30;
+const MAX_ROOM_EVENTS = 25;
+
+interface InternalBotSession {
+  id: string;
+  slotIndex: number | null;
+  role: BotRole;
+  username: string;
+  password: string;
+  status: BotConnectionStatus;
+  developerId: string | null;
+  permissions: string[];
+  wallet: WalletInfo | null;
+  expiresAt: string | null;
+  joinedRooms: Set<string>;
+  manualLeaveRooms: Set<string>;
+  lastError: string | null;
+  lastPingAt: string | null;
+  lastPongAt: string | null;
+  lastPingSentMs: number | null;
+  lastPingSentPerfMs: number | null;
+  latencyMs: number | null;
+  autoRejoin: boolean;
+  votesSent: number;
+  jobsCompleted: number;
+  jobsFailed: number;
+  connectedAt: string | null;
+  socket: EngineSocket | null;
+  pingTimer: ReturnType<typeof setInterval> | null;
+  walletRequestTimestamps: number[];
+  kickTimestamps: number[];
+  manualDisconnect: boolean;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function getPerfNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface BgTimerWorkerState {
+  worker: Worker;
+  nextId: number;
+  callbacks: Map<number, () => void>;
+}
+
+let bgTimerWorkerState: BgTimerWorkerState | null | undefined;
+
+function getBgTimerWorker(): BgTimerWorkerState | null {
+  if (bgTimerWorkerState !== undefined) return bgTimerWorkerState;
+  try {
+    if (
+      typeof Worker === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      bgTimerWorkerState = null;
+      return null;
+    }
+    const code = [
+      'const t = new Map();',
+      'self.onmessage = function(e) {',
+      '  const d = e.data;',
+      '  if (!d) return;',
+      '  if (d.op === "set") {',
+      '    const id = d.id;',
+      '    const h = setTimeout(function() { t.delete(id); self.postMessage(id); }, d.ms);',
+      '    t.set(id, h);',
+      '  } else if (d.op === "clear") {',
+      '    const h = t.get(d.id);',
+      '    if (h !== undefined) { clearTimeout(h); t.delete(d.id); }',
+      '  }',
+      '};',
+    ].join('\n');
+    const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    const worker = new Worker(blobUrl);
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // ignore
+    }
+    const callbacks = new Map<number, () => void>();
+    worker.onmessage = (ev: MessageEvent<number>) => {
+      const id = ev.data;
+      const cb = callbacks.get(id);
+      if (cb) {
+        callbacks.delete(id);
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    worker.onerror = () => {
+      bgTimerWorkerState = null;
+    };
+    bgTimerWorkerState = { worker, nextId: 1, callbacks };
+    return bgTimerWorkerState;
+  } catch {
+    bgTimerWorkerState = null;
+    return null;
+  }
+}
+
+function scheduleBgSafeTimeout(cb: () => void, delayMs: number): () => void {
+  const safeMs = Math.max(1, Math.ceil(delayMs));
+  const workerState = getBgTimerWorker();
+  if (workerState) {
+    try {
+      const id = workerState.nextId++;
+      workerState.callbacks.set(id, cb);
+      workerState.worker.postMessage({ op: 'set', id, ms: safeMs });
+      return () => {
+        if (workerState.callbacks.delete(id)) {
+          try {
+            workerState.worker.postMessage({ op: 'clear', id });
+          } catch {
+            // ignore
+          }
+        }
+      };
+    } catch {
+      // fall back to standard setTimeout
+    }
+  }
+  const timer = setTimeout(cb, safeMs);
+  return () => clearTimeout(timer);
+}
+
+function parseServerTimestampMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw > 1e9 && raw < 1e12) return Math.round(raw * 1000);
+    if (raw >= 1e12 && raw < 1e15) return Math.round(raw);
+    return null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num)) {
+        if (num > 1e9 && num < 1e12) return Math.round(num * 1000);
+        if (num >= 1e12 && num < 1e15) return Math.round(num);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function extractFrameServerTimeMs(...objs: Array<Record<string, unknown> | undefined>): number | null {
+  const keys = [
+    'server_time',
+    'serverTime',
+    'now',
+    'sent_at',
+    'sentAt',
+    'time',
+    'timestamp',
+  ];
+  for (const obj of objs) {
+    if (!obj) continue;
+    for (const key of keys) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        const parsed = parseServerTimestampMs(obj[key]);
+        if (parsed !== null && parsed >= 1_577_836_800_000) {
+          return parsed;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function redactSensitive(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object') {
+    return payload;
+  }
+  if (Array.isArray(payload)) {
+    return payload.map(redactSensitive);
+  }
+  const clone: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
+  if (typeof clone.password === 'string') {
+    clone.password = '********';
+  }
+  if (typeof clone.pin === 'string') {
+    clone.pin = '******';
+  }
+  return clone;
+}
+
+function extractWallet(obj: unknown): WalletInfo | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  const nested = rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : null;
+  const w = (rec.wallet ?? nested?.wallet) as Record<string, unknown> | undefined;
+  if (!w || typeof w !== 'object') return null;
+  if (typeof w.balance_milli_cr === 'number' && typeof w.balance_cr === 'string') {
+    return {
+      balance_milli_cr: w.balance_milli_cr,
+      balance_cr: w.balance_cr,
+      label: typeof w.label === 'string' ? w.label : `${w.balance_cr} CR`,
+    };
+  }
+  return null;
+}
+
+function extractParticipants(data: unknown): RoomParticipant[] {
+  if (!data || typeof data !== 'object') return [];
+  const rec = data as Record<string, unknown>;
+  const candidates =
+    rec.participants ??
+    rec.users ??
+    rec.members ??
+    rec.roster ??
+    rec.items ??
+    (Array.isArray(data) ? data : null);
+
+  if (!Array.isArray(candidates)) return [];
+
+  const result: RoomParticipant[] = [];
+  for (const item of candidates) {
+    if (typeof item === 'string') {
+      result.push({ username: item });
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      const uname =
+        (typeof obj.username === 'string' && obj.username) ||
+        (typeof obj.user === 'string' && obj.user) ||
+        (typeof obj.nick === 'string' && obj.nick) ||
+        (typeof obj.name === 'string' && obj.name) ||
+        '';
+      if (uname) {
+        const rolesArr = Array.isArray(obj.roles) ? obj.roles : [];
+        const roleStr =
+          (typeof obj.room_member_role === 'string' && obj.room_member_role) ||
+          (typeof obj.role === 'string' && obj.role) ||
+          (typeof rolesArr[0] === 'string' ? (rolesArr[0] as string) : undefined);
+        result.push({
+          username: uname,
+          role: roleStr,
+          level: typeof obj.level === 'number' ? obj.level : undefined,
+          presence: typeof obj.presence === 'string' ? obj.presence : undefined,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+function orderTargets(list: string[], order: TargetOrder): string[] {
+  const arr = [...list];
+  if (order === 'ascending') {
+    return arr.sort((a, b) => a.localeCompare(b));
+  }
+  if (order === 'descending') {
+    return arr.sort((a, b) => b.localeCompare(a));
+  }
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function parseKickStateDurationMs(text: string): number | null {
+  if (!text) return null;
+  const minSec = /(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|menit)\s*(?:,?\s*(?:and\s*)?)?(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|detik)\b/i.exec(
+    text
+  );
+  if (minSec) {
+    const ms = Math.round((Number(minSec[1]) * 60 + Number(minSec[2])) * 1000);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const msMatch = /(\d+(?:\.\d+)?)\s*ms\b/i.exec(text);
+  if (msMatch) {
+    const ms = Math.round(Number(msMatch[1]));
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const clockMatch = /\b(\d{1,2}):([0-5]\d)\b/.exec(text);
+  if (clockMatch) {
+    const ms = (Number(clockMatch[1]) * 60 + Number(clockMatch[2])) * 1000;
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const secMatch = /(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|detik)\b/i.exec(text);
+  if (secMatch) {
+    const ms = Math.round(Number(secMatch[1]) * 1000);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const minMatch = /(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|menit)\b/i.exec(text);
+  if (minMatch) {
+    const ms = Math.round(Number(minMatch[1]) * 60_000);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+export class MigBotEngine {
+  private socketFactory: SocketFactory;
+  private snapshotListeners = new Set<(snapshot: EngineSnapshot) => void>();
+
+  constructor(socketFactory: SocketFactory) {
+    this.socketFactory = socketFactory;
+  }
+  private bots = new Map<string, InternalBotSession>();
+  private bankBot: InternalBotSession | null = null;
+  private jobs = new Map<string, TrackedJob>();
+  private jobOrder: string[] = [];
+  private logs: ProtocolLogEntry[] = [];
+  private roomEvents: RoomTextEvent[] = [];
+  private participantsByRoom = new Map<
+    string,
+    { room: string; participants: RoomParticipant[]; updatedAt: string; queriedBy: string }
+  >();
+
+  private duelConfig: DuelKickSettings = {
+    arenaRoom: '',
+    autoListMs: 60_000,
+    autoListEnabled: false,
+    timerKickAllMs: 100,
+    kickLimit: KICK_RATE_LIMIT_MAX_SAFE,
+    delaySocketMs: 10,
+    delayTargetMs: 10,
+    loopCount: 50,
+    targetOrder: 'ascending',
+    autoRejoin: true,
+    targets: [],
+    whitelist: [],
+  };
+  private kickedTargets = new Map<string, string>();
+
+  private duelRun: DuelRunStatus = {
+    running: false,
+    sent: 0,
+    limit: KICK_RATE_LIMIT_MAX_SAFE,
+    currentLoop: 0,
+    totalLoops: 0,
+    startedAt: null,
+  };
+  private cancelKickRun = false;
+
+  private duelStats: DuelStats = {
+    totalVotesSent: 0,
+    jobsSucceeded: 0,
+    jobsFailed: 0,
+    targetsKickedObserved: 0,
+    squadRejoins: 0,
+  };
+
+  private kickCountdown: KickCountdownState = {
+    active: false,
+    room: '',
+    durationMs: 0,
+    startedAtMs: 0,
+    endsAtMs: 0,
+    remainingMs: null,
+    statusMessage: '',
+    kickTriggered: false,
+    serverSynced: false,
+    serverClockOffsetMs: 0,
+    accumulatedDelayMs: 0,
+    checkedDelayCheckpoints: [],
+    snapshotSentAtMs: 0,
+  };
+  private countdownKickCleanup: (() => void) | null = null;
+  private countdownEndCleanup: (() => void) | null = null;
+  private countdownCheckpointCleanups = new Set<() => void>();
+  private completedCountdownCheckpoints = new Set<number>();
+  private countdownInitialRemainingMs = 0;
+  private pendingCountdownCheckpoint: {
+    checkpointMs: number;
+    checkpointSec: number;
+    botId: string;
+    sentAtPerfMs: number;
+    prevOffsetMs: number | null;
+    prevOneWayMs: number;
+    wallDriftBeforePingMs: number;
+    cleanupTimer: (() => void) | null;
+  } | null = null;
+  private countdownEndsAtPerfMs = 0;
+  private countdownAnchorPerfMs = 0;
+  private countdownAnchorWallMs = 0;
+  private countdownAccumulatedDelayMs = 0;
+  private countdownKickToken = 0;
+  private lastTriggeredCountdownEndsAtMs = 0;
+  private kickCountdownHasExplicitMs = false;
+  private serverClockOffsetMs: number | null = null;
+  private minObservedRttMs: number | null = null;
+
+  private flatRun: FlatRunStatus = {
+    running: false,
+    mode: 'idle',
+    progress: 0,
+    total: 0,
+    totalSent: 0,
+    succeeded: 0,
+    failed: 0,
+    rows: [],
+  };
+
+  private pendingFlatResults: Array<{
+    botId: string;
+    senderBotId: string;
+    createdAt: number;
+  }> = [];
+
+  private pendingKickMeta = new Map<
+    string,
+    Array<{ botId: string; room: string; targetUsername: string; createdAt: number }>
+  >();
+  private pendingMsgMeta = new Map<
+    string,
+    Array<{ botId: string; room: string; message: string; createdAt: number }>
+  >();
+  private autoListTimer: ReturnType<typeof setInterval> | null = null;
+  private recentTargetsKickedCheck = new Map<string, number>();
+  private pendingAutoTargetRooms = new Set<string>();
+  private kickRunToken = 0;
+  private activeKickSleepCleanups = new Set<() => void>();
+  private jobPollTimers = new Set<ReturnType<typeof setTimeout>>();
+  private clients = new Set<EngineSocket>();
+  private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  public subscribeSnapshot(listener: (snapshot: EngineSnapshot) => void): () => void {
+    this.snapshotListeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.snapshotListeners.delete(listener);
+    };
+  }
+
+  public registerUiClient(ws: EngineSocket): void {
+    this.clients.add(ws);
+    this.sendSnapshotToClient(ws);
+    ws.on('close', () => {
+      this.clients.delete(ws);
+    });
+  }
+
+  private sendSnapshotToClient(ws: EngineSocket): void {
+    if (ws.readyState === SOCKET_OPEN) {
+      ws.send(JSON.stringify({ type: 'snapshot', data: this.getSnapshot() }));
+    }
+  }
+
+  private broadcastNow(): void {
+    if (this.broadcastTimer) {
+      clearTimeout(this.broadcastTimer);
+      this.broadcastTimer = null;
+    }
+    const snap = this.getSnapshot();
+    for (const listener of this.snapshotListeners) {
+      try { listener(snap); } catch {}
+    }
+    const payload = JSON.stringify({ type: 'snapshot', data: snap });
+    for (const client of this.clients) {
+      if (client.readyState === SOCKET_OPEN) {
+        client.send(payload);
+      }
+    }
+  }
+
+  private scheduleBroadcast(): void {
+    if (this.broadcastTimer) return;
+    this.broadcastTimer = setTimeout(() => {
+      this.broadcastNow();
+    }, 120);
+  }
+
+  private toPublicBot(b: InternalBotSession): BotPublicState {
+    return {
+      id: b.id,
+      slotIndex: b.slotIndex,
+      role: b.role,
+      username: b.username,
+      status: b.status,
+      developerId: b.developerId,
+      permissions: [...b.permissions],
+      wallet: b.wallet,
+      expiresAt: b.expiresAt,
+      joinedRooms: Array.from(b.joinedRooms),
+      lastError: b.lastError,
+      lastPingAt: b.lastPingAt,
+      lastPongAt: b.lastPongAt,
+      latencyMs: b.latencyMs,
+      autoRejoin: b.autoRejoin,
+      votesSent: b.votesSent,
+      jobsCompleted: b.jobsCompleted,
+      jobsFailed: b.jobsFailed,
+      connectedAt: b.connectedAt,
+    };
+  }
+
+  private addLog(
+    direction: 'send' | 'recv' | 'system',
+    bot: InternalBotSession | { id: string; username: string },
+    frameType: string,
+    payload: unknown
+  ): void {
+    let compactPayload = payload;
+    if (
+      (frameType === 'room.participants' || frameType === 'room.participants.result') &&
+      payload &&
+      typeof payload === 'object'
+    ) {
+      const rec = payload as Record<string, unknown>;
+      const dataObj = (rec.data && typeof rec.data === 'object' ? rec.data : rec) as Record<string, unknown>;
+      const list = extractParticipants(dataObj);
+      compactPayload = {
+        type: frameType,
+        room: dataObj.room ?? rec.room ?? '',
+        count: list.length,
+      };
+    }
+
+    const entry: ProtocolLogEntry = {
+      id: crypto.randomUUID(),
+      timestamp: nowIso(),
+      direction,
+      botId: bot.id,
+      botUsername: bot.username,
+      frameType,
+      payload: redactSensitive(compactPayload),
+    };
+    this.logs.unshift(entry);
+    if (this.logs.length > MAX_LOGS) {
+      this.logs.length = MAX_LOGS;
+    }
+    this.scheduleBroadcast();
+  }
+
+  public getSnapshot(): EngineSnapshot {
+    const bots = Array.from(this.bots.values())
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999))
+      .map((b) => this.toPublicBot(b));
+
+    const participantsObj: EngineSnapshot['participantsByRoom'] = {};
+    for (const [k, v] of this.participantsByRoom.entries()) {
+      participantsObj[k] = v;
+    }
+
+    const jobsList: TrackedJob[] = [];
+    for (const jid of this.jobOrder) {
+      const job = this.jobs.get(jid);
+      if (job) jobsList.push(job);
+    }
+
+    return {
+      bots,
+      bankBot: this.bankBot ? this.toPublicBot(this.bankBot) : null,
+      duelConfig: {
+        ...this.duelConfig,
+        targets: [...this.duelConfig.targets],
+        whitelist: [...this.duelConfig.whitelist],
+      },
+      duelRun: { ...this.duelRun },
+      duelStats: { ...this.duelStats },
+      kickedTargets: Array.from(this.kickedTargets.values()),
+      kickCountdown: {
+        ...this.kickCountdown,
+        remainingMs: this.kickCountdown.active
+          ? this.getEffectiveCountdownRemainingMs()
+          : this.kickCountdown.remainingMs,
+        serverSynced: this.serverClockOffsetMs !== null || Boolean(this.kickCountdown.serverSynced),
+        serverClockOffsetMs: this.serverClockOffsetMs ?? 0,
+        accumulatedDelayMs: this.countdownAccumulatedDelayMs,
+        checkedDelayCheckpoints: Array.from(this.completedCountdownCheckpoints)
+          .map((ms) => Math.round(ms / 1000))
+          .sort((a, b) => b - a),
+        snapshotSentAtMs: Date.now(),
+      },
+      flatRun: {
+        ...this.flatRun,
+        rows: [...this.flatRun.rows],
+      },
+      participantsByRoom: participantsObj,
+      roomEvents: [...this.roomEvents],
+      jobs: jobsList,
+      logs: [...this.logs],
+    };
+  }
+
+  private createInternalBot(
+    username: string,
+    password: string,
+    role: BotRole,
+    slotIndex: number | null
+  ): InternalBotSession {
+    return {
+      id: crypto.randomUUID(),
+      slotIndex,
+      role,
+      username: username.trim(),
+      password,
+      status: 'disconnected',
+      developerId: null,
+      permissions: [],
+      wallet: null,
+      expiresAt: null,
+      joinedRooms: new Set<string>(),
+      manualLeaveRooms: new Set<string>(),
+      lastError: null,
+      lastPingAt: null,
+      lastPongAt: null,
+      lastPingSentMs: null,
+      lastPingSentPerfMs: null,
+      latencyMs: null,
+      autoRejoin: this.duelConfig.autoRejoin,
+      votesSent: 0,
+      jobsCompleted: 0,
+      jobsFailed: 0,
+      connectedAt: null,
+      socket: null,
+      pingTimer: null,
+      walletRequestTimestamps: [],
+      kickTimestamps: [],
+      manualDisconnect: false,
+    };
+  }
+
+  public syncTroopSlotsAndLogin(
+    slots: Array<{ slotIndex: number; username: string; password: string }>,
+    connectNow = true
+  ): BotPublicState[] {
+    const incomingSlotSet = new Set<number>();
+    const activeResults: BotPublicState[] = [];
+
+    for (const s of slots.slice(0, 10)) {
+      const u = s.username.trim();
+      const p = s.password;
+      if (!u || !p) continue;
+      incomingSlotSet.add(s.slotIndex);
+
+      let existing = Array.from(this.bots.values()).find((b) => b.slotIndex === s.slotIndex);
+      if (!existing) {
+        existing = Array.from(this.bots.values()).find(
+          (b) => b.username.toLowerCase() === u.toLowerCase()
+        );
+      }
+
+      if (existing) {
+        const userChanged = existing.username.toLowerCase() !== u.toLowerCase();
+        existing.slotIndex = s.slotIndex;
+        existing.username = u;
+        existing.password = p;
+        if (userChanged && existing.socket) {
+          this.cleanupSocket(existing, true);
+          existing.status = 'disconnected';
+        }
+        if (connectNow && existing.status !== 'ready' && existing.status !== 'connecting' && existing.status !== 'authenticating') {
+          this.connectSession(existing);
+        } else if (connectNow && userChanged) {
+          this.connectSession(existing);
+        }
+        activeResults.push(this.toPublicBot(existing));
+      } else {
+        const created = this.createInternalBot(u, p, 'troop', s.slotIndex);
+        this.bots.set(created.id, created);
+        this.addLog('system', created, 'bot.added', {
+          slot: s.slotIndex,
+          message: `Akun slot #${s.slotIndex} (${u}) ditambahkan`,
+        });
+        if (connectNow) {
+          this.connectSession(created);
+        }
+        activeResults.push(this.toPublicBot(created));
+      }
+    }
+
+    // Remove bots whose slots were cleared
+    for (const [id, bot] of Array.from(this.bots.entries())) {
+      if (bot.slotIndex !== null && !incomingSlotSet.has(bot.slotIndex)) {
+        this.disconnectSession(bot);
+        this.bots.delete(id);
+      }
+    }
+
+    this.scheduleBroadcast();
+    return activeResults;
+  }
+
+  public addBot(
+    username: string,
+    password: string,
+    connectNow = true,
+    slotIndex: number | null = null
+  ): BotPublicState {
+    const cleanUser = username.trim();
+    if (!cleanUser || !password) {
+      throw new Error('Username dan password wajib diisi.');
+    }
+    for (const existing of this.bots.values()) {
+      if (existing.username.toLowerCase() === cleanUser.toLowerCase()) {
+        existing.password = password;
+        if (slotIndex !== null) existing.slotIndex = slotIndex;
+        if (connectNow) {
+          this.connectSession(existing);
+        }
+        this.scheduleBroadcast();
+        return this.toPublicBot(existing);
+      }
+    }
+
+    const nextSlot =
+      slotIndex ??
+      Math.max(0, ...Array.from(this.bots.values()).map((b) => b.slotIndex ?? 0)) + 1;
+    const bot = this.createInternalBot(cleanUser, password, 'troop', nextSlot);
+    this.bots.set(bot.id, bot);
+    this.addLog('system', bot, 'bot.added', { message: `Akun ${cleanUser} ditambahkan ke skuad` });
+
+    if (connectNow) {
+      this.connectSession(bot);
+    }
+    this.scheduleBroadcast();
+    return this.toPublicBot(bot);
+  }
+
+  public removeBot(botId: string): void {
+    const bot = this.bots.get(botId);
+    if (!bot) return;
+    this.disconnectSession(bot);
+    this.bots.delete(botId);
+    this.addLog('system', bot, 'bot.removed', { message: `Akun ${bot.username} dihapus dari skuad` });
+    this.scheduleBroadcast();
+  }
+
+  public loginBank(username: string, password: string): BotPublicState {
+    const cleanUser = username.trim();
+    if (!cleanUser || !password) {
+      throw new Error('Username dan password bank wajib diisi.');
+    }
+    if (this.bankBot) {
+      this.disconnectSession(this.bankBot);
+    }
+    const bank = this.createInternalBot(cleanUser, password, 'bank', null);
+    this.bankBot = bank;
+    this.addLog('system', bank, 'bank.added', { message: `Akun bank ${cleanUser} disiapkan` });
+    this.connectSession(bank);
+    this.scheduleBroadcast();
+    return this.toPublicBot(bank);
+  }
+
+  public logoutBank(): void {
+    if (!this.bankBot) return;
+    this.disconnectSession(this.bankBot);
+    this.bankBot = null;
+    this.scheduleBroadcast();
+  }
+
+  public connectBot(botId: string): void {
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot) throw new Error('Bot tidak ditemukan.');
+    this.connectSession(bot);
+  }
+
+  public disconnectBot(botId: string): void {
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot) return;
+    this.disconnectSession(bot);
+    if (bot.role === 'troop') {
+      bot.votesSent = 0;
+      bot.jobsCompleted = 0;
+      bot.jobsFailed = 0;
+      const anyTroopOnline = Array.from(this.bots.values()).some(
+        (b) => b.status === 'ready' || b.status === 'connecting' || b.status === 'authenticating'
+      );
+      if (!anyTroopOnline) {
+        this.stopKickAll(false);
+        this.duelRun.sent = 0;
+        this.duelRun.currentLoop = 0;
+        this.duelRun.totalLoops = 0;
+        this.duelRun.startedAt = null;
+        this.duelConfig.targets = [];
+        this.kickedTargets.clear();
+        this.participantsByRoom.clear();
+        this.pendingAutoTargetRooms.clear();
+        this.clearPreviousDuelArtifacts(true);
+        this.resetStats();
+        this.broadcastNow();
+      }
+    }
+  }
+
+  private connectSession(bot: InternalBotSession): void {
+    this.cleanupSocket(bot, true);
+    bot.manualDisconnect = false;
+    bot.status = 'connecting';
+    bot.lastError = null;
+    this.scheduleBroadcast();
+
+    const ws = this.socketFactory(MIG33_WS_URL);
+    bot.socket = ws;
+
+    ws.on('open', () => {
+      if (bot.socket !== ws) return;
+      bot.status = 'authenticating';
+      this.addLog('system', bot, 'ws.open', { url: MIG33_WS_URL, role: bot.role });
+      this.scheduleBroadcast();
+    });
+
+    ws.on('message', (rawData) => {
+      if (bot.socket !== ws) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+      } catch {
+        this.addLog('recv', bot, 'raw.text', { text: rawData.toString() });
+        return;
+      }
+      this.handleInboundFrame(bot, msg);
+    });
+
+    ws.on('error', (err) => {
+      if (bot.socket !== ws) return;
+      bot.status = 'error';
+      bot.lastError = err.message || 'Koneksi WebSocket gagal';
+      this.addLog('system', bot, 'ws.error', { message: bot.lastError });
+      this.scheduleBroadcast();
+    });
+
+    ws.on('close', (code, reasonBuf) => {
+      if (bot.socket !== ws) return;
+      const reason = reasonBuf?.toString() || '';
+      if (bot.pingTimer) {
+        clearInterval(bot.pingTimer);
+        bot.pingTimer = null;
+      }
+      bot.socket = null;
+      bot.latencyMs = null;
+      bot.lastPingSentMs = null;
+      bot.lastPingSentPerfMs = null;
+      bot.joinedRooms.clear();
+
+      if (bot.status !== 'replaced' && bot.status !== 'error') {
+        bot.status = 'disconnected';
+      }
+      this.addLog('system', bot, 'ws.close', {
+        code,
+        reason: reason || (bot.manualDisconnect ? 'manual_disconnect' : 'closed'),
+      });
+      this.scheduleBroadcast();
+    });
+  }
+
+  private clearAllJobPollTimers(): void {
+    for (const timer of this.jobPollTimers) {
+      clearTimeout(timer);
+    }
+    this.jobPollTimers.clear();
+  }
+
+  private clearPreviousDuelArtifacts(clearLogs = false): void {
+    this.clearAllJobPollTimers();
+    this.jobs.clear();
+    this.jobOrder = [];
+    this.pendingKickMeta.clear();
+    this.pendingMsgMeta.clear();
+    this.recentTargetsKickedCheck.clear();
+    this.roomEvents = [];
+    if (clearLogs) {
+      this.logs = [];
+    }
+  }
+
+  private disconnectSession(bot: InternalBotSession, silent = false): void {
+    bot.manualDisconnect = true;
+    this.cleanupSocket(bot, silent);
+    bot.status = 'disconnected';
+    bot.joinedRooms.clear();
+    if (!silent) {
+      this.scheduleBroadcast();
+    }
+  }
+
+  public connectAll(): void {
+    for (const bot of this.bots.values()) {
+      if (bot.status === 'disconnected' || bot.status === 'error' || bot.status === 'replaced') {
+        this.connectSession(bot);
+      }
+    }
+  }
+
+  public disconnectAll(): void {
+    this.stopKickAll(false);
+    this.clearKickCountdownTimers();
+    this.countdownEndsAtPerfMs = 0;
+    this.countdownAnchorPerfMs = 0;
+    this.countdownAnchorWallMs = 0;
+    this.countdownAccumulatedDelayMs = 0;
+    this.lastTriggeredCountdownEndsAtMs = 0;
+    this.kickCountdownHasExplicitMs = false;
+    this.kickCountdown = {
+      active: false,
+      room: '',
+      durationMs: 0,
+      startedAtMs: 0,
+      endsAtMs: 0,
+      remainingMs: null,
+      statusMessage: '',
+      kickTriggered: false,
+      serverSynced: this.serverClockOffsetMs !== null,
+      serverClockOffsetMs: this.serverClockOffsetMs ?? 0,
+      accumulatedDelayMs: 0,
+      snapshotSentAtMs: Date.now(),
+    };
+    for (const bot of this.bots.values()) {
+      this.disconnectSession(bot, true);
+      bot.votesSent = 0;
+      bot.jobsCompleted = 0;
+      bot.jobsFailed = 0;
+    }
+    this.duelRun.sent = 0;
+    this.duelRun.currentLoop = 0;
+    this.duelRun.totalLoops = 0;
+    this.duelRun.startedAt = null;
+    this.duelConfig.targets = [];
+    this.kickedTargets.clear();
+    this.participantsByRoom.clear();
+    this.pendingAutoTargetRooms.clear();
+    this.clearPreviousDuelArtifacts(true);
+    this.duelStats = {
+      totalVotesSent: 0,
+      jobsSucceeded: 0,
+      jobsFailed: 0,
+      targetsKickedObserved: 0,
+      squadRejoins: 0,
+    };
+    this.broadcastNow();
+  }
+
+  private cleanupSocket(bot: InternalBotSession, silent: boolean): void {
+    if (bot.pingTimer) {
+      clearInterval(bot.pingTimer);
+      bot.pingTimer = null;
+    }
+    bot.latencyMs = null;
+    bot.lastPingSentMs = null;
+    bot.lastPingSentPerfMs = null;
+    bot.kickTimestamps = [];
+    bot.walletRequestTimestamps = [];
+    if (bot.socket) {
+      const oldWs = bot.socket;
+      bot.socket = null;
+      try {
+        oldWs.removeAllListeners?.();
+        if (oldWs.readyState === SOCKET_OPEN) {
+          oldWs.close();
+          setTimeout(() => {
+            try {
+              if (oldWs.readyState !== SOCKET_CLOSED) (oldWs.terminate ? oldWs.terminate() : oldWs.close());
+            } catch {
+              // ignore
+            }
+          }, 150);
+        } else {
+          (oldWs.terminate ? oldWs.terminate() : oldWs.close());
+        }
+      } catch {
+        try {
+          (oldWs.terminate ? oldWs.terminate() : oldWs.close());
+        } catch {
+          // ignore close errors
+        }
+      }
+      if (!silent) {
+        this.addLog('system', bot, 'ws.disconnected', { message: 'Koneksi diputus oleh operator' });
+      }
+    }
+  }
+
+  private sendPing(bot: InternalBotSession, logFrame = false): boolean {
+    if (!bot.socket || bot.socket.readyState !== SOCKET_OPEN || bot.status !== 'ready') {
+      return false;
+    }
+    bot.lastPingAt = nowIso();
+    bot.lastPingSentMs = Date.now();
+    bot.lastPingSentPerfMs = getPerfNow();
+    bot.socket.send(JSON.stringify({ type: 'ping' }));
+    if (logFrame) {
+      this.addLog('send', bot, 'ping', { type: 'ping' });
+    }
+    return true;
+  }
+
+  public pingBot(botId: string): void {
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') {
+      throw new Error('Socket belum berstatus session.ready.');
+    }
+    this.sendPing(bot, true);
+    this.scheduleBroadcast();
+  }
+
+  public pingAll(): number {
+    let count = 0;
+    for (const bot of this.bots.values()) {
+      if (bot.status === 'ready' && this.sendPing(bot, true)) {
+        count += 1;
+      }
+    }
+    if (this.bankBot && this.bankBot.status === 'ready' && this.sendPing(this.bankBot, true)) {
+      count += 1;
+    }
+    this.scheduleBroadcast();
+    return count;
+  }
+
+  private sendFrame(bot: InternalBotSession, payload: Record<string, unknown>): boolean {
+    if (!bot.socket || bot.socket.readyState !== SOCKET_OPEN) {
+      return false;
+    }
+    const frameType = typeof payload.type === 'string' ? payload.type : 'unknown';
+    bot.socket.send(JSON.stringify(payload));
+    if (frameType !== 'ping' && frameType !== 'job.get') {
+      this.addLog('send', bot, frameType, payload);
+    }
+    return true;
+  }
+
+  private recordServerTimeSample(
+    serverTimeMs: number,
+    oneWayLatencyMs = 0,
+    rttMs?: number
+  ): void {
+    if (!Number.isFinite(serverTimeMs) || serverTimeMs < 1_577_836_800_000) return;
+    const recvWallMs = Date.now();
+    const estimatedServerNow = serverTimeMs + Math.max(0, oneWayLatencyMs);
+    const sampleOffset = estimatedServerNow - recvWallMs;
+
+    if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0) {
+      if (this.minObservedRttMs === null || rttMs < this.minObservedRttMs) {
+        this.minObservedRttMs = rttMs;
+      }
+    }
+
+    if (this.serverClockOffsetMs === null) {
+      this.serverClockOffsetMs = Math.round(sampleOffset);
+    } else {
+      const isLowRtt =
+        rttMs !== undefined &&
+        this.minObservedRttMs !== null &&
+        rttMs <= this.minObservedRttMs * 1.25 + 15;
+      const weight = rttMs !== undefined ? (isLowRtt ? 0.65 : 0.25) : 0.2;
+      if (Math.abs(sampleOffset - this.serverClockOffsetMs) > 2000 && rttMs !== undefined) {
+        this.serverClockOffsetMs = Math.round(sampleOffset);
+      } else {
+        this.serverClockOffsetMs = Math.round(
+          this.serverClockOffsetMs * (1 - weight) + sampleOffset * weight
+        );
+      }
+    }
+  }
+
+  private getEstimatedServerNowMs(wallNow = Date.now()): number {
+    return wallNow + (this.serverClockOffsetMs ?? 0);
+  }
+
+  private getEffectiveCountdownRemainingMs(): number {
+    if (!this.kickCountdown.active) return 0;
+    const perfNow = getPerfNow();
+    const wallNow = Date.now();
+    if (this.countdownAnchorWallMs > 0 && this.countdownAnchorPerfMs > 0) {
+      const expectedWall = this.countdownAnchorWallMs + (perfNow - this.countdownAnchorPerfMs);
+      const wallDriftMs = wallNow - expectedWall;
+      if (wallDriftMs > 20) {
+        this.countdownEndsAtPerfMs -= wallDriftMs;
+        this.countdownAnchorPerfMs = perfNow;
+        this.countdownAnchorWallMs = wallNow;
+        this.countdownAccumulatedDelayMs += Math.round(wallDriftMs);
+      }
+    }
+    return Math.max(0, Math.round(this.countdownEndsAtPerfMs - perfNow));
+  }
+
+  private handleInboundFrame(bot: InternalBotSession, msg: Record<string, unknown>): void {
+    const recvPerfMs = getPerfNow();
+    const recvWallMs = Date.now();
+    const type = typeof msg.type === 'string' ? msg.type : 'unknown';
+    const data = (msg.data && typeof msg.data === 'object' ? msg.data : {}) as Record<string, unknown>;
+
+    if (type !== 'pong' && type !== 'job.get.result') {
+      this.addLog('recv', bot, type, msg);
+    }
+
+    if (type === 'auth.required') {
+      this.sendFrame(bot, {
+        type: 'developer.login',
+        username: bot.username,
+        password: bot.password,
+      });
+      return;
+    }
+
+    if (type === 'session.ready') {
+      const dev = (data.developer && typeof data.developer === 'object' ? data.developer : {}) as Record<
+        string,
+        unknown
+      >;
+      bot.status = 'ready';
+      bot.lastError = null;
+      bot.developerId = typeof dev.developer_id === 'string' ? dev.developer_id : null;
+      bot.username = typeof dev.username === 'string' ? dev.username : bot.username;
+      bot.permissions = Array.isArray(dev.permissions)
+        ? dev.permissions.filter((p): p is string => typeof p === 'string')
+        : [];
+      bot.wallet = extractWallet(data) || extractWallet(dev);
+      bot.expiresAt = typeof data.expires_at === 'string' ? data.expires_at : null;
+      bot.connectedAt = nowIso();
+
+      const readyServerMs = extractFrameServerTimeMs(data, dev, msg);
+      if (readyServerMs !== null) {
+        this.recordServerTimeSample(readyServerMs, (bot.latencyMs ?? 0) / 2);
+      }
+
+      if (bot.pingTimer) clearInterval(bot.pingTimer);
+      this.sendPing(bot);
+      bot.pingTimer = setInterval(() => {
+        this.sendPing(bot);
+      }, PING_INTERVAL_MS);
+
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'pong') {
+      bot.lastPongAt = typeof data.time === 'string' ? data.time : nowIso();
+      let rttMs: number | undefined;
+      if (bot.lastPingSentPerfMs !== null) {
+        rttMs = Math.max(1, recvPerfMs - bot.lastPingSentPerfMs);
+        bot.latencyMs = Math.round(rttMs);
+      } else if (bot.lastPingSentMs !== null) {
+        rttMs = Math.max(1, recvWallMs - bot.lastPingSentMs);
+        bot.latencyMs = Math.round(rttMs);
+      }
+      const pongServerMs = extractFrameServerTimeMs(data, msg);
+      if (pongServerMs !== null) {
+        this.recordServerTimeSample(pongServerMs, (rttMs ?? 0) / 2, rttMs);
+      }
+      this.handleCheckpointPong(bot, rttMs, pongServerMs);
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'session.replaced') {
+      bot.status = 'replaced';
+      bot.lastError =
+        typeof data.message === 'string' ? `session.replaced: ${data.message}` : 'logged_in_elsewhere';
+      if (bot.pingTimer) {
+        clearInterval(bot.pingTimer);
+        bot.pingTimer = null;
+      }
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'error') {
+      const errCode = typeof data.error === 'string' ? data.error : 'error';
+      const errMsg = typeof data.message === 'string' ? data.message : errCode;
+      bot.lastError = `${errCode}: ${errMsg}`;
+      if (errCode === 'developer_login_failed' || bot.status === 'authenticating') {
+        bot.status = 'error';
+      }
+      if (errCode === 'room_snapshot_unavailable') {
+        bot.joinedRooms.delete(this.duelConfig.arenaRoom);
+      }
+      this.resolvePendingFlatResult(bot.id, false, bot.lastError);
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.kick.state') {
+      const inner = (data.data && typeof data.data === 'object' ? data.data : {}) as Record<
+        string,
+        unknown
+      >;
+      const kickObj = (data.kick && typeof data.kick === 'object' ? data.kick : {}) as Record<
+        string,
+        unknown
+      >;
+      const stateObj = (data.state && typeof data.state === 'object' ? data.state : {}) as Record<
+        string,
+        unknown
+      >;
+      const room =
+        (typeof data.room === 'string' && data.room) ||
+        (typeof inner.room === 'string' && inner.room) ||
+        (typeof kickObj.room === 'string' && kickObj.room) ||
+        (typeof stateObj.room === 'string' && stateObj.room) ||
+        (typeof msg.room === 'string' && msg.room) ||
+        '';
+
+      const configuredRoom = this.duelConfig.arenaRoom.trim();
+      if (!configuredRoom || room.trim().toLowerCase() !== configuredRoom.toLowerCase()) {
+        return;
+      }
+
+      const statusRaw =
+        (typeof data.status === 'string' && data.status) ||
+        (typeof inner.status === 'string' && inner.status) ||
+        (typeof kickObj.status === 'string' && kickObj.status) ||
+        (typeof stateObj.status === 'string' && stateObj.status) ||
+        (typeof msg.status === 'string' && msg.status) ||
+        '';
+      const statusMessage =
+        (typeof data.status_message === 'string' && data.status_message) ||
+        (typeof inner.status_message === 'string' && inner.status_message) ||
+        (typeof kickObj.status_message === 'string' && kickObj.status_message) ||
+        (typeof stateObj.status_message === 'string' && stateObj.status_message) ||
+        (typeof msg.status_message === 'string' && msg.status_message) ||
+        '';
+      const messageStr =
+        (typeof data.message === 'string' && data.message) ||
+        (typeof inner.message === 'string' && inner.message) ||
+        (typeof kickObj.message === 'string' && kickObj.message) ||
+        (typeof stateObj.message === 'string' && stateObj.message) ||
+        (typeof msg.message === 'string' && msg.message) ||
+        (typeof data.text === 'string' && data.text) ||
+        '';
+
+      const combinedStatus = `${statusRaw} ${statusMessage} ${messageStr}`.toLowerCase();
+      const explicitInactive =
+        data.active === false ||
+        inner.active === false ||
+        kickObj.active === false ||
+        stateObj.active === false ||
+        [
+          'idle',
+          'none',
+          'ended',
+          'cancelled',
+          'canceled',
+          'expired',
+          'passed',
+          'failed',
+          'completed',
+          'kicked',
+        ].includes(statusRaw.trim().toLowerCase()) ||
+        combinedStatus.includes('vote cancelled') ||
+        combinedStatus.includes('vote canceled') ||
+        combinedStatus.includes('vote failed') ||
+        combinedStatus.includes('vote ended') ||
+        combinedStatus.includes('has been kicked') ||
+        combinedStatus.includes('no active');
+
+      if (explicitInactive) {
+        if (
+          this.kickCountdown.active &&
+          this.kickCountdown.room.toLowerCase() === room.trim().toLowerCase()
+        ) {
+          this.clearKickCountdownTimers();
+          this.resetCheckpointProbeState();
+          this.countdownEndsAtPerfMs = 0;
+          this.countdownAnchorPerfMs = 0;
+          this.countdownAnchorWallMs = 0;
+          this.countdownAccumulatedDelayMs = 0;
+          this.countdownInitialRemainingMs = 0;
+          this.kickCountdown.active = false;
+          this.kickCountdown.remainingMs = 0;
+          this.kickCountdown.accumulatedDelayMs = 0;
+          this.kickCountdown.checkedDelayCheckpoints = [];
+          this.kickCountdownHasExplicitMs = false;
+          this.broadcastNow();
+        }
+        return;
+      }
+
+      const rawRem =
+        data.remaining_ms ??
+        inner.remaining_ms ??
+        kickObj.remaining_ms ??
+        stateObj.remaining_ms ??
+        msg.remaining_ms ??
+        data.remainingMs ??
+        inner.remainingMs ??
+        kickObj.remainingMs ??
+        stateObj.remainingMs ??
+        msg.remainingMs ??
+        data.time_left_ms ??
+        inner.time_left_ms ??
+        kickObj.time_left_ms ??
+        stateObj.time_left_ms ??
+        data.ttl_ms ??
+        inner.ttl_ms ??
+        kickObj.ttl_ms ??
+        stateObj.ttl_ms;
+
+      const rawSec =
+        data.remaining_seconds ??
+        inner.remaining_seconds ??
+        kickObj.remaining_seconds ??
+        stateObj.remaining_seconds ??
+        msg.remaining_seconds ??
+        data.remainingSeconds ??
+        inner.remainingSeconds ??
+        kickObj.remainingSeconds ??
+        stateObj.remainingSeconds ??
+        data.seconds_left ??
+        inner.seconds_left ??
+        kickObj.seconds_left ??
+        stateObj.seconds_left ??
+        data.ttl_seconds ??
+        inner.ttl_seconds;
+
+      const rawEnd =
+        data.ends_at ??
+        inner.ends_at ??
+        kickObj.ends_at ??
+        stateObj.ends_at ??
+        msg.ends_at ??
+        data.endsAt ??
+        inner.endsAt ??
+        kickObj.endsAt ??
+        stateObj.endsAt ??
+        data.expires_at ??
+        inner.expires_at ??
+        kickObj.expires_at ??
+        stateObj.expires_at ??
+        data.expiresAt ??
+        inner.expiresAt ??
+        kickObj.expiresAt ??
+        stateObj.expiresAt;
+
+      const rawStart =
+        data.started_at ??
+        inner.started_at ??
+        kickObj.started_at ??
+        stateObj.started_at ??
+        data.startedAt ??
+        inner.startedAt ??
+        kickObj.startedAt ??
+        stateObj.startedAt;
+
+      const rawDurationMs =
+        data.duration_ms ??
+        inner.duration_ms ??
+        kickObj.duration_ms ??
+        stateObj.duration_ms ??
+        data.durationMs ??
+        inner.durationMs;
+
+      const rawDurationSec =
+        data.duration_seconds ??
+        inner.duration_seconds ??
+        kickObj.duration_seconds ??
+        stateObj.duration_seconds ??
+        data.durationSeconds ??
+        inner.durationSeconds;
+
+      const explicitActive =
+        combinedStatus.includes('a vote to kick') ||
+        data.active === true ||
+        inner.active === true ||
+        kickObj.active === true ||
+        stateObj.active === true ||
+        ['active', 'voting', 'in_progress', 'in-progress', 'running', 'open', 'started'].includes(
+          statusRaw.trim().toLowerCase()
+        ) ||
+        rawRem !== undefined ||
+        rawSec !== undefined ||
+        rawEnd !== undefined;
+
+      if (!explicitActive) {
+        return;
+      }
+
+      const oneWayNetMs =
+        bot.latencyMs !== null && bot.latencyMs > 0 ? Math.round(bot.latencyMs / 2) : 0;
+      const packetServerTimeMs = extractFrameServerTimeMs(data, inner, kickObj, stateObj, msg);
+      let inFlightDelayMs = oneWayNetMs;
+
+      if (packetServerTimeMs !== null) {
+        if (this.serverClockOffsetMs !== null) {
+          const serverAgeMs = this.getEstimatedServerNowMs(recvWallMs) - packetServerTimeMs;
+          if (serverAgeMs >= 0 && serverAgeMs <= 15_000) {
+            inFlightDelayMs = Math.max(oneWayNetMs, Math.round(serverAgeMs));
+          }
+        } else {
+          this.recordServerTimeSample(packetServerTimeMs, oneWayNetMs);
+        }
+      }
+
+      const parsedRem =
+        typeof rawRem === 'number'
+          ? rawRem
+          : typeof rawRem === 'string' && rawRem.trim() !== ''
+            ? Number(rawRem)
+            : NaN;
+      const hasExplicitRemainingMs = Number.isFinite(parsedRem) && parsedRem >= 0;
+      let rawServerRemainingMs: number | null = hasExplicitRemainingMs ? Math.round(parsedRem) : null;
+      let hasExplicitSource = hasExplicitRemainingMs;
+      let packetDelayMs = inFlightDelayMs;
+      let resolvedServerEndMs: number | null = null;
+
+      if (rawServerRemainingMs === null && rawSec !== undefined) {
+        const parsedSec =
+          typeof rawSec === 'number'
+            ? rawSec
+            : typeof rawSec === 'string' && rawSec.trim() !== ''
+              ? Number(rawSec)
+              : NaN;
+        if (Number.isFinite(parsedSec) && parsedSec >= 0) {
+          rawServerRemainingMs = Math.round(parsedSec * 1000);
+          hasExplicitSource = true;
+        }
+      }
+
+      if (rawServerRemainingMs === null && rawEnd !== undefined) {
+        const endMs = parseServerTimestampMs(rawEnd);
+        if (endMs !== null) {
+          resolvedServerEndMs = endMs;
+          if (packetServerTimeMs !== null) {
+            const candidate = Math.round(endMs - packetServerTimeMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              hasExplicitSource = true;
+            }
+          } else {
+            const serverNowMs = this.getEstimatedServerNowMs(recvWallMs);
+            const candidate = Math.round(endMs - serverNowMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              // If serverClockOffsetMs is calibrated, serverNowMs already includes RTT/2; else subtract oneWayNetMs
+              packetDelayMs = this.serverClockOffsetMs !== null ? 0 : oneWayNetMs;
+              hasExplicitSource = true;
+            }
+          }
+        }
+      }
+
+      if (rawServerRemainingMs === null && rawStart !== undefined) {
+        const startMs = parseServerTimestampMs(rawStart);
+        let durMs: number | null = null;
+        if (rawDurationMs !== undefined) {
+          const n = Number(rawDurationMs);
+          if (Number.isFinite(n) && n > 0) durMs = Math.round(n);
+        } else if (rawDurationSec !== undefined) {
+          const n = Number(rawDurationSec);
+          if (Number.isFinite(n) && n > 0) durMs = Math.round(n * 1000);
+        }
+        if (startMs !== null && durMs !== null) {
+          const endMs = startMs + durMs;
+          resolvedServerEndMs = endMs;
+          const serverNowMs = packetServerTimeMs ?? this.getEstimatedServerNowMs(recvWallMs);
+          const candidate = Math.round(endMs - serverNowMs);
+          if (candidate >= 0 && candidate <= 600_000) {
+            rawServerRemainingMs = candidate;
+            packetDelayMs =
+              packetServerTimeMs !== null
+                ? inFlightDelayMs
+                : this.serverClockOffsetMs !== null
+                  ? 0
+                  : oneWayNetMs;
+            hasExplicitSource = true;
+          }
+        }
+      }
+
+      if (rawServerRemainingMs === null) {
+        rawServerRemainingMs =
+          parseKickStateDurationMs(statusMessage) ??
+          parseKickStateDurationMs(messageStr) ??
+          parseKickStateDurationMs(statusRaw);
+      }
+
+      if (rawServerRemainingMs === null || rawServerRemainingMs < 0) {
+        return;
+      }
+
+      const processingLagMs = Math.max(0, Math.round(getPerfNow() - recvPerfMs));
+      const totalPacketJedaMs = Math.max(0, packetDelayMs + processingLagMs);
+      const adjustedRemainingMs = Math.max(0, Math.round(rawServerRemainingMs - totalPacketJedaMs));
+
+      this.startOrUpdateKickCountdown(
+        bot,
+        room.trim(),
+        adjustedRemainingMs,
+        statusMessage || messageStr || statusRaw,
+        hasExplicitSource,
+        totalPacketJedaMs,
+        recvPerfMs,
+        recvWallMs,
+        packetServerTimeMs !== null || this.serverClockOffsetMs !== null,
+        resolvedServerEndMs
+      );
+      return;
+    }
+
+    if (type === 'room.join.result' || type === 'room.subscribed') {
+      const inner = (data.data && typeof data.data === 'object' ? data.data : {}) as Record<
+        string,
+        unknown
+      >;
+      const room =
+        (typeof data.room === 'string' && data.room) ||
+        (typeof inner.room === 'string' && inner.room) ||
+        (typeof msg.room === 'string' && msg.room) ||
+        this.duelConfig.arenaRoom;
+      if (room) {
+        bot.joinedRooms.add(room);
+        bot.manualLeaveRooms.delete(room.toLowerCase());
+      }
+      bot.lastError = null;
+      const w = extractWallet(data);
+      if (w) bot.wallet = w;
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.leave.result') {
+      const inner = (data.data && typeof data.data === 'object' ? data.data : {}) as Record<
+        string,
+        unknown
+      >;
+      const room =
+        (typeof data.room === 'string' && data.room) ||
+        (typeof inner.room === 'string' && inner.room) ||
+        (typeof msg.room === 'string' && msg.room) ||
+        '';
+      if (room) {
+        for (const r of Array.from(bot.joinedRooms)) {
+          if (r.toLowerCase() === room.toLowerCase()) {
+            bot.joinedRooms.delete(r);
+          }
+        }
+      }
+      const w = extractWallet(data);
+      if (w) bot.wallet = w;
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.participants' || type === 'room.participants.result') {
+      bot.lastError = null;
+      const room =
+        (typeof data.room === 'string' && data.room) ||
+        (typeof msg.room === 'string' && msg.room) ||
+        this.duelConfig.arenaRoom;
+      if (room) {
+        bot.joinedRooms.add(room);
+      }
+      const participants = extractParticipants(data);
+      const prev = this.participantsByRoom.get(room);
+
+      const currentSet = new Set(participants.map((p) => p.username.toLowerCase()));
+      if (prev) {
+        for (const oldP of prev.participants) {
+          const unameLower = oldP.username.toLowerCase();
+          const kickedAt = this.recentTargetsKickedCheck.get(`${room.toLowerCase()}:${unameLower}`);
+          if (kickedAt && Date.now() - kickedAt < 25_000 && !currentSet.has(unameLower)) {
+            this.duelStats.targetsKickedObserved += 1;
+            this.recentTargetsKickedCheck.delete(`${room.toLowerCase()}:${unameLower}`);
+            this.markTargetKicked(oldP.username, room, bot);
+            this.addLog('system', bot, 'duel.target_kicked', {
+              room,
+              target_username: oldP.username,
+              message: `${oldP.username} berhasil keluar/ter-kick dari room ${room}`,
+            });
+          }
+        }
+      }
+      if (
+        !this.duelConfig.arenaRoom ||
+        room.toLowerCase() === this.duelConfig.arenaRoom.toLowerCase()
+      ) {
+        for (const target of this.duelConfig.targets) {
+          const lower = target.toLowerCase();
+          const kickedAt = this.recentTargetsKickedCheck.get(`${room.toLowerCase()}:${lower}`);
+          if (kickedAt && Date.now() - kickedAt < 25_000 && !currentSet.has(lower)) {
+            this.recentTargetsKickedCheck.delete(`${room.toLowerCase()}:${lower}`);
+            this.markTargetKicked(target, room, bot);
+          }
+        }
+      }
+
+      this.participantsByRoom.set(room, {
+        room,
+        participants,
+        updatedAt: nowIso(),
+        queriedBy: bot.username,
+      });
+
+      const roomLower = room.trim().toLowerCase();
+      if (this.pendingAutoTargetRooms.has(roomLower)) {
+        this.pendingAutoTargetRooms.delete(roomLower);
+        const detected = this.detectSquadTargets(participants);
+        const availableSlots = Math.max(0, 10 - this.duelConfig.targets.length);
+        if (detected.length > 0 && availableSlots > 0) {
+          const existingLower = new Set(this.duelConfig.targets.map((t) => t.toLowerCase()));
+          const newlyAdded = detected
+            .filter((u) => !existingLower.has(u.toLowerCase()))
+            .slice(0, availableSlots);
+          if (newlyAdded.length > 0) {
+            this.duelConfig.targets = [...this.duelConfig.targets, ...newlyAdded].slice(0, 10);
+            this.addLog('system', bot, 'duel.auto_targets', {
+              room,
+              count: newlyAdded.length,
+              targets: newlyAdded,
+              message: `${newlyAdded.length} target berpola/berurutan otomatis dipindahkan ke TARGET`,
+            });
+          }
+        }
+      }
+
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.text') {
+      const room = (typeof data.room === 'string' && data.room) || this.duelConfig.arenaRoom;
+      const eventType = typeof data.event_type === 'string' ? data.event_type : 'room.text';
+      const username = typeof data.username === 'string' ? data.username : '';
+      const text = typeof data.text === 'string' ? data.text : '';
+      const messageKind = typeof data.message_kind === 'string' ? data.message_kind : 'chat';
+      const eventTime = typeof data.time === 'string' ? data.time : nowIso();
+      const textServerMs = extractFrameServerTimeMs(data, msg);
+      const oneWayNetMs =
+        bot.latencyMs !== null && bot.latencyMs > 0 ? Math.round(bot.latencyMs / 2) : 0;
+      if (textServerMs !== null && this.serverClockOffsetMs === null) {
+        this.recordServerTimeSample(textServerMs, oneWayNetMs);
+      }
+
+      const isDup = this.roomEvents.slice(0, 8).some(
+        (ev) =>
+          ev.room === room &&
+          ev.eventType === eventType &&
+          ev.username === username &&
+          ev.text === text &&
+          Math.abs(Date.now() - new Date(ev.timestamp).getTime()) < 2500
+      );
+      if (!isDup) {
+        this.roomEvents.unshift({
+          id: crypto.randomUUID(),
+          timestamp: eventTime,
+          room,
+          eventType,
+          username,
+          text,
+          messageKind,
+          receivedBy: bot.username,
+        });
+        if (this.roomEvents.length > MAX_ROOM_EVENTS) {
+          this.roomEvents.length = MAX_ROOM_EVENTS;
+        }
+      }
+
+      const isConfiguredRoom =
+        !this.duelConfig.arenaRoom || room.toLowerCase() === this.duelConfig.arenaRoom.toLowerCase();
+      if (isConfiguredRoom) {
+        const lowerText = text.toLowerCase();
+        const isSystemish =
+          !username ||
+          messageKind.toLowerCase() === 'system' ||
+          messageKind.toLowerCase() === 'server' ||
+          eventType.startsWith('room.kick');
+
+        if (isSystemish && lowerText.includes('a vote to kick')) {
+          const parsedDur = parseKickStateDurationMs(text);
+          if (parsedDur !== null && parsedDur > 0) {
+            let textJeda = oneWayNetMs;
+            if (textServerMs !== null && this.serverClockOffsetMs !== null) {
+              const age = this.getEstimatedServerNowMs(recvWallMs) - textServerMs;
+              if (age >= 0 && age <= 15_000) {
+                textJeda = Math.max(oneWayNetMs, Math.round(age));
+              }
+            }
+            const adj = Math.max(0, parsedDur - textJeda);
+            this.startOrUpdateKickCountdown(
+              bot,
+              room.trim(),
+              adj,
+              text,
+              false,
+              textJeda,
+              recvPerfMs,
+              recvWallMs,
+              textServerMs !== null || this.serverClockOffsetMs !== null,
+              null
+            );
+          }
+        } else if (
+          isSystemish &&
+          (lowerText.includes('vote cancelled') ||
+            lowerText.includes('vote canceled') ||
+            lowerText.includes('vote failed') ||
+            lowerText.includes('vote ended'))
+        ) {
+          if (
+            this.kickCountdown.active &&
+            this.kickCountdown.room.toLowerCase() === room.trim().toLowerCase()
+          ) {
+            this.clearKickCountdownTimers();
+            this.countdownEndsAtPerfMs = 0;
+            this.countdownAnchorPerfMs = 0;
+            this.countdownAnchorWallMs = 0;
+            this.countdownAccumulatedDelayMs = 0;
+            this.kickCountdown.active = false;
+            this.kickCountdown.remainingMs = 0;
+            this.kickCountdown.accumulatedDelayMs = 0;
+            this.kickCountdownHasExplicitMs = false;
+            this.broadcastNow();
+          }
+        }
+
+        if (eventType === 'room.kicked') {
+          const kickedUser =
+            (typeof data.target_username === 'string' && data.target_username) || username;
+          if (kickedUser) {
+            this.markTargetKicked(kickedUser, room, bot);
+          }
+        } else if (
+          text &&
+          /\b(?:has been kicked|was kicked|telah di-?kick|ter-?kick|kicked from)\b/i.test(text)
+        ) {
+          for (const target of this.duelConfig.targets) {
+            if (text.toLowerCase().includes(target.toLowerCase())) {
+              this.markTargetKicked(target, room, bot);
+            }
+          }
+        }
+      }
+
+      if (username && username.toLowerCase() === bot.username.toLowerCase()) {
+        if (eventType === 'room.joined') {
+          bot.joinedRooms.add(room);
+        } else if (eventType === 'room.left' || eventType === 'room.kicked') {
+          for (const r of Array.from(bot.joinedRooms)) {
+            if (r.toLowerCase() === room.toLowerCase()) {
+              bot.joinedRooms.delete(r);
+            }
+          }
+          const wasManual = bot.manualLeaveRooms.has(room.toLowerCase());
+          if (
+            !wasManual &&
+            this.duelConfig.autoRejoin &&
+            bot.autoRejoin &&
+            room.toLowerCase() === this.duelConfig.arenaRoom.toLowerCase()
+          ) {
+            this.duelStats.squadRejoins += 1;
+            this.addLog('system', bot, 'duel.auto_rejoin', {
+              room,
+              message: `${bot.username} keluar/ter-kick dari ${room}, mengirim room.join ulang`,
+            });
+            setTimeout(() => {
+              if (bot.status === 'ready') {
+                this.joinRoom(bot.id, room);
+              }
+            }, 350);
+          }
+        }
+      }
+
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.kicked') {
+      const room =
+        (typeof data.room === 'string' && data.room) ||
+        (typeof msg.room === 'string' && msg.room) ||
+        this.duelConfig.arenaRoom;
+      const uname =
+        (typeof data.target_username === 'string' && data.target_username) ||
+        (typeof data.username === 'string' && data.username) ||
+        (typeof msg.username === 'string' && msg.username) ||
+        '';
+      if (
+        uname &&
+        (!this.duelConfig.arenaRoom || room.toLowerCase() === this.duelConfig.arenaRoom.toLowerCase())
+      ) {
+        this.markTargetKicked(uname, room, bot);
+      }
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'room.kick.queued' || type === 'room.send_message.queued') {
+      const jobObj = (data.job && typeof data.job === 'object' ? data.job : {}) as Record<string, unknown>;
+      const jobId = typeof jobObj.job_id === 'string' ? jobObj.job_id : '';
+      const isKick = type === 'room.kick.queued';
+
+      if (jobId) {
+        let metaRoom = this.duelConfig.arenaRoom;
+        let metaTarget: string | undefined;
+        let metaMsg: string | undefined;
+        if (isKick) {
+          const queue = this.pendingKickMeta.get(bot.id);
+          const shifted = queue?.shift();
+          if (shifted) {
+            metaRoom = shifted.room;
+            metaTarget = shifted.targetUsername;
+          }
+        } else {
+          const queue = this.pendingMsgMeta.get(bot.id);
+          const shifted = queue?.shift();
+          if (shifted) {
+            metaRoom = shifted.room;
+            metaMsg = shifted.message;
+          }
+        }
+
+        const tracked: TrackedJob = {
+          jobId,
+          botId: bot.id,
+          botUsername: bot.username,
+          commandType: isKick ? 'room.kick' : 'room.send_message',
+          room: metaRoom,
+          targetUsername: metaTarget,
+          message: metaMsg,
+          status: 'queued',
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        };
+        this.jobs.set(jobId, tracked);
+        this.jobOrder.unshift(jobId);
+        if (this.jobOrder.length > MAX_JOBS) {
+          const removedId = this.jobOrder.pop();
+          if (removedId) this.jobs.delete(removedId);
+        }
+
+        this.pollJobStatus(bot.id, jobId, 1);
+      }
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'job.status.result' || type === 'job.get.result') {
+      const w = extractWallet(data);
+      if (w) bot.wallet = w;
+
+      const jobObj = (data.job && typeof data.job === 'object' ? data.job : data) as Record<string, unknown>;
+      const jobId =
+        (typeof jobObj.job_id === 'string' && jobObj.job_id) ||
+        (typeof data.job_id === 'string' && data.job_id) ||
+        '';
+
+      const statusRaw =
+        (typeof jobObj.status === 'string' && jobObj.status) ||
+        (typeof data.status === 'string' && data.status) ||
+        'unknown';
+      const statusLower = statusRaw.toLowerCase();
+
+      if (jobId && this.jobs.has(jobId)) {
+        const tracked = this.jobs.get(jobId)!;
+        tracked.updatedAt = nowIso();
+
+        if (['completed', 'done', 'succeeded', 'success', 'finished'].includes(statusLower)) {
+          if (tracked.status !== 'completed') {
+            bot.jobsCompleted += 1;
+            this.duelStats.jobsSucceeded += 1;
+          }
+          tracked.status = 'completed';
+        } else if (['failed', 'error', 'rejected', 'denied'].includes(statusLower)) {
+          if (tracked.status !== 'failed') {
+            bot.jobsFailed += 1;
+            this.duelStats.jobsFailed += 1;
+          }
+          tracked.status = 'failed';
+          tracked.error =
+            typeof jobObj.error === 'string'
+              ? jobObj.error
+              : typeof data.error === 'string'
+                ? data.error
+                : statusRaw;
+        } else {
+          tracked.status = 'pending';
+        }
+      }
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'wallet.balance.result') {
+      const w = extractWallet(data);
+      if (w) bot.wallet = w;
+      bot.lastError = null;
+      this.scheduleBroadcast();
+      return;
+    }
+
+    if (type === 'wallet.transfer.result') {
+      const w = extractWallet(data);
+      if (w) bot.wallet = w;
+      bot.lastError = null;
+      this.resolvePendingFlatResult(bot.id, true);
+      this.scheduleBroadcast();
+      return;
+    }
+  }
+
+  private resolvePendingFlatResult(senderBotId: string, success: boolean, errorMsg?: string): void {
+    const idx = this.pendingFlatResults.findIndex((p) => p.senderBotId === senderBotId);
+    if (idx === -1) return;
+    const [item] = this.pendingFlatResults.splice(idx, 1);
+    const row = this.flatRun.rows.find((r) => r.botId === item.botId);
+    if (success) {
+      this.flatRun.succeeded += 1;
+      if (row) row.status = 'success';
+    } else {
+      this.flatRun.failed += 1;
+      if (row) {
+        row.status = 'failed';
+        row.note = errorMsg;
+      }
+    }
+    this.flatRun.progress = this.flatRun.succeeded + this.flatRun.failed;
+    if (this.flatRun.progress >= this.flatRun.total && this.flatRun.total > 0) {
+      this.flatRun.running = false;
+    }
+  }
+
+  private pollJobStatus(botId: string, jobId: string, attempt: number): void {
+    const delayMs = attempt === 1 ? 900 : 1800;
+    const timer = setTimeout(() => {
+      this.jobPollTimers.delete(timer);
+      const bot = this.bots.get(botId);
+      const job = this.jobs.get(jobId);
+      if (!bot || !job || bot.status !== 'ready' || this.cancelKickRun) return;
+      if (job.status === 'completed' || job.status === 'failed') return;
+      if (attempt > 2) {
+        job.status = 'timeout';
+        job.updatedAt = nowIso();
+        this.scheduleBroadcast();
+        return;
+      }
+      this.sendFrame(bot, { type: 'job.get', job_id: jobId });
+      this.pollJobStatus(botId, jobId, attempt + 1);
+    }, delayMs);
+    this.jobPollTimers.add(timer);
+  }
+
+  public joinRoom(botId: string, room: string): void {
+    const bot = this.bots.get(botId);
+    if (!bot || bot.status !== 'ready') {
+      throw new Error('Bot belum berstatus session.ready.');
+    }
+    const cleanRoom = room.trim();
+    if (!cleanRoom) throw new Error('Nama room wajib diisi.');
+    bot.manualLeaveRooms.delete(cleanRoom.toLowerCase());
+    this.sendFrame(bot, { type: 'room.join', room: cleanRoom });
+  }
+
+  public joinRoomAll(room: string): number {
+    const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
+    if (!cleanRoom) throw new Error('Nama room wajib diisi.');
+    this.duelConfig.arenaRoom = cleanRoom;
+    let count = 0;
+    for (const bot of this.bots.values()) {
+      if (bot.status === 'ready') {
+        bot.manualLeaveRooms.delete(cleanRoom.toLowerCase());
+        this.sendFrame(bot, { type: 'room.join', room: cleanRoom });
+        count += 1;
+      }
+    }
+    this.scheduleBroadcast();
+    return count;
+  }
+
+  public leaveRoom(botId: string, room: string): void {
+    const bot = this.bots.get(botId);
+    if (!bot || bot.status !== 'ready') throw new Error('Bot belum siap.');
+    const cleanRoom = room.trim();
+    bot.manualLeaveRooms.add(cleanRoom.toLowerCase());
+    this.sendFrame(bot, { type: 'room.leave', room: cleanRoom });
+  }
+
+  public leaveRoomAll(room: string): number {
+    const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
+    this.stopKickAll(false);
+    let count = 0;
+    if (cleanRoom) {
+      for (const bot of this.bots.values()) {
+        if (bot.status === 'ready') {
+          bot.manualLeaveRooms.add(cleanRoom.toLowerCase());
+          this.sendFrame(bot, { type: 'room.leave', room: cleanRoom });
+          count += 1;
+        }
+      }
+    }
+    this.duelConfig.targets = [];
+    this.kickedTargets.clear();
+    this.participantsByRoom.clear();
+    this.pendingAutoTargetRooms.clear();
+    this.clearPreviousDuelArtifacts(true);
+    this.broadcastNow();
+    return count;
+  }
+
+  public fetchParticipants(room: string, botId?: string, autoDetectTargets = false): void {
+    const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
+    if (!cleanRoom) throw new Error('Nama room wajib diisi.');
+    let chosen: InternalBotSession | undefined;
+    if (botId) {
+      chosen = this.bots.get(botId);
+    } else {
+      const lowerRoom = cleanRoom.toLowerCase();
+      chosen = Array.from(this.bots.values()).find(
+        (b) =>
+          b.status === 'ready' &&
+          Array.from(b.joinedRooms).some((r) => r.toLowerCase() === lowerRoom)
+      );
+      if (!chosen) {
+        chosen = Array.from(this.bots.values()).find((b) => b.status === 'ready');
+      }
+    }
+    if (!chosen || chosen.status !== 'ready') {
+      throw new Error('Tidak ada bot yang terhubung untuk memeriksa participant.');
+    }
+    if (autoDetectTargets) {
+      this.duelConfig.arenaRoom = cleanRoom;
+      this.duelConfig.targets = [];
+      this.kickedTargets.clear();
+      this.participantsByRoom.clear();
+      this.pendingAutoTargetRooms.add(cleanRoom.toLowerCase());
+      this.broadcastNow();
+    }
+    this.sendFrame(chosen, { type: 'room.participants', room: cleanRoom });
+  }
+
+  private detectSquadTargets(participants: RoomParticipant[]): string[] {
+    const uniqueCandidates: string[] = [];
+    const seenCandidates = new Set<string>();
+    for (const p of participants) {
+      const uname = p.username.trim();
+      if (!uname) continue;
+      const lower = uname.toLowerCase();
+      if (seenCandidates.has(lower) || this.isWhitelisted(uname)) continue;
+      seenCandidates.add(lower);
+      uniqueCandidates.push(uname);
+    }
+
+    if (uniqueCandidates.length < 10) return [];
+
+    interface DigitCandidate {
+      username: string;
+      numValue: number;
+      hasAffix: boolean;
+    }
+
+    const digitGroups = new Map<string, DigitCandidate[]>();
+    for (const uname of uniqueCandidates) {
+      const matches = Array.from(uname.matchAll(/\d+/g));
+      if (matches.length === 0) continue;
+
+      for (const m of matches) {
+        const digits = m[0];
+        const idx = m.index ?? 0;
+        const prefix = uname.slice(0, idx).toLowerCase();
+        const suffix = uname.slice(idx + digits.length).toLowerCase();
+        const template = `${prefix}{N}${suffix}`;
+        const list = digitGroups.get(template) ?? [];
+        list.push({
+          username: uname,
+          numValue: Number.parseInt(digits, 10),
+          hasAffix: prefix.length > 0 || suffix.length > 0,
+        });
+        digitGroups.set(template, list);
+      }
+
+      if (matches.length >= 2 && matches.every((m) => m[0] === matches[0][0])) {
+        const repeatedTemplate = uname.toLowerCase().replace(/\d+/g, '{N}');
+        const list = digitGroups.get(repeatedTemplate) ?? [];
+        list.push({
+          username: uname,
+          numValue: Number.parseInt(matches[0][0], 10),
+          hasAffix: /[a-z._-]/i.test(uname),
+        });
+        digitGroups.set(repeatedTemplate, list);
+      }
+    }
+
+    const selected: string[] = [];
+    const selectedLower = new Set<string>();
+    const addSelected = (uname: string) => {
+      const lower = uname.toLowerCase();
+      if (!selectedLower.has(lower)) {
+        selectedLower.add(lower);
+        selected.push(uname);
+      }
+    };
+
+    for (const rawList of digitGroups.values()) {
+      const dedupMap = new Map<string, DigitCandidate>();
+      for (const item of rawList) {
+        const lower = item.username.toLowerCase();
+        if (!dedupMap.has(lower)) dedupMap.set(lower, item);
+      }
+      const list = Array.from(dedupMap.values());
+      if (list.length < 10) continue;
+
+      list.sort((a, b) => a.numValue - b.numValue || a.username.localeCompare(b.username));
+
+      const consecutiveRuns: DigitCandidate[][] = [];
+      let currentRun: DigitCandidate[] = [list[0]];
+      for (let i = 1; i < list.length; i++) {
+        if (list[i].numValue === list[i - 1].numValue + 1) {
+          currentRun.push(list[i]);
+        } else {
+          if (currentRun.length >= 10) consecutiveRuns.push(currentRun);
+          currentRun = [list[i]];
+        }
+      }
+      if (currentRun.length >= 10) consecutiveRuns.push(currentRun);
+
+      if (consecutiveRuns.length > 0) {
+        for (const run of consecutiveRuns) {
+          for (const item of run) addSelected(item.username);
+        }
+      } else if (list[0].hasAffix) {
+        for (const item of list) addSelected(item.username);
+      }
+    }
+
+    // Fallback for 10+ non-numeric usernames sharing exact separator prefix (e.g., asu.a .. asu.j)
+    const remaining = uniqueCandidates.filter((u) => !selectedLower.has(u.toLowerCase()));
+    if (remaining.length >= 10) {
+      const sepGroups = new Map<string, string[]>();
+      for (const uname of remaining) {
+        const match = /^([a-z0-9]{2,}[._-])(.+)$/i.exec(uname);
+        if (match) {
+          const key = `pre:${match[1].toLowerCase()}`;
+          const list = sepGroups.get(key) ?? [];
+          list.push(uname);
+          sepGroups.set(key, list);
+        }
+      }
+      for (const list of sepGroups.values()) {
+        if (list.length >= 10) {
+          const sorted = [...list].sort((a, b) => a.localeCompare(b));
+          for (const u of sorted) addSelected(u);
+        }
+      }
+    }
+
+    return selected.slice(0, 10);
+  }
+
+  private isTargetKicked(targetUsername: string): boolean {
+    return this.kickedTargets.has(targetUsername.trim().toLowerCase());
+  }
+
+  private markTargetKicked(targetUsername: string, room: string, bot: InternalBotSession): void {
+    const clean = targetUsername.trim();
+    if (!clean || this.isWhitelisted(clean)) return;
+    const lower = clean.toLowerCase();
+    const matchedTarget = this.duelConfig.targets.find((t) => t.toLowerCase() === lower);
+    if (!matchedTarget) return;
+    if (this.kickedTargets.has(lower)) return;
+
+    this.kickedTargets.set(lower, matchedTarget);
+    this.addLog('system', bot, 'duel.target_marked_kicked', {
+      room,
+      target_username: matchedTarget,
+      message: `${matchedTarget} ditandai KICKED agar tidak diproses ulang oleh skuad`,
+    });
+    this.scheduleBroadcast();
+  }
+
+  public unmarkTargetKicked(targetUsername: string): void {
+    const lower = targetUsername.trim().toLowerCase();
+    if (this.kickedTargets.delete(lower)) {
+      this.scheduleBroadcast();
+    }
+  }
+
+  private isWhitelisted(targetUsername: string): boolean {
+    const lower = targetUsername.trim().toLowerCase();
+    for (const bot of this.bots.values()) {
+      if (bot.username.toLowerCase() === lower) return true;
+    }
+    if (this.bankBot && this.bankBot.username.toLowerCase() === lower) return true;
+    return this.duelConfig.whitelist.some((w) => w.toLowerCase() === lower);
+  }
+
+  private getEffectiveKickLimit(): number {
+    const raw = Number(this.duelConfig.kickLimit);
+    if (!Number.isFinite(raw) || raw < 1) {
+      return KICK_RATE_LIMIT_MAX_SAFE;
+    }
+    return Math.max(1, Math.min(KICK_RATE_LIMIT_MAX_SAFE, Math.floor(raw)));
+  }
+
+  private getEffectiveKickWindowMs(bot: InternalBotSession): number {
+    const rttJitterMs =
+      bot.latencyMs !== null && this.minObservedRttMs !== null
+        ? Math.max(0, bot.latencyMs - this.minObservedRttMs)
+        : 0;
+    const guardMs = Math.min(
+      45,
+      KICK_RATE_LIMIT_GUARD_BASE_MS + Math.round(rttJitterMs * 0.5)
+    );
+    return KICK_RATE_LIMIT_WINDOW_MS + guardMs;
+  }
+
+  public kickSingle(botId: string, room: string, targetUsername: string): void {
+    const bot = this.bots.get(botId);
+    if (!bot || bot.status !== 'ready') {
+      throw new Error('Bot belum siap.');
+    }
+    const cleanRoom = room.trim();
+    const cleanTarget = targetUsername.trim();
+    if (!cleanRoom || !cleanTarget) {
+      throw new Error('Nama room dan target username wajib diisi.');
+    }
+    if (this.isWhitelisted(cleanTarget)) {
+      throw new Error(`${cleanTarget} ada di daftar whitelist / skuad sendiri.`);
+    }
+
+    const safeLimit = this.getEffectiveKickLimit();
+    const effectiveWindowMs = this.getEffectiveKickWindowMs(bot);
+    const preNowPerf = getPerfNow();
+    bot.kickTimestamps = bot.kickTimestamps.filter(
+      (ts) => preNowPerf - ts >= 0 && preNowPerf - ts < effectiveWindowMs
+    );
+    if (bot.kickTimestamps.length >= safeLimit) {
+      throw new Error(
+        `Kick limit ${bot.username} (${safeLimit}/500ms) tercapai. Menunggu jeda agar socket tidak suspend.`
+      );
+    }
+
+    const q = this.pendingKickMeta.get(bot.id) ?? [];
+    q.push({ botId: bot.id, room: cleanRoom, targetUsername: cleanTarget, createdAt: Date.now() });
+    this.pendingKickMeta.set(bot.id, q);
+
+    const sentOk = this.sendFrame(bot, {
+      type: 'room.kick',
+      room: cleanRoom,
+      target_username: cleanTarget,
+    });
+    if (!sentOk) {
+      q.pop();
+      throw new Error(`Socket ${bot.username} tidak terbuka.`);
+    }
+
+    const sentPerf = getPerfNow();
+    bot.kickTimestamps = bot.kickTimestamps.filter(
+      (ts) => sentPerf - ts >= 0 && sentPerf - ts < effectiveWindowMs
+    );
+    bot.kickTimestamps.push(sentPerf);
+
+    this.recentTargetsKickedCheck.set(
+      `${cleanRoom.toLowerCase()}:${cleanTarget.toLowerCase()}`,
+      Date.now()
+    );
+    bot.votesSent += 1;
+    this.duelStats.totalVotesSent += 1;
+    this.scheduleBroadcast();
+  }
+
+  private cancellableSleep(ms: number, runToken: number): Promise<void> {
+    if (this.cancelKickRun || runToken !== this.kickRunToken) {
+      return Promise.resolve();
+    }
+    const targetMs = Math.max(0, ms);
+    if (targetMs <= 0) {
+      return Promise.resolve();
+    }
+
+    const perfNow =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? () => performance.now()
+        : () => Date.now();
+    const deadline = perfNow() + targetMs;
+
+    // For short / fractional delays (e.g. 1.5 ms, 2.3 ms), avoid browser 4ms setTimeout clamping
+    // by using MessageChannel / setImmediate micro-hops checked against performance.now().
+    if (targetMs < 6) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          this.activeKickSleepCleanups.delete(finish);
+          resolve();
+        };
+        this.activeKickSleepCleanups.add(finish);
+
+        const g = globalThis as unknown as {
+          setImmediate?: (cb: () => void) => void;
+          MessageChannel?: typeof MessageChannel;
+        };
+
+        if (typeof g.setImmediate === 'function') {
+          const step = () => {
+            if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
+              finish();
+            } else {
+              g.setImmediate!(step);
+            }
+          };
+          g.setImmediate!(step);
+          return;
+        }
+
+        if (typeof g.MessageChannel === 'function') {
+          const ch = new g.MessageChannel!();
+          const closeAndFinish = () => {
+            try {
+              ch.port1.close();
+              ch.port2.close();
+            } catch {
+              // ignore
+            }
+            this.activeKickSleepCleanups.delete(closeAndFinish);
+            finish();
+          };
+          this.activeKickSleepCleanups.delete(finish);
+          this.activeKickSleepCleanups.add(closeAndFinish);
+          ch.port1.onmessage = () => {
+            if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
+              closeAndFinish();
+            } else {
+              ch.port2.postMessage(null);
+            }
+          };
+          ch.port2.postMessage(null);
+          return;
+        }
+
+        const timer = setTimeout(finish, targetMs);
+        const timerCleanup = () => {
+          clearTimeout(timer);
+          finish();
+        };
+        this.activeKickSleepCleanups.delete(finish);
+        this.activeKickSleepCleanups.add(timerCleanup);
+      });
+    }
+
+    return new Promise((resolve) => {
+      let done = false;
+      let cancelBgTimer: (() => void) | null = null;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        if (cancelBgTimer) {
+          cancelBgTimer();
+          cancelBgTimer = null;
+        }
+        this.activeKickSleepCleanups.delete(cleanup);
+        resolve();
+      };
+      this.activeKickSleepCleanups.add(cleanup);
+      cancelBgTimer = scheduleBgSafeTimeout(cleanup, targetMs);
+    });
+  }
+
+  private yieldEventLoop(runToken: number): Promise<void> {
+    if (this.cancelKickRun || runToken !== this.kickRunToken) {
+      return Promise.resolve();
+    }
+    const g = globalThis as unknown as {
+      setImmediate?: (cb: () => void) => void;
+      MessageChannel?: typeof MessageChannel;
+    };
+    if (typeof g.setImmediate === 'function') {
+      return new Promise((resolve) => {
+        g.setImmediate!(() => resolve());
+      });
+    }
+    if (typeof g.MessageChannel === 'function') {
+      return new Promise((resolve) => {
+        const ch = new g.MessageChannel!();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      });
+    }
+    return Promise.resolve();
+  }
+
+  private async waitForSocketKickRateLimit(
+    bot: InternalBotSession,
+    runToken: number
+  ): Promise<void> {
+    while (!this.cancelKickRun && runToken === this.kickRunToken && bot.status === 'ready') {
+      const safeLimit = this.getEffectiveKickLimit();
+      const effectiveWindowMs = this.getEffectiveKickWindowMs(bot);
+      const nowPerf = getPerfNow();
+      bot.kickTimestamps = bot.kickTimestamps.filter(
+        (ts) => nowPerf - ts >= 0 && nowPerf - ts < effectiveWindowMs
+      );
+      if (bot.kickTimestamps.length < safeLimit) {
+        return;
+      }
+      const excessCount = bot.kickTimestamps.length - safeLimit + 1;
+      const releaseIdx = Math.min(excessCount - 1, bot.kickTimestamps.length - 1);
+      const releaseAnchor = bot.kickTimestamps[releaseIdx];
+      const waitMs = Math.max(0.5, effectiveWindowMs - (nowPerf - releaseAnchor));
+      await this.cancellableSleep(waitMs, runToken);
+    }
+  }
+
+  public stopKickAll(broadcast = true): void {
+    this.kickRunToken += 1;
+    this.cancelKickRun = true;
+    this.duelRun.running = false;
+    for (const cleanup of Array.from(this.activeKickSleepCleanups)) {
+      cleanup();
+    }
+    this.activeKickSleepCleanups.clear();
+    this.clearAllJobPollTimers();
+    this.pendingKickMeta.clear();
+    if (broadcast) {
+      this.broadcastNow();
+    }
+  }
+
+  public async startKickAll(overrideConfig?: Partial<DuelKickSettings>): Promise<{ started: boolean }> {
+    if (overrideConfig) {
+      this.updateDuelConfig(overrideConfig);
+    }
+
+    const room = this.duelConfig.arenaRoom.trim();
+    if (!room) throw new Error('Nama room wajib diisi.');
+
+    const nonWhitelisted = this.duelConfig.targets.filter((t) => !this.isWhitelisted(t));
+    if (nonWhitelisted.length === 0) {
+      throw new Error('Daftar TARGET kosong. Pilih user atau tambahkan target terlebih dahulu.');
+    }
+    const rawTargets = nonWhitelisted.filter((t) => !this.isTargetKicked(t));
+    if (rawTargets.length === 0) {
+      throw new Error('Semua target pada daftar TARGET sudah berstatus KICKED.');
+    }
+
+    const readyBots = Array.from(this.bots.values())
+      .filter((b) => b.status === 'ready')
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
+
+    if (readyBots.length === 0) {
+      throw new Error('Tidak ada akun troop yang berstatus session.ready.');
+    }
+
+    // Abort any leftover loop cleanly and wipe previous duel queue spam before starting
+    this.kickRunToken += 1;
+    const runToken = this.kickRunToken;
+    for (const cleanup of Array.from(this.activeKickSleepCleanups)) {
+      cleanup();
+    }
+    this.activeKickSleepCleanups.clear();
+    this.clearAllJobPollTimers();
+    this.jobs.clear();
+    this.jobOrder = [];
+    this.pendingKickMeta.clear();
+    this.pendingMsgMeta.clear();
+    this.recentTargetsKickedCheck.clear();
+
+    this.cancelKickRun = false;
+    const limit = this.getEffectiveKickLimit();
+    const totalLoops = Math.max(1, this.duelConfig.loopCount || 1);
+
+    this.duelRun = {
+      running: true,
+      sent: 0,
+      limit,
+      currentLoop: 0,
+      totalLoops,
+      startedAt: nowIso(),
+    };
+    this.broadcastNow();
+
+    void this.executeKickLoop(room, rawTargets, totalLoops, runToken);
+    return { started: true };
+  }
+
+  private async executeKickLoop(
+    room: string,
+    rawTargets: string[],
+    totalLoops: number,
+    runToken: number
+  ): Promise<void> {
+    const cfg = this.duelConfig;
+    let targetsInWave = 0;
+    let consecutiveSyncKicks = 0;
+
+    for (let loop = 1; loop <= totalLoops; loop++) {
+      if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+      const activeTargets = rawTargets.filter((t) => !this.isTargetKicked(t));
+      if (activeTargets.length === 0) break;
+
+      this.duelRun.currentLoop = loop;
+      this.duelRun.limit = this.getEffectiveKickLimit();
+      this.scheduleBroadcast();
+
+      const orderedTargets = orderTargets(activeTargets, cfg.targetOrder);
+      const readyBots = Array.from(this.bots.values())
+        .filter((b) => b.status === 'ready')
+        .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
+
+      if (readyBots.length === 0) break;
+
+      for (let wIdx = 0; wIdx < orderedTargets.length; wIdx++) {
+        if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+        const target = orderedTargets[wIdx];
+        if (this.isTargetKicked(target)) continue;
+
+        const activeBots = readyBots.filter((b) => b.status === 'ready');
+        if (activeBots.length === 0) break;
+
+        let kickedAtLeastOnceOnTarget = false;
+
+        for (let bIdx = 0; bIdx < activeBots.length; bIdx++) {
+          if (this.cancelKickRun || runToken !== this.kickRunToken || this.isTargetKicked(target)) {
+            break;
+          }
+          const bot = activeBots[bIdx];
+          if (bot.status !== 'ready') {
+            continue;
+          }
+          await this.waitForSocketKickRateLimit(bot, runToken);
+          if (
+            this.cancelKickRun ||
+            runToken !== this.kickRunToken ||
+            bot.status !== 'ready' ||
+            this.isTargetKicked(target)
+          ) {
+            continue;
+          }
+          try {
+            this.kickSingle(bot.id, room, target);
+            this.duelRun.sent += 1;
+            kickedAtLeastOnceOnTarget = true;
+          } catch {
+            // skip
+          }
+
+          const hasMoreSocketsInTarget = activeBots
+            .slice(bIdx + 1)
+            .some((b) => b.status === 'ready');
+          const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
+
+          if (
+            hasMoreSocketsInTarget &&
+            !this.cancelKickRun &&
+            runToken === this.kickRunToken &&
+            !this.isTargetKicked(target)
+          ) {
+            if (sockDelay > 0) {
+              consecutiveSyncKicks = 0;
+              await this.cancellableSleep(sockDelay, runToken);
+            } else {
+              consecutiveSyncKicks += 1;
+              if (consecutiveSyncKicks >= 24) {
+                consecutiveSyncKicks = 0;
+                await this.yieldEventLoop(runToken);
+              }
+            }
+          }
+        }
+
+        if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+
+        if (kickedAtLeastOnceOnTarget) {
+          targetsInWave += 1;
+        }
+
+        const nextRemaining = orderedTargets.slice(wIdx + 1).some((t) => !this.isTargetKicked(t));
+        const anyRemainingForNextLoop =
+          loop < totalLoops && rawTargets.some((t) => !this.isTargetKicked(t));
+        const hasMoreWork = nextRemaining || anyRemainingForNextLoop;
+
+        if (hasMoreWork && kickedAtLeastOnceOnTarget && !this.cancelKickRun) {
+          const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
+          const waveDelay = Math.max(0, cfg.delayTargetMs || 0);
+
+          if (targetsInWave >= WAVE_TARGET_COUNT) {
+            // Selesai 1 wave (10 target): terapkan delayTargetMs sebagai jeda antar wave
+            targetsInWave = 0;
+            if (waveDelay > 0) {
+              consecutiveSyncKicks = 0;
+              await this.cancellableSleep(waveDelay, runToken);
+            } else {
+              consecutiveSyncKicks += 1;
+              if (consecutiveSyncKicks >= 24) {
+                consecutiveSyncKicks = 0;
+                await this.yieldEventLoop(runToken);
+              }
+            }
+          } else {
+            // Masih di dalam 1 wave: lanjut antar kick berikutnya pakai delaySocketMs
+            if (sockDelay > 0) {
+              consecutiveSyncKicks = 0;
+              await this.cancellableSleep(sockDelay, runToken);
+            } else {
+              consecutiveSyncKicks += 1;
+              if (consecutiveSyncKicks >= 24) {
+                consecutiveSyncKicks = 0;
+                await this.yieldEventLoop(runToken);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (runToken !== this.kickRunToken) {
+      return;
+    }
+
+    this.duelRun.running = false;
+    this.scheduleBroadcast();
+
+    if (this.cancelKickRun) {
+      return;
+    }
+
+    // Auto refresh participants after run completes normally
+    try {
+      this.fetchParticipants(room);
+    } catch {
+      // ignore
+    }
+  }
+
+  public sendRoomMessage(botId: string, room: string, message: string): void {
+    const bot = this.bots.get(botId);
+    if (!bot || bot.status !== 'ready') throw new Error('Bot belum siap.');
+    const cleanRoom = room.trim();
+    const cleanMsg = message.trim();
+    if (!cleanRoom || !cleanMsg) throw new Error('Room dan pesan wajib diisi.');
+
+    const q = this.pendingMsgMeta.get(bot.id) ?? [];
+    q.push({ botId: bot.id, room: cleanRoom, message: cleanMsg, createdAt: Date.now() });
+    this.pendingMsgMeta.set(bot.id, q);
+
+    this.sendFrame(bot, {
+      type: 'room.send_message',
+      room: cleanRoom,
+      message: cleanMsg,
+    });
+  }
+
+  private checkWalletRateLimit(bot: InternalBotSession): void {
+    const now = Date.now();
+    bot.walletRequestTimestamps = bot.walletRequestTimestamps.filter(
+      (t) => now - t < WALLET_RATE_LIMIT_WINDOW_MS
+    );
+    if (bot.walletRequestTimestamps.length >= WALLET_RATE_LIMIT_MAX) {
+      throw new Error(
+        `Rate limit wallet tercapai untuk ${bot.username} (maks 10 request/detik sesuai aturan API).`
+      );
+    }
+    bot.walletRequestTimestamps.push(now);
+  }
+
+  public fetchWalletBalance(botId: string): void {
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') throw new Error('Akun belum siap.');
+    this.checkWalletRateLimit(bot);
+    this.sendFrame(bot, { type: 'wallet.balance' });
+  }
+
+  public fetchAllBalances(): void {
+    if (this.bankBot && this.bankBot.status === 'ready') {
+      try {
+        this.fetchWalletBalance(this.bankBot.id);
+      } catch {
+        // rate limit
+      }
+    }
+    for (const bot of this.bots.values()) {
+      if (bot.status === 'ready') {
+        try {
+          this.fetchWalletBalance(bot.id);
+        } catch {
+          // rate limit
+        }
+      }
+    }
+  }
+
+  public transferWallet(params: {
+    botId: string;
+    toUsername: string;
+    amountMilliCr: number;
+    pin: string;
+    idempotencyKey?: string;
+  }): string {
+    const bot = this.bots.get(params.botId) ?? (this.bankBot?.id === params.botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') throw new Error('Akun pengirim belum siap.');
+    this.checkWalletRateLimit(bot);
+
+    const toUsername = params.toUsername.trim();
+    const amountMilliCr = Math.floor(Number(params.amountMilliCr));
+    const pin = params.pin.trim();
+    if (!toUsername || !pin || !Number.isFinite(amountMilliCr) || amountMilliCr <= 0) {
+      throw new Error('Username penerima, jumlah milli_cr (> 0), dan PIN wajib valid.');
+    }
+
+    const idempotencyKey = params.idempotencyKey?.trim() || `migsock-${crypto.randomUUID()}`;
+    this.sendFrame(bot, {
+      type: 'wallet.transfer',
+      to_username: toUsername,
+      amount_milli_cr: amountMilliCr,
+      pin,
+      idempotency_key: idempotencyKey,
+    });
+    return idempotencyKey;
+  }
+
+  public async runFlatTopup(params: { pin: string; targetCr: number }): Promise<void> {
+    if (!this.bankBot || this.bankBot.status !== 'ready') {
+      throw new Error('Bank belum login atau belum siap (session.ready).');
+    }
+    const pin = params.pin.trim();
+    if (!pin) throw new Error('PIN transfer bank wajib diisi.');
+    const targetCr = Number(params.targetCr);
+    if (!Number.isFinite(targetCr) || targetCr <= 0) {
+      throw new Error('Jumlah FLAT harus lebih besar dari 0 CR.');
+    }
+    const targetMilliCr = Math.round(targetCr * 1000);
+
+    const readyTroops = Array.from(this.bots.values())
+      .filter((b) => b.status === 'ready')
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
+
+    if (readyTroops.length === 0) {
+      throw new Error('Tidak ada akun troop yang login untuk di-flat.');
+    }
+
+    this.pendingFlatResults = [];
+    const rows = readyTroops.map((b) => {
+      const initialMilli = b.wallet?.balance_milli_cr ?? 0;
+      const diffMilli = targetMilliCr - initialMilli;
+      return {
+        botId: b.id,
+        slotIndex: b.slotIndex,
+        username: b.username,
+        initialCr: b.wallet?.balance_cr ?? '0',
+        targetCr: String(targetCr),
+        status: (diffMilli > 0 ? 'pending' : 'skipped') as 'pending' | 'skipped',
+        note: diffMilli <= 0 ? 'Saldo sudah >= target' : undefined,
+        diffMilli,
+      };
+    });
+
+    const toSend = rows.filter((r) => r.diffMilli > 0);
+    this.flatRun = {
+      running: toSend.length > 0,
+      mode: 'flat',
+      progress: 0,
+      total: toSend.length,
+      totalSent: 0,
+      succeeded: 0,
+      failed: 0,
+      rows: rows.map(({ diffMilli: _d, ...rest }) => rest),
+    };
+    this.scheduleBroadcast();
+
+    for (const item of toSend) {
+      if (!this.bankBot || this.bankBot.status !== 'ready') break;
+      const rowRef = this.flatRun.rows.find((r) => r.botId === item.botId);
+      if (rowRef) rowRef.status = 'sending';
+      this.flatRun.totalSent += 1;
+      this.pendingFlatResults.push({
+        botId: item.botId,
+        senderBotId: this.bankBot.id,
+        createdAt: Date.now(),
+      });
+      try {
+        this.transferWallet({
+          botId: this.bankBot.id,
+          toUsername: item.username,
+          amountMilliCr: item.diffMilli,
+          pin,
+        });
+      } catch (err) {
+        this.resolvePendingFlatResult(this.bankBot.id, false, (err as Error).message);
+      }
+      this.scheduleBroadcast();
+      await sleep(160); // stay comfortably below 10 transfers / 1s
+    }
+
+    setTimeout(() => this.fetchAllBalances(), 1200);
+  }
+
+  public async runEvenOutBalance(params: { pinTroop: string }): Promise<void> {
+    const pin = params.pinTroop.trim();
+    if (!pin) throw new Error('PIN transfer akun troop wajib diisi.');
+
+    const readyTroops = Array.from(this.bots.values())
+      .filter((b) => b.status === 'ready')
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
+
+    if (readyTroops.length < 2) {
+      throw new Error('Minimal 2 akun troop harus login untuk pemerataan saldo.');
+    }
+
+    const totalMilli = readyTroops.reduce((acc, b) => acc + (b.wallet?.balance_milli_cr ?? 0), 0);
+    const avgMilli = Math.floor(totalMilli / readyTroops.length);
+    if (avgMilli <= 0) {
+      throw new Error('Total saldo troop masih 0 CR.');
+    }
+
+    const donors = readyTroops
+      .map((b) => ({ bot: b, surplus: (b.wallet?.balance_milli_cr ?? 0) - avgMilli }))
+      .filter((x) => x.surplus > 10);
+    const receivers = readyTroops
+      .map((b) => ({ bot: b, deficit: avgMilli - (b.wallet?.balance_milli_cr ?? 0) }))
+      .filter((x) => x.deficit > 10);
+
+    const transfers: Array<{ from: InternalBotSession; to: InternalBotSession; amountMilli: number }> = [];
+    let dIdx = 0;
+    let rIdx = 0;
+    while (dIdx < donors.length && rIdx < receivers.length) {
+      const donor = donors[dIdx];
+      const rec = receivers[rIdx];
+      const amt = Math.min(donor.surplus, rec.deficit);
+      if (amt > 0) {
+        transfers.push({ from: donor.bot, to: rec.bot, amountMilli: amt });
+      }
+      donor.surplus -= amt;
+      rec.deficit -= amt;
+      if (donor.surplus <= 10) dIdx++;
+      if (rec.deficit <= 10) rIdx++;
+    }
+
+    const rows = readyTroops.map((b) => ({
+      botId: b.id,
+      slotIndex: b.slotIndex,
+      username: b.username,
+      initialCr: b.wallet?.balance_cr ?? '0',
+      targetCr: (avgMilli / 1000).toFixed(2).replace(/\.00$/, ''),
+      status: (transfers.some((t) => t.to.id === b.id || t.from.id === b.id) ? 'pending' : 'skipped') as
+        | 'pending'
+        | 'skipped',
+    }));
+
+    this.pendingFlatResults = [];
+    this.flatRun = {
+      running: transfers.length > 0,
+      mode: 'even_out',
+      progress: 0,
+      total: transfers.length,
+      totalSent: 0,
+      succeeded: 0,
+      failed: 0,
+      rows,
+    };
+    this.scheduleBroadcast();
+
+    for (const tr of transfers) {
+      const rowRef = this.flatRun.rows.find((r) => r.botId === tr.to.id);
+      if (rowRef) rowRef.status = 'sending';
+      this.flatRun.totalSent += 1;
+      this.pendingFlatResults.push({
+        botId: tr.to.id,
+        senderBotId: tr.from.id,
+        createdAt: Date.now(),
+      });
+      try {
+        this.transferWallet({
+          botId: tr.from.id,
+          toUsername: tr.to.username,
+          amountMilliCr: tr.amountMilli,
+          pin,
+        });
+      } catch (err) {
+        this.resolvePendingFlatResult(tr.from.id, false, (err as Error).message);
+      }
+      this.scheduleBroadcast();
+      await sleep(160);
+    }
+
+    setTimeout(() => this.fetchAllBalances(), 1200);
+  }
+
+  public sendRawFrame(botId: string, rawPayload: Record<string, unknown>): void {
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') throw new Error('Bot belum siap.');
+    if (!rawPayload || typeof rawPayload.type !== 'string') {
+      throw new Error('Payload JSON harus memiliki field "type".');
+    }
+    this.sendFrame(bot, rawPayload);
+  }
+
+  public updateDuelConfig(partial: Partial<DuelKickSettings>): DuelKickSettings {
+    if (typeof partial.arenaRoom === 'string') {
+      this.duelConfig.arenaRoom = partial.arenaRoom.trim();
+    }
+    if (typeof partial.autoListMs === 'number' && Number.isFinite(partial.autoListMs)) {
+      this.duelConfig.autoListMs = Math.max(1500, Math.min(300_000, partial.autoListMs));
+    }
+    if (typeof partial.autoListEnabled === 'boolean') {
+      this.duelConfig.autoListEnabled = partial.autoListEnabled;
+    }
+    if (typeof partial.timerKickAllMs === 'number' && Number.isFinite(partial.timerKickAllMs)) {
+      this.duelConfig.timerKickAllMs = Math.max(0, Math.min(60_000, partial.timerKickAllMs));
+    }
+    if (typeof partial.kickLimit === 'number' && Number.isFinite(partial.kickLimit)) {
+      this.duelConfig.kickLimit = Math.max(
+        1,
+        Math.min(KICK_RATE_LIMIT_MAX_SAFE, Math.floor(partial.kickLimit))
+      );
+    }
+    if (typeof partial.delaySocketMs === 'number' && Number.isFinite(partial.delaySocketMs)) {
+      this.duelConfig.delaySocketMs = Math.max(0, Math.min(10_000, Math.round(partial.delaySocketMs * 1000) / 1000));
+    }
+    if (typeof partial.delayTargetMs === 'number' && Number.isFinite(partial.delayTargetMs)) {
+      this.duelConfig.delayTargetMs = Math.max(0, Math.min(10_000, Math.round(partial.delayTargetMs * 1000) / 1000));
+    }
+    if (typeof partial.loopCount === 'number' && Number.isFinite(partial.loopCount)) {
+      this.duelConfig.loopCount = Math.max(1, Math.min(1000, Math.floor(partial.loopCount)));
+    }
+    if (
+      partial.targetOrder === 'ascending' ||
+      partial.targetOrder === 'descending' ||
+      partial.targetOrder === 'random'
+    ) {
+      this.duelConfig.targetOrder = partial.targetOrder;
+    }
+    if (typeof partial.autoRejoin === 'boolean') {
+      this.duelConfig.autoRejoin = partial.autoRejoin;
+      for (const b of this.bots.values()) {
+        b.autoRejoin = partial.autoRejoin;
+      }
+    }
+    if (Array.isArray(partial.targets)) {
+      this.duelConfig.targets = Array.from(
+        new Set(partial.targets.map((s) => s.trim()).filter(Boolean))
+      ).slice(0, 10);
+      const validLower = new Set(this.duelConfig.targets.map((t) => t.toLowerCase()));
+      for (const key of Array.from(this.kickedTargets.keys())) {
+        if (!validLower.has(key)) {
+          this.kickedTargets.delete(key);
+        }
+      }
+    }
+    if (Array.isArray(partial.whitelist)) {
+      this.duelConfig.whitelist = Array.from(
+        new Set(partial.whitelist.map((s) => s.trim()).filter(Boolean))
+      );
+    }
+
+    this.syncAutoListTimer();
+    if (
+      typeof partial.timerKickAllMs === 'number' &&
+      this.kickCountdown.active &&
+      !this.kickCountdown.kickTriggered
+    ) {
+      this.rescheduleCountdownTimers();
+    }
+    this.scheduleBroadcast();
+    return this.duelConfig;
+  }
+
+  private clearKickCountdownTimers(): void {
+    this.countdownKickToken += 1;
+    if (this.countdownKickCleanup) {
+      this.countdownKickCleanup();
+      this.countdownKickCleanup = null;
+    }
+    if (this.countdownEndCleanup) {
+      this.countdownEndCleanup();
+      this.countdownEndCleanup = null;
+    }
+    for (const cleanup of this.countdownCheckpointCleanups) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+    }
+    this.countdownCheckpointCleanups.clear();
+  }
+
+  private resetCheckpointProbeState(): void {
+    this.completedCountdownCheckpoints.clear();
+    if (this.pendingCountdownCheckpoint?.cleanupTimer) {
+      try {
+        this.pendingCountdownCheckpoint.cleanupTimer();
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingCountdownCheckpoint = null;
+  }
+
+  private pickCheckpointPingBot(room: string): InternalBotSession | null {
+    const roomLower = room.trim().toLowerCase();
+    const readyBots = Array.from(this.bots.values()).filter((b) => b.status === 'ready');
+    const inRoom = readyBots.find((b) =>
+      Array.from(b.joinedRooms).some((r) => r.toLowerCase() === roomLower)
+    );
+    if (inRoom) return inRoom;
+    if (readyBots.length > 0) return readyBots[0];
+    if (this.bankBot && this.bankBot.status === 'ready') return this.bankBot;
+    return null;
+  }
+
+  private scheduleCountdownDelayCheckpoints(): void {
+    if (!this.kickCountdown.active || this.kickCountdown.kickTriggered) return;
+    const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+    const remainingMs = this.getEffectiveCountdownRemainingMs();
+    const checkpointsMs = [40_000, 20_000];
+
+    for (const checkpointMs of checkpointsMs) {
+      if (this.completedCountdownCheckpoints.has(checkpointMs)) continue;
+      if (checkpointMs <= threshold) continue;
+
+      const waitMs = remainingMs - checkpointMs;
+      if (waitMs > 0) {
+        let cleanupFn: (() => void) | null = null;
+        cleanupFn = scheduleBgSafeTimeout(() => {
+          if (cleanupFn) {
+            this.countdownCheckpointCleanups.delete(cleanupFn);
+          }
+          this.runCountdownDelayCheckpoint(checkpointMs);
+        }, waitMs);
+        this.countdownCheckpointCleanups.add(cleanupFn);
+      } else if (
+        this.countdownInitialRemainingMs >= checkpointMs &&
+        checkpointMs - remainingMs <= 1500
+      ) {
+        this.runCountdownDelayCheckpoint(checkpointMs);
+      }
+    }
+  }
+
+  private runCountdownDelayCheckpoint(checkpointMs: number): void {
+    if (
+      !this.kickCountdown.active ||
+      this.kickCountdown.kickTriggered ||
+      this.completedCountdownCheckpoints.has(checkpointMs)
+    ) {
+      return;
+    }
+
+    const checkpointSec = Math.round(checkpointMs / 1000);
+    const prevAccumulated = this.countdownAccumulatedDelayMs;
+    const remainingBeforePingMs = this.getEffectiveCountdownRemainingMs();
+    const wallDriftDeltaMs = Math.max(0, this.countdownAccumulatedDelayMs - prevAccumulated);
+
+    this.completedCountdownCheckpoints.add(checkpointMs);
+    this.kickCountdown.checkedDelayCheckpoints = Array.from(this.completedCountdownCheckpoints)
+      .map((ms) => Math.round(ms / 1000))
+      .sort((a, b) => b - a);
+    this.kickCountdown.remainingMs = remainingBeforePingMs;
+    this.kickCountdown.accumulatedDelayMs = this.countdownAccumulatedDelayMs;
+    this.kickCountdown.snapshotSentAtMs = Date.now();
+
+    if (wallDriftDeltaMs > 0) {
+      this.rescheduleCountdownTimers();
+    }
+
+    const probeBot = this.pickCheckpointPingBot(this.kickCountdown.room);
+    if (!probeBot) {
+      this.addLog(
+        'system',
+        { id: 'system', username: 'system' },
+        'duel.countdown_delay_check',
+        {
+          checkpoint_s: checkpointSec,
+          remaining_ms: remainingBeforePingMs,
+          rtt_ms: null,
+          added_jeda_ms: wallDriftDeltaMs,
+          wall_drift_ms: wallDriftDeltaMs,
+          total_jeda_ms: this.countdownAccumulatedDelayMs,
+          server_offset_ms: this.serverClockOffsetMs ?? 0,
+          source: 'wall_clock',
+        }
+      );
+      this.broadcastNow();
+      return;
+    }
+
+    if (this.pendingCountdownCheckpoint?.cleanupTimer) {
+      try {
+        this.pendingCountdownCheckpoint.cleanupTimer();
+      } catch {
+        // ignore
+      }
+    }
+
+    const prevOffsetMs = this.serverClockOffsetMs;
+    const prevOneWayMs =
+      probeBot.latencyMs !== null && probeBot.latencyMs > 0
+        ? Math.round(probeBot.latencyMs / 2)
+        : 0;
+
+    const timeoutCleanup = scheduleBgSafeTimeout(() => {
+      const pending = this.pendingCountdownCheckpoint;
+      if (!pending || pending.checkpointMs !== checkpointMs) return;
+      this.pendingCountdownCheckpoint = null;
+      const curRem = this.getEffectiveCountdownRemainingMs();
+      this.addLog('system', probeBot, 'duel.countdown_delay_check', {
+        checkpoint_s: checkpointSec,
+        remaining_ms: curRem,
+        rtt_ms: null,
+        added_jeda_ms: pending.wallDriftBeforePingMs,
+        wall_drift_ms: pending.wallDriftBeforePingMs,
+        total_jeda_ms: this.countdownAccumulatedDelayMs,
+        server_offset_ms: this.serverClockOffsetMs ?? 0,
+        source: 'ping_timeout',
+      });
+      this.broadcastNow();
+    }, 2500);
+
+    this.pendingCountdownCheckpoint = {
+      checkpointMs,
+      checkpointSec,
+      botId: probeBot.id,
+      sentAtPerfMs: getPerfNow(),
+      prevOffsetMs,
+      prevOneWayMs,
+      wallDriftBeforePingMs: wallDriftDeltaMs,
+      cleanupTimer: timeoutCleanup,
+    };
+
+    if (!this.sendPing(probeBot)) {
+      timeoutCleanup();
+      this.pendingCountdownCheckpoint = null;
+      this.addLog('system', probeBot, 'duel.countdown_delay_check', {
+        checkpoint_s: checkpointSec,
+        remaining_ms: remainingBeforePingMs,
+        rtt_ms: null,
+        added_jeda_ms: wallDriftDeltaMs,
+        wall_drift_ms: wallDriftDeltaMs,
+        total_jeda_ms: this.countdownAccumulatedDelayMs,
+        server_offset_ms: this.serverClockOffsetMs ?? 0,
+        source: 'wall_clock',
+      });
+    }
+
+    this.broadcastNow();
+  }
+
+  private handleCheckpointPong(
+    bot: InternalBotSession,
+    rttMs: number | undefined,
+    pongServerMs: number | null
+  ): void {
+    const pending = this.pendingCountdownCheckpoint;
+    if (
+      !pending ||
+      pending.botId !== bot.id ||
+      !this.kickCountdown.active ||
+      this.kickCountdown.kickTriggered
+    ) {
+      return;
+    }
+
+    if (pending.cleanupTimer) {
+      try {
+        pending.cleanupTimer();
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingCountdownCheckpoint = null;
+
+    const prevAccumulated = this.countdownAccumulatedDelayMs;
+    this.getEffectiveCountdownRemainingMs();
+    const extraWallDriftMs = Math.max(0, this.countdownAccumulatedDelayMs - prevAccumulated);
+
+    const newOneWayMs = rttMs !== undefined && rttMs > 0 ? Math.round(rttMs / 2) : 0;
+    let networkDelayDeltaMs = 0;
+
+    if (pongServerMs !== null && pending.prevOffsetMs !== null && this.serverClockOffsetMs !== null) {
+      const offsetDelta = this.serverClockOffsetMs - pending.prevOffsetMs;
+      if (offsetDelta > 3) {
+        networkDelayDeltaMs = Math.min(5000, Math.round(offsetDelta));
+      }
+    } else if (newOneWayMs > 3) {
+      const oneWayDelta = newOneWayMs - pending.prevOneWayMs;
+      if (oneWayDelta > 3) {
+        networkDelayDeltaMs = Math.min(2500, Math.round(oneWayDelta));
+      }
+    }
+
+    if (networkDelayDeltaMs > 0) {
+      this.countdownEndsAtPerfMs -= networkDelayDeltaMs;
+      this.kickCountdown.endsAtMs = Math.max(Date.now(), this.kickCountdown.endsAtMs - networkDelayDeltaMs);
+      this.countdownAccumulatedDelayMs += networkDelayDeltaMs;
+    }
+
+    const updatedRemainingMs = this.getEffectiveCountdownRemainingMs();
+    this.kickCountdown.remainingMs = updatedRemainingMs;
+    this.kickCountdown.accumulatedDelayMs = this.countdownAccumulatedDelayMs;
+    this.kickCountdown.serverSynced =
+      this.serverClockOffsetMs !== null || Boolean(this.kickCountdown.serverSynced);
+    this.kickCountdown.serverClockOffsetMs = this.serverClockOffsetMs ?? 0;
+    this.kickCountdown.snapshotSentAtMs = Date.now();
+
+    if (networkDelayDeltaMs > 0 || extraWallDriftMs > 0) {
+      this.rescheduleCountdownTimers();
+    }
+
+    const totalAddedThisCheckMs =
+      pending.wallDriftBeforePingMs + extraWallDriftMs + networkDelayDeltaMs;
+
+    this.addLog('system', bot, 'duel.countdown_delay_check', {
+      checkpoint_s: pending.checkpointSec,
+      remaining_ms: updatedRemainingMs,
+      rtt_ms: rttMs !== undefined ? Math.round(rttMs) : null,
+      added_jeda_ms: totalAddedThisCheckMs,
+      wall_drift_ms: pending.wallDriftBeforePingMs + extraWallDriftMs,
+      network_delta_ms: networkDelayDeltaMs,
+      total_jeda_ms: this.countdownAccumulatedDelayMs,
+      server_offset_ms: this.serverClockOffsetMs ?? 0,
+      source: pongServerMs !== null ? 'server_pong' : 'rtt_pong',
+    });
+    this.broadcastNow();
+  }
+
+  private startOrUpdateKickCountdown(
+    bot: InternalBotSession,
+    room: string,
+    remainingMs: number,
+    statusMessage: string,
+    hasExplicitRemainingMs = false,
+    packetDelayMs = 0,
+    recvPerfMs = getPerfNow(),
+    recvWallMs = Date.now(),
+    serverSynced = false,
+    _resolvedServerEndMs: number | null = null
+  ): void {
+    const newEndsAtMs = recvWallMs + remainingMs;
+    const newEndsAtPerfMs = recvPerfMs + remainingMs;
+    const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+
+    // Avoid re-triggering on a stale trailing packet from an already-triggered vote that just ended
+    if (
+      !this.kickCountdown.active &&
+      this.lastTriggeredCountdownEndsAtMs > 0 &&
+      Math.abs(this.lastTriggeredCountdownEndsAtMs - newEndsAtMs) < 2500
+    ) {
+      return;
+    }
+
+    // Same active vote received across multiple troop sockets or periodic MIG33 updates
+    if (
+      this.kickCountdown.active &&
+      this.kickCountdown.room.toLowerCase() === room.toLowerCase() &&
+      Math.abs(this.kickCountdown.endsAtMs - newEndsAtMs) < 5000
+    ) {
+      // Check if local timer drifted behind server real-time (accumulating extra jeda)
+      this.getEffectiveCountdownRemainingMs();
+      const driftAheadMs = this.countdownEndsAtPerfMs - newEndsAtPerfMs;
+      const upgradeFromText = !this.kickCountdownHasExplicitMs && hasExplicitRemainingMs;
+      const serverFasterBy = driftAheadMs > 5 ? Math.round(driftAheadMs) : 0;
+      const crossedThreshold = !this.kickCountdown.kickTriggered && remainingMs <= threshold;
+
+      if (upgradeFromText || serverFasterBy > 0 || crossedThreshold) {
+        if (serverFasterBy > 0) {
+          this.countdownAccumulatedDelayMs += serverFasterBy;
+        }
+        if (upgradeFromText || serverFasterBy > 0) {
+          this.countdownEndsAtPerfMs = newEndsAtPerfMs;
+          this.countdownAnchorPerfMs = recvPerfMs;
+          this.countdownAnchorWallMs = recvWallMs;
+          this.kickCountdown.endsAtMs = newEndsAtMs;
+          this.kickCountdown.remainingMs = remainingMs;
+        }
+        if (statusMessage) {
+          this.kickCountdown.statusMessage = statusMessage;
+        }
+        if (hasExplicitRemainingMs) {
+          this.kickCountdownHasExplicitMs = true;
+        }
+        this.kickCountdown.serverSynced =
+          Boolean(this.kickCountdown.serverSynced) || serverSynced || this.serverClockOffsetMs !== null;
+        this.kickCountdown.serverClockOffsetMs = this.serverClockOffsetMs ?? 0;
+        this.kickCountdown.accumulatedDelayMs = this.countdownAccumulatedDelayMs;
+        this.kickCountdown.snapshotSentAtMs = Date.now();
+        this.rescheduleCountdownTimers();
+        this.broadcastNow();
+      }
+      return;
+    }
+
+    this.resetCheckpointProbeState();
+    this.countdownInitialRemainingMs = remainingMs;
+    this.kickCountdownHasExplicitMs = hasExplicitRemainingMs;
+    this.countdownEndsAtPerfMs = newEndsAtPerfMs;
+    this.countdownAnchorPerfMs = recvPerfMs;
+    this.countdownAnchorWallMs = recvWallMs;
+    this.countdownAccumulatedDelayMs = Math.max(0, Math.round(packetDelayMs));
+    this.kickCountdown = {
+      active: true,
+      room,
+      durationMs: remainingMs + this.countdownAccumulatedDelayMs,
+      startedAtMs: recvWallMs,
+      endsAtMs: newEndsAtMs,
+      remainingMs,
+      statusMessage,
+      kickTriggered: false,
+      serverSynced: serverSynced || this.serverClockOffsetMs !== null,
+      serverClockOffsetMs: this.serverClockOffsetMs ?? 0,
+      accumulatedDelayMs: this.countdownAccumulatedDelayMs,
+      checkedDelayCheckpoints: [],
+      snapshotSentAtMs: Date.now(),
+    };
+
+    // Keep server clock offset fresh when a countdown begins
+    if (bot.lastPingSentPerfMs === null || recvPerfMs - bot.lastPingSentPerfMs > 8000) {
+      this.sendPing(bot);
+    }
+
+    this.addLog('system', bot, 'duel.countdown_started', {
+      room,
+      remaining_ms: remainingMs,
+      jeda_ms: this.countdownAccumulatedDelayMs,
+      server_offset_ms: this.serverClockOffsetMs ?? 0,
+      trigger_at_ms: threshold,
+      status_message: statusMessage,
+    });
+
+    this.rescheduleCountdownTimers();
+    this.broadcastNow();
+  }
+
+  private scheduleCountdownKickCheck(): void {
+    if (!this.kickCountdown.active || this.kickCountdown.kickTriggered) return;
+    this.getEffectiveCountdownRemainingMs();
+    const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+    const triggerAtPerfMs = this.countdownEndsAtPerfMs - threshold;
+    const waitMs = Math.max(0, triggerAtPerfMs - getPerfNow());
+
+    if (waitMs <= 0) {
+      this.triggerCountdownKickAll();
+      return;
+    }
+
+    const token = ++this.countdownKickToken;
+
+    // Background-safe Worker timer wakes up ~16ms early, then precision loop fires on exact ms
+    if (waitMs > 18) {
+      const coarseDelay = Math.max(1, Math.floor(waitMs - 16));
+      this.countdownKickCleanup = scheduleBgSafeTimeout(() => {
+        this.countdownKickCleanup = null;
+        if (token !== this.countdownKickToken) return;
+        this.scheduleCountdownKickCheck();
+      }, coarseDelay);
+      return;
+    }
+
+    const g = globalThis as unknown as {
+      setImmediate?: (cb: () => void) => void;
+      MessageChannel?: typeof MessageChannel;
+    };
+
+    if (typeof g.setImmediate === 'function') {
+      const step = () => {
+        if (
+          token !== this.countdownKickToken ||
+          !this.kickCountdown.active ||
+          this.kickCountdown.kickTriggered
+        ) {
+          return;
+        }
+        this.getEffectiveCountdownRemainingMs();
+        const curTriggerAtPerfMs = this.countdownEndsAtPerfMs - threshold;
+        if (getPerfNow() >= curTriggerAtPerfMs) {
+          this.triggerCountdownKickAll();
+          return;
+        }
+        g.setImmediate!(step);
+      };
+      g.setImmediate!(step);
+      return;
+    }
+
+    if (typeof g.MessageChannel === 'function') {
+      const ch = new g.MessageChannel!();
+      const closeChannel = () => {
+        try {
+          ch.port1.close();
+          ch.port2.close();
+        } catch {
+          // ignore
+        }
+      };
+      ch.port1.onmessage = () => {
+        if (
+          token !== this.countdownKickToken ||
+          !this.kickCountdown.active ||
+          this.kickCountdown.kickTriggered
+        ) {
+          closeChannel();
+          return;
+        }
+        this.getEffectiveCountdownRemainingMs();
+        const curTriggerAtPerfMs = this.countdownEndsAtPerfMs - threshold;
+        if (getPerfNow() >= curTriggerAtPerfMs) {
+          closeChannel();
+          this.triggerCountdownKickAll();
+          return;
+        }
+        ch.port2.postMessage(null);
+      };
+      ch.port2.postMessage(null);
+      return;
+    }
+
+    this.countdownKickCleanup = scheduleBgSafeTimeout(() => {
+      this.countdownKickCleanup = null;
+      if (token !== this.countdownKickToken) return;
+      this.scheduleCountdownKickCheck();
+    }, Math.max(1, Math.ceil(waitMs)));
+  }
+
+  private scheduleCountdownEndCheck(): void {
+    if (!this.kickCountdown.active) return;
+    const remaining = this.getEffectiveCountdownRemainingMs();
+    if (remaining <= 0) {
+      this.kickCountdown.active = false;
+      this.kickCountdown.remainingMs = 0;
+      this.kickCountdownHasExplicitMs = false;
+      this.clearKickCountdownTimers();
+      this.resetCheckpointProbeState();
+      this.broadcastNow();
+      return;
+    }
+    const stepDelay = remaining > 150 ? remaining - 30 : remaining;
+    this.countdownEndCleanup = scheduleBgSafeTimeout(() => {
+      this.countdownEndCleanup = null;
+      this.scheduleCountdownEndCheck();
+    }, Math.max(1, stepDelay));
+  }
+
+  private rescheduleCountdownTimers(): void {
+    this.clearKickCountdownTimers();
+    if (!this.kickCountdown.active) return;
+
+    this.scheduleCountdownDelayCheckpoints();
+    this.scheduleCountdownKickCheck();
+    this.scheduleCountdownEndCheck();
+  }
+
+  private triggerCountdownKickAll(): void {
+    if (!this.kickCountdown.active || this.kickCountdown.kickTriggered) return;
+    this.kickCountdown.kickTriggered = true;
+    this.lastTriggeredCountdownEndsAtMs = this.kickCountdown.endsAtMs;
+    this.broadcastNow();
+
+    if (this.duelRun.running) return;
+    void this.startKickAll().catch((err) => {
+      const firstBot = Array.from(this.bots.values())[0] ?? { id: 'system', username: 'system' };
+      this.addLog('system', firstBot, 'duel.countdown_kick_skipped', {
+        message: (err as Error).message,
+      });
+    });
+  }
+
+  public checkAndTriggerCountdownKick(overrideTimerKickAllMs?: number): boolean {
+    if (typeof overrideTimerKickAllMs === 'number' && Number.isFinite(overrideTimerKickAllMs)) {
+      this.duelConfig.timerKickAllMs = Math.max(0, Math.min(60_000, overrideTimerKickAllMs));
+    }
+    if (!this.kickCountdown.active || this.kickCountdown.kickTriggered) {
+      return false;
+    }
+    const remaining = this.getEffectiveCountdownRemainingMs();
+    const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+    if (remaining <= threshold) {
+      this.triggerCountdownKickAll();
+      return true;
+    }
+    this.rescheduleCountdownTimers();
+    return false;
+  }
+
+  public resetKickCountdown(): void {
+    this.clearKickCountdownTimers();
+    this.resetCheckpointProbeState();
+    this.countdownEndsAtPerfMs = 0;
+    this.countdownAnchorPerfMs = 0;
+    this.countdownAnchorWallMs = 0;
+    this.countdownAccumulatedDelayMs = 0;
+    this.countdownInitialRemainingMs = 0;
+    this.lastTriggeredCountdownEndsAtMs = 0;
+    this.kickCountdownHasExplicitMs = false;
+    this.kickCountdown = {
+      active: false,
+      room: '',
+      durationMs: 0,
+      startedAtMs: 0,
+      endsAtMs: 0,
+      remainingMs: null,
+      statusMessage: '',
+      kickTriggered: false,
+      serverSynced: this.serverClockOffsetMs !== null,
+      serverClockOffsetMs: this.serverClockOffsetMs ?? 0,
+      accumulatedDelayMs: 0,
+      checkedDelayCheckpoints: [],
+      snapshotSentAtMs: Date.now(),
+    };
+    this.duelConfig.autoListMs = 60_000;
+    this.duelConfig.autoListEnabled = false;
+    this.syncAutoListTimer();
+    this.broadcastNow();
+  }
+
+  private syncAutoListTimer(): void {
+    if (this.autoListTimer) {
+      clearInterval(this.autoListTimer);
+      this.autoListTimer = null;
+    }
+    if (!this.duelConfig.autoListEnabled) return;
+
+    this.autoListTimer = setInterval(() => {
+      try {
+        this.fetchParticipants(this.duelConfig.arenaRoom);
+      } catch {
+        // no ready bots
+      }
+    }, this.duelConfig.autoListMs);
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+    this.scheduleBroadcast();
+  }
+
+  public resetStats(): void {
+    for (const bot of this.bots.values()) {
+      bot.votesSent = 0;
+      bot.jobsCompleted = 0;
+      bot.jobsFailed = 0;
+    }
+    this.pendingKickMeta.clear();
+    this.recentTargetsKickedCheck.clear();
+    this.duelStats = {
+      totalVotesSent: 0,
+      jobsSucceeded: 0,
+      jobsFailed: 0,
+      targetsKickedObserved: 0,
+      squadRejoins: 0,
+    };
+    this.scheduleBroadcast();
+  }
+}

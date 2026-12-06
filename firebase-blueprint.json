@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "LockGlobalConfig": {
+      "title": "LockGlobalConfig",
+      "description": "Global access lock configuration synced to web and Android localhost clients.",
+      "type": "object",
+      "properties": {
+        "allowedUsers": {
+          "type": "array",
+          "description": "Ordered list of allowed MIG33 usernames shown in login selector (1-100 entries)."
+        },
+        "deviceLockEnabled": {
+          "type": "boolean",
+          "description": "Whether device ID approval is enforced in addition to username lock."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the admin who updated the configuration."
+        }
+      },
+      "required": ["allowedUsers", "deviceLockEnabled", "updatedAt", "updatedByUid"]
+    },
+    "LockUser": {
+      "title": "LockUser",
+      "description": "Username-level lock record controlled by the owner.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9._-]{2,32}$",
+          "description": "Normalized MIG33 username."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether this username is permitted to log in."
+        },
+        "bypassDeviceLock": {
+          "type": "boolean",
+          "description": "Optional owner flag allowing this username to skip device ID binding."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the admin who updated this user."
+        }
+      },
+      "required": ["username", "enabled", "bypassDeviceLock", "createdAt", "updatedAt", "updatedByUid"]
+    },
+    "LockDevice": {
+      "title": "LockDevice",
+      "description": "Per-device lock and approval status for Android APK localhost and Web clients.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_-]{8,64}$",
+          "description": "Unique stable hardware/browser device identifier."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Human-readable device model or browser label."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android-apk", "web"],
+          "description": "Origin platform of the device."
+        },
+        "requestedUsername": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9._-]{2,32}$",
+          "description": "Username used when the device first requested approval."
+        },
+        "boundUsername": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^(|[a-z0-9._-]{2,32})$",
+          "description": "Empty string for any enabled user, or specific locked MIG33 username."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "blocked"],
+          "description": "Approval state of the device."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the device first registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last status change."
+        },
+        "approvedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Admin UID that approved or blocked this device (empty when pending)."
+        }
+      },
+      "required": [
+        "deviceId",
+        "label",
+        "platform",
+        "requestedUsername",
+        "boundUsername",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "approvedByUid"
+      ]
+    }
+  },
+  "firestore": {
+    "/lock_config/{configId}": {
+      "schema": { "$ref": "#/entities/LockGlobalConfig" },
+      "description": "Global lock settings and allowlisted username dropdown entries (document id: global)."
+    },
+    "/lock_users/{username}": {
+      "schema": { "$ref": "#/entities/LockUser" },
+      "description": "Username lock status records."
+    },
+    "/lock_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/LockDevice" },
+      "description": "Device lock & approval records for Android APK localhost and browser sessions."
+    }
+  }
+}

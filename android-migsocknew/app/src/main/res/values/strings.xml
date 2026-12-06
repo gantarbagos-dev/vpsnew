@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MIGSOCKNEW</string>
+    <string name="notif_channel_name">MIGSOCKNEW Latar Belakang</string>
+    <string name="notif_channel_desc">Menjaga server localhost, koneksi WebSocket, dan timer MIGSOCKNEW tetap aktif saat layar mati atau aplikasi di latar belakang.</string>
+    <string name="notif_title">MIGSOCKNEW aktif di latar belakang</string>
+    <string name="notif_body">Server localhost &amp; koneksi WebSocket tetap terjaga.</string>
+    <string name="notif_action_stop">Hentikan</string>
+</resources>

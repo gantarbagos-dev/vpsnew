@@ -1,0 +1,1437 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import WebSocket, { WebSocketServer } from 'ws';
+import { MigBotEngine, type EngineSocket } from './src/engine/migBotEngine.ts';
+import type {
+  AllowedAuthUser,
+  AuthStatusResponse,
+  BotConnectionStatus,
+  BotPublicState,
+  BotRole,
+  DuelKickSettings,
+  DuelRunStatus,
+  DuelStats,
+  EngineSnapshot,
+  FlatRunStatus,
+  KickCountdownState,
+  ManagedUserAccessRow,
+  ProtocolLogEntry,
+  RoomParticipant,
+  RoomTextEvent,
+  TargetOrder,
+  TrackedJob,
+  WalletInfo,
+} from './src/types.ts';
+
+const DEFAULT_ALLOWED_AUTH_USERS: readonly string[] = [
+  'janda',
+  'cunong',
+  'ciu',
+  'gan',
+  'socket',
+  'arya',
+  'din',
+];
+const OWNER_AUTH_USER = 'gan';
+const USERNAME_PATTERN = /^[a-z0-9._-]{2,32}$/;
+const AUTH_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const AUTH_STORE_DIR = path.resolve(process.cwd(), '.data');
+const AUTH_ALLOWLIST_PATH = path.resolve(AUTH_STORE_DIR, 'access-allowlist.json');
+const AUTH_SESSIONS_PATH = path.resolve(AUTH_STORE_DIR, 'auth-sessions.json');
+const LOGIN_REJECT_MESSAGE = 'Akses login ditolak, silahkan hubungi gantar';
+const DEVICE_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
+
+const MIG33_WS_URL = 'wss://developer.mig33.id/developer/ws';
+
+interface FirebaseClientConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+function loadFirebaseConfig(): FirebaseClientConfig | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Partial<FirebaseClientConfig>;
+    if (raw.projectId && raw.apiKey && raw.firestoreDatabaseId) {
+      return {
+        projectId: raw.projectId,
+        apiKey: raw.apiKey,
+        firestoreDatabaseId: raw.firestoreDatabaseId,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const FIREBASE_CFG = loadFirebaseConfig();
+
+type FirestoreValue =
+  | { stringValue: string }
+  | { booleanValue: boolean }
+  | { arrayValue: { values?: FirestoreValue[] } }
+  | { timestampValue: string };
+
+async function fetchFirestoreDoc(
+  collectionName: string,
+  docId: string
+): Promise<Record<string, FirestoreValue> | null> {
+  if (!FIREBASE_CFG) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_CFG.projectId
+  )}/databases/${encodeURIComponent(
+    FIREBASE_CFG.firestoreDatabaseId
+  )}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(
+    docId
+  )}?key=${encodeURIComponent(FIREBASE_CFG.apiKey)}`;
+
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+    if (res.status === 404) return null;
+    if (!res.ok) return null;
+    const data = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+    return data.fields ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readFsString(
+  fields: Record<string, FirestoreValue> | null,
+  key: string,
+  fallback = ''
+): string {
+  const val = fields?.[key];
+  if (val && 'stringValue' in val && typeof val.stringValue === 'string') {
+    return val.stringValue;
+  }
+  return fallback;
+}
+
+function readFsBool(
+  fields: Record<string, FirestoreValue> | null,
+  key: string,
+  fallback = false
+): boolean {
+  const val = fields?.[key];
+  if (val && 'booleanValue' in val && typeof val.booleanValue === 'boolean') {
+    return val.booleanValue;
+  }
+  return fallback;
+}
+
+function readFsStringArray(
+  fields: Record<string, FirestoreValue> | null,
+  key: string
+): string[] | null {
+  const val = fields?.[key];
+  if (!val || !('arrayValue' in val) || !Array.isArray(val.arrayValue?.values)) {
+    return null;
+  }
+  return val.arrayValue.values
+    .map((item) => ('stringValue' in item && typeof item.stringValue === 'string' ? item.stringValue : ''))
+    .filter(Boolean);
+}
+
+async function registerPendingDeviceInFirestore(params: {
+  deviceId: string;
+  label: string;
+  platform: 'android-apk' | 'web';
+  username: string;
+}): Promise<boolean> {
+  if (!FIREBASE_CFG) return false;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    FIREBASE_CFG.projectId
+  )}/databases/${encodeURIComponent(
+    FIREBASE_CFG.firestoreDatabaseId
+  )}/documents:commit?key=${encodeURIComponent(FIREBASE_CFG.apiKey)}`;
+
+  const docName = `projects/${FIREBASE_CFG.projectId}/databases/${FIREBASE_CFG.firestoreDatabaseId}/documents/lock_devices/${params.deviceId}`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(4500),
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields: {
+                deviceId: { stringValue: params.deviceId },
+                label: { stringValue: params.label.slice(0, 120) || 'Web Browser' },
+                platform: { stringValue: params.platform },
+                requestedUsername: { stringValue: params.username },
+                boundUsername: { stringValue: '' },
+                status: { stringValue: 'pending' },
+                approvedByUid: { stringValue: '' },
+              },
+            },
+            currentDocument: { exists: false },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        ],
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+
+interface PersistedAllowlistStore {
+  users: string[];
+  blocked: string[];
+}
+
+interface ActiveAuthSession {
+  user: AllowedAuthUser;
+  expiresAt: number;
+  sockets: Set<WebSocket>;
+}
+
+interface RateLimitBucket {
+  fails: number;
+  firstFailAt: number;
+  blockedUntil: number;
+}
+
+class AuthManager {
+  private allowedUsers: string[] = [...DEFAULT_ALLOWED_AUTH_USERS];
+  private blockedUsers = new Set<string>();
+  private sessions = new Map<string, ActiveAuthSession>();
+  private rateLimits = new Map<string, RateLimitBucket>();
+
+  constructor() {
+    this.loadAllowlist();
+    this.loadSessions();
+  }
+
+  private loadSessions(): void {
+    try {
+      if (!fs.existsSync(AUTH_SESSIONS_PATH)) return;
+      const raw = fs.readFileSync(AUTH_SESSIONS_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const item of parsed) {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { tokenHash?: unknown }).tokenHash === 'string' &&
+          typeof (item as { user?: unknown }).user === 'string' &&
+          typeof (item as { expiresAt?: unknown }).expiresAt === 'number'
+        ) {
+          const entry = item as { tokenHash: string; user: string; expiresAt: number };
+          const normUser = entry.user.trim().toLowerCase();
+          if (entry.tokenHash.length === 64 && USERNAME_PATTERN.test(normUser) && entry.expiresAt > now) {
+            this.sessions.set(entry.tokenHash, {
+              user: normUser,
+              expiresAt: entry.expiresAt,
+              sockets: new Set(),
+            });
+          }
+        }
+      }
+    } catch {
+      this.sessions.clear();
+    }
+  }
+
+  private saveSessions(): void {
+    try {
+      if (!fs.existsSync(AUTH_STORE_DIR)) {
+        fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
+      }
+      const now = Date.now();
+      const rows: Array<{ tokenHash: string; user: AllowedAuthUser; expiresAt: number }> = [];
+      for (const [tokenHash, s] of this.sessions.entries()) {
+        if (s.expiresAt > now) {
+          rows.push({ tokenHash, user: s.user, expiresAt: s.expiresAt });
+        }
+      }
+      const tmpPath = `${AUTH_SESSIONS_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(rows, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, AUTH_SESSIONS_PATH);
+    } catch {
+      // ignore session persistence errors
+    }
+  }
+
+  private loadAllowlist(): void {
+    try {
+      if (!fs.existsSync(AUTH_ALLOWLIST_PATH)) return;
+      const raw = fs.readFileSync(AUTH_ALLOWLIST_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedAllowlistStore>;
+      if (parsed && Array.isArray(parsed.users)) {
+        const cleanUsers: string[] = [];
+        for (const u of parsed.users) {
+          if (typeof u === 'string') {
+            const norm = u.trim().toLowerCase();
+            if (USERNAME_PATTERN.test(norm) && !cleanUsers.includes(norm)) {
+              cleanUsers.push(norm);
+            }
+          }
+        }
+        if (!cleanUsers.includes(OWNER_AUTH_USER)) {
+          cleanUsers.push(OWNER_AUTH_USER);
+        }
+        if (cleanUsers.length > 0) {
+          this.allowedUsers = cleanUsers;
+        }
+      }
+      if (parsed && Array.isArray(parsed.blocked)) {
+        for (const u of parsed.blocked) {
+          if (typeof u === 'string') {
+            const norm = u.trim().toLowerCase();
+            if (norm !== OWNER_AUTH_USER && this.allowedUsers.includes(norm)) {
+              this.blockedUsers.add(norm);
+            }
+          }
+        }
+      }
+    } catch {
+      this.allowedUsers = [...DEFAULT_ALLOWED_AUTH_USERS];
+      this.blockedUsers.clear();
+    }
+  }
+
+  private saveAllowlist(): void {
+    if (!fs.existsSync(AUTH_STORE_DIR)) {
+      fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
+    }
+    const tmpPath = `${AUTH_ALLOWLIST_PATH}.tmp`;
+    const payload: PersistedAllowlistStore = {
+      users: [...this.allowedUsers],
+      blocked: Array.from(this.blockedUsers),
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, AUTH_ALLOWLIST_PATH);
+  }
+
+  private hashToken(token: string): string {
+    return crypto.createHash('sha256').update(token).digest('hex');
+  }
+
+  private isRateLimited(key: string): boolean {
+    const now = Date.now();
+    const bucket = this.rateLimits.get(key);
+    if (!bucket) return false;
+    if (bucket.blockedUntil > now) return true;
+    if (now - bucket.firstFailAt > 5 * 60 * 1000) {
+      this.rateLimits.delete(key);
+      return false;
+    }
+    return false;
+  }
+
+  private recordFailure(key: string): void {
+    const now = Date.now();
+    const curr = this.rateLimits.get(key);
+    if (!curr || now - curr.firstFailAt > 5 * 60 * 1000) {
+      this.rateLimits.set(key, { fails: 1, firstFailAt: now, blockedUntil: 0 });
+      return;
+    }
+    curr.fails += 1;
+    if (curr.fails >= 5) {
+      curr.blockedUntil = now + 90_000;
+    }
+  }
+
+  private clearFailure(key: string): void {
+    this.rateLimits.delete(key);
+  }
+
+  private verifyMig33WebSocketLogin(username: string, password: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let sentLogin = false;
+      const ws = new WebSocket(MIG33_WS_URL);
+
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1000, ok ? 'auth_ok' : 'auth_fail');
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          }
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        resolve(ok);
+      };
+
+      const timeout = setTimeout(() => {
+        finish(false);
+      }, 10_000);
+
+      ws.on('message', (rawData) => {
+        if (settled) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const type = typeof msg.type === 'string' ? msg.type : '';
+        const data = (msg.data && typeof msg.data === 'object' ? msg.data : {}) as Record<
+          string,
+          unknown
+        >;
+
+        if (type === 'auth.required' && !sentLogin) {
+          sentLogin = true;
+          ws.send(
+            JSON.stringify({
+              type: 'developer.login',
+              username,
+              password,
+            })
+          );
+          return;
+        }
+
+        if (type === 'session.ready' && sentLogin) {
+          const dev = (
+            data.developer && typeof data.developer === 'object'
+              ? data.developer
+              : msg.developer && typeof msg.developer === 'object'
+                ? msg.developer
+                : {}
+          ) as Record<string, unknown>;
+          const verifiedName =
+            typeof dev.username === 'string' ? dev.username.trim().toLowerCase() : username;
+          finish(verifiedName === username);
+          return;
+        }
+
+        if (type === 'error' || type === 'session.replaced') {
+          finish(false);
+        }
+      });
+
+      ws.on('error', () => {
+        finish(false);
+      });
+
+      ws.on('close', () => {
+        finish(false);
+      });
+    });
+  }
+
+  private createSession(user: AllowedAuthUser): string {
+    const now = Date.now();
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.expiresAt <= now) {
+        for (const ws of s.sockets) {
+          try {
+            ws.close(4001, 'Session expired');
+          } catch {
+            // ignore
+          }
+        }
+        this.sessions.delete(k);
+      }
+    }
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = this.hashToken(rawToken);
+    this.sessions.set(tokenHash, {
+      user,
+      expiresAt: now + AUTH_SESSION_TTL_MS,
+      sockets: new Set(),
+    });
+    this.saveSessions();
+    return rawToken;
+  }
+
+  public verifyToken(token: string | null | undefined): ActiveAuthSession | null {
+    if (!token || typeof token !== 'string') return null;
+    const tokenHash = this.hashToken(token.trim());
+    const session = this.sessions.get(tokenHash);
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
+      for (const ws of session.sockets) {
+        try {
+          ws.close(4001, 'Session expired');
+        } catch {
+          // ignore
+        }
+      }
+      this.sessions.delete(tokenHash);
+      this.saveSessions();
+      return null;
+    }
+    return session;
+  }
+
+  public attachSocket(token: string, ws: WebSocket): boolean {
+    const session = this.verifyToken(token);
+    if (!session) return false;
+    session.sockets.add(ws);
+    ws.on('close', () => {
+      session.sockets.delete(ws);
+    });
+    return true;
+  }
+
+  public logoutToken(token: string | null | undefined): void {
+    if (!token || typeof token !== 'string') return;
+    const tokenHash = this.hashToken(token.trim());
+    const session = this.sessions.get(tokenHash);
+    if (!session) return;
+    for (const ws of session.sockets) {
+      try {
+        ws.close(4001, 'Logged out');
+      } catch {
+        // ignore
+      }
+    }
+    this.sessions.delete(tokenHash);
+    this.saveSessions();
+  }
+
+  public revokeUserSessions(user: AllowedAuthUser): void {
+    let changed = false;
+    for (const [k, session] of this.sessions.entries()) {
+      if (session.user === user) {
+        for (const ws of session.sockets) {
+          try {
+            ws.close(4001, 'Access revoked');
+          } catch {
+            // ignore
+          }
+        }
+        this.sessions.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveSessions();
+    }
+  }
+
+  public async getStatusAsync(
+    token: string | null | undefined,
+    deviceIdRaw?: unknown
+  ): Promise<AuthStatusResponse> {
+    let session = this.verifyToken(token);
+    const globalDoc = await fetchFirestoreDoc('lock_config', 'global');
+    const cloudUsers = readFsStringArray(globalDoc, 'allowedUsers');
+    const cloudInitialized = Boolean(globalDoc && cloudUsers && cloudUsers.length > 0);
+    const allowedUsers = cloudInitialized
+      ? Array.from(
+          new Set(
+            [...(cloudUsers ?? []), OWNER_AUTH_USER]
+              .map((u) => u.trim().toLowerCase())
+              .filter((u) => USERNAME_PATTERN.test(u))
+          )
+        )
+      : [...this.allowedUsers];
+    if (cloudInitialized) {
+      this.allowedUsers = [...allowedUsers];
+    }
+    const deviceLockEnabled = cloudInitialized
+      ? readFsBool(globalDoc, 'deviceLockEnabled', true)
+      : true;
+
+    let lockReason: string | null = null;
+    if (session) {
+      const user = session.user;
+      if (cloudInitialized) {
+        const userDoc = await fetchFirestoreDoc('lock_users', user);
+        const userEnabled =
+          user === OWNER_AUTH_USER ? true : readFsBool(userDoc, 'enabled', false);
+        const bypassDeviceLock = readFsBool(userDoc, 'bypassDeviceLock', false);
+
+        if (
+          user !== OWNER_AUTH_USER &&
+          (!userDoc || !userEnabled || !allowedUsers.includes(user))
+        ) {
+          lockReason = `Username "${user}" dikunci atau tidak diizinkan oleh owner (gan).`;
+          this.logoutToken(token);
+          session = null;
+        } else if (deviceLockEnabled && !bypassDeviceLock) {
+          const rawDevId =
+            typeof deviceIdRaw === 'string' ? deviceIdRaw.trim().toLowerCase() : '';
+          if (DEVICE_ID_PATTERN.test(rawDevId)) {
+            const devDoc = await fetchFirestoreDoc('lock_devices', rawDevId);
+            if (!devDoc) {
+              lockReason = `Perangkat "${rawDevId}" belum terdaftar atau persetujuannya dihapus oleh owner (gan).`;
+              this.logoutToken(token);
+              session = null;
+            } else {
+              const status = readFsString(devDoc, 'status', 'pending');
+              const bound = readFsString(devDoc, 'boundUsername', '').trim().toLowerCase();
+              if (status !== 'approved') {
+                lockReason =
+                  status === 'blocked'
+                    ? `Perangkat "${rawDevId}" diblokir oleh owner (gan).`
+                    : `Perangkat "${rawDevId}" masih menunggu persetujuan owner (gan).`;
+                this.logoutToken(token);
+                session = null;
+              } else if (bound && bound !== user) {
+                lockReason = `Perangkat "${rawDevId}" dikunci khusus untuk username "${bound}".`;
+                this.logoutToken(token);
+                session = null;
+              }
+            }
+          }
+        }
+      } else if (
+        user !== OWNER_AUTH_USER &&
+        (!this.allowedUsers.includes(user) || this.blockedUsers.has(user))
+      ) {
+        lockReason = `Username "${user}" dikunci atau tidak diizinkan oleh owner (gan).`;
+        this.logoutToken(token);
+        session = null;
+      }
+
+      if (session) {
+        session.expiresAt = Date.now() + AUTH_SESSION_TTL_MS;
+        this.saveSessions();
+      }
+    }
+
+    return {
+      ok: true,
+      authenticated: Boolean(session),
+      user: session ? session.user : null,
+      isOwner: session?.user === OWNER_AUTH_USER,
+      allowedUsers,
+      deviceLockEnabled,
+      cloudLockInitialized: cloudInitialized,
+      lockReason,
+    };
+  }
+
+  public getStatus(token: string | null | undefined): AuthStatusResponse {
+    const session = this.verifyToken(token);
+    return {
+      ok: true,
+      authenticated: Boolean(session),
+      user: session ? session.user : null,
+      isOwner: session?.user === OWNER_AUTH_USER,
+      allowedUsers: [...this.allowedUsers],
+    };
+  }
+
+  public async login(
+    usernameRaw: unknown,
+    passwordRaw: unknown,
+    clientIp: string,
+    deviceInput?: { deviceId?: unknown; deviceLabel?: unknown; platform?: unknown }
+  ): Promise<{ token: string; user: AllowedAuthUser; isOwner: boolean }> {
+    const startMs = Date.now();
+    const failWithFloor = async (customMessage?: string): Promise<never> => {
+      const elapsed = Date.now() - startMs;
+      if (elapsed < 260) {
+        await sleep(260 - elapsed);
+      }
+      throw new Error(customMessage || LOGIN_REJECT_MESSAGE);
+    };
+
+    const ipKey = `ip:${clientIp}`;
+    if (this.isRateLimited(ipKey)) {
+      return failWithFloor();
+    }
+
+    if (typeof usernameRaw !== 'string' || typeof passwordRaw !== 'string') {
+      this.recordFailure(ipKey);
+      return failWithFloor();
+    }
+
+    const username = usernameRaw.trim().toLowerCase();
+    if (!USERNAME_PATTERN.test(username) || passwordRaw.length === 0) {
+      this.recordFailure(ipKey);
+      return failWithFloor();
+    }
+
+    const rawDeviceId =
+      typeof deviceInput?.deviceId === 'string' ? deviceInput.deviceId.trim().toLowerCase() : '';
+    const deviceLabel =
+      typeof deviceInput?.deviceLabel === 'string' && deviceInput.deviceLabel.trim()
+        ? deviceInput.deviceLabel.trim().slice(0, 120)
+        : 'Web Browser';
+    const platform: 'android-apk' | 'web' =
+      deviceInput?.platform === 'android-apk' ? 'android-apk' : 'web';
+
+    // Check central cloud lock first if initialized
+    const globalDoc = await fetchFirestoreDoc('lock_config', 'global');
+    const cloudUsers = readFsStringArray(globalDoc, 'allowedUsers');
+    const cloudInitialized = Boolean(globalDoc && cloudUsers && cloudUsers.length > 0);
+    let deviceLockEnabled = false;
+    let bypassDeviceLock = false;
+
+    if (cloudInitialized) {
+      const normalizedCloudUsers = Array.from(
+        new Set(
+          [...(cloudUsers ?? []), OWNER_AUTH_USER]
+            .map((u) => u.trim().toLowerCase())
+            .filter((u) => USERNAME_PATTERN.test(u))
+        )
+      );
+      this.allowedUsers = [...normalizedCloudUsers];
+      const userDoc = await fetchFirestoreDoc('lock_users', username);
+      const userEnabled =
+        username === OWNER_AUTH_USER ? true : readFsBool(userDoc, 'enabled', false);
+      if (
+        username !== OWNER_AUTH_USER &&
+        (!userDoc || !userEnabled || !normalizedCloudUsers.includes(username))
+      ) {
+        this.recordFailure(ipKey);
+        return failWithFloor(`Username "${username}" dikunci atau tidak diizinkan oleh owner (gan).`);
+      }
+
+      deviceLockEnabled = readFsBool(globalDoc, 'deviceLockEnabled', true);
+      bypassDeviceLock = readFsBool(userDoc, 'bypassDeviceLock', false);
+
+      if (deviceLockEnabled && !bypassDeviceLock) {
+        if (!DEVICE_ID_PATTERN.test(rawDeviceId)) {
+          this.recordFailure(ipKey);
+          return failWithFloor('ID Perangkat tidak valid atau tidak terbaca.');
+        }
+        const devDoc = await fetchFirestoreDoc('lock_devices', rawDeviceId);
+        if (devDoc) {
+          const status = readFsString(devDoc, 'status', 'pending');
+          const boundUsername = readFsString(devDoc, 'boundUsername', '').trim().toLowerCase();
+          if (status === 'blocked') {
+            this.recordFailure(ipKey);
+            return failWithFloor(`Perangkat "${rawDeviceId}" diblokir oleh owner (gan).`);
+          }
+          if (status === 'pending') {
+            return failWithFloor(
+              `Perangkat "${rawDeviceId}" masih menunggu persetujuan owner (gan).`
+            );
+          }
+          if (status === 'approved' && boundUsername && boundUsername !== username) {
+            this.recordFailure(ipKey);
+            return failWithFloor(
+              `Perangkat "${rawDeviceId}" dikunci khusus untuk username "${boundUsername}".`
+            );
+          }
+        }
+      }
+    } else {
+      if (!this.allowedUsers.includes(username)) {
+        this.recordFailure(ipKey);
+        return failWithFloor();
+      }
+      if (this.blockedUsers.has(username)) {
+        this.recordFailure(ipKey);
+        return failWithFloor();
+      }
+    }
+
+    const user = username as AllowedAuthUser;
+    const userIpKey = `user:${clientIp}:${user}`;
+    if (this.isRateLimited(userIpKey)) {
+      return failWithFloor();
+    }
+
+    const valid = await this.verifyMig33WebSocketLogin(user, passwordRaw);
+    if (!valid) {
+      this.recordFailure(ipKey);
+      this.recordFailure(userIpKey);
+      return failWithFloor();
+    }
+
+    // Post-MIG33 verification: if cloud device lock is active, require approved device (or register pending)
+    if (cloudInitialized && deviceLockEnabled && !bypassDeviceLock) {
+      const devDoc = await fetchFirestoreDoc('lock_devices', rawDeviceId);
+      if (!devDoc) {
+        await registerPendingDeviceInFirestore({
+          deviceId: rawDeviceId,
+          label: deviceLabel,
+          platform,
+          username: user,
+        });
+        return failWithFloor(
+          `Perangkat baru menunggu persetujuan owner (gan). Kirim ID Perangkat ini ke gan: ${rawDeviceId}`
+        );
+      }
+      const status = readFsString(devDoc, 'status', 'pending');
+      const boundUsername = readFsString(devDoc, 'boundUsername', '').trim().toLowerCase();
+      if (status !== 'approved') {
+        return failWithFloor(
+          status === 'blocked'
+            ? `Perangkat "${rawDeviceId}" telah diblokir oleh owner (gan).`
+            : `Perangkat "${rawDeviceId}" masih menunggu persetujuan owner (gan).`
+        );
+      }
+      if (boundUsername && boundUsername !== user) {
+        return failWithFloor(
+          `Perangkat "${rawDeviceId}" dikunci khusus untuk username "${boundUsername}".`
+        );
+      }
+    }
+
+    this.clearFailure(ipKey);
+    this.clearFailure(userIpKey);
+    const token = this.createSession(user);
+    return { token, user, isOwner: user === OWNER_AUTH_USER };
+  }
+
+  public listManagedUsers(): ManagedUserAccessRow[] {
+    return this.allowedUsers.map((username) => {
+      let activeSessions = 0;
+      const now = Date.now();
+      for (const s of this.sessions.values()) {
+        if (s.user === username && s.expiresAt > now) {
+          activeSessions += 1;
+        }
+      }
+      return {
+        username,
+        isOwner: username === OWNER_AUTH_USER,
+        enabled: username === OWNER_AUTH_USER ? true : !this.blockedUsers.has(username),
+        activeSessions,
+      };
+    });
+  }
+
+  public addManagedUser(usernameRaw: unknown): ManagedUserAccessRow[] {
+    if (typeof usernameRaw !== 'string') {
+      throw new Error('Username wajib diisi.');
+    }
+    const uname = usernameRaw.trim().toLowerCase();
+    if (!USERNAME_PATTERN.test(uname)) {
+      throw new Error('Username harus 2-32 karakter (huruf kecil, angka, titik, garis bawah, atau hubung).');
+    }
+    if (this.allowedUsers.includes(uname)) {
+      throw new Error(`Username "${uname}" sudah ada di daftar lock.`);
+    }
+    this.allowedUsers.push(uname);
+    this.blockedUsers.delete(uname);
+    this.saveAllowlist();
+    return this.listManagedUsers();
+  }
+
+  public removeManagedUser(usernameRaw: unknown): ManagedUserAccessRow[] {
+    if (typeof usernameRaw !== 'string') {
+      throw new Error('Username tidak valid.');
+    }
+    const uname = usernameRaw.trim().toLowerCase();
+    if (uname === OWNER_AUTH_USER) {
+      throw new Error('Akun owner (gan) tidak dapat dihapus.');
+    }
+    if (!this.allowedUsers.includes(uname)) {
+      throw new Error('Username tidak ditemukan di daftar lock.');
+    }
+    this.allowedUsers = this.allowedUsers.filter((u) => u !== uname);
+    this.blockedUsers.delete(uname);
+    this.revokeUserSessions(uname);
+    this.saveAllowlist();
+    return this.listManagedUsers();
+  }
+
+  public updateManagedUser(params: {
+    username?: unknown;
+    enabled?: unknown;
+  }): ManagedUserAccessRow[] {
+    if (typeof params.username !== 'string') {
+      throw new Error('Username tidak valid.');
+    }
+    const uname = params.username.trim().toLowerCase();
+    if (!this.allowedUsers.includes(uname)) {
+      throw new Error('Username tidak termasuk daftar yang diizinkan.');
+    }
+    if (uname === OWNER_AUTH_USER) {
+      throw new Error('Akun owner (gan) tidak dapat diblokir.');
+    }
+
+    const nextEnabled = params.enabled === true;
+    if (nextEnabled) {
+      this.blockedUsers.delete(uname);
+    } else {
+      this.blockedUsers.add(uname);
+      this.revokeUserSessions(uname);
+    }
+    this.saveAllowlist();
+    return this.listManagedUsers();
+  }
+
+  public syncManagedUsers(usersRaw: unknown): ManagedUserAccessRow[] {
+    if (!Array.isArray(usersRaw)) {
+      throw new Error('Daftar username tidak valid.');
+    }
+    const cleanUsers: string[] = [];
+    for (const item of usersRaw) {
+      if (typeof item === 'string') {
+        const norm = item.trim().toLowerCase();
+        if (USERNAME_PATTERN.test(norm) && !cleanUsers.includes(norm)) {
+          cleanUsers.push(norm);
+        }
+      }
+    }
+    if (!cleanUsers.includes(OWNER_AUTH_USER)) {
+      cleanUsers.push(OWNER_AUTH_USER);
+    }
+
+    const nextSet = new Set(cleanUsers);
+    for (const prevUser of this.allowedUsers) {
+      if (!nextSet.has(prevUser) && prevUser !== OWNER_AUTH_USER) {
+        this.blockedUsers.delete(prevUser);
+        this.revokeUserSessions(prevUser);
+      }
+    }
+
+    this.allowedUsers = cleanUsers;
+    this.saveAllowlist();
+    return this.listManagedUsers();
+  }
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string') return null;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match ? match[1].trim() : null;
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json());
+
+  const authManager = new AuthManager();
+  const engine = new MigBotEngine((url) => new WebSocket(url) as unknown as EngineSocket);
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, endpoint: MIG33_WS_URL });
+  });
+
+  app.get('/api/app-packages', (_req, res) => {
+    const apkPath = path.resolve(process.cwd(), 'public', 'MIGSOCKNEW.apk');
+    const zipPath = path.resolve(process.cwd(), 'public', 'MIGSOCKNEW-android-project.zip');
+    const apkStat = fs.existsSync(apkPath) ? fs.statSync(apkPath) : null;
+    const zipStat = fs.existsSync(zipPath) ? fs.statSync(zipPath) : null;
+    res.json({
+      apkReady: Boolean(apkStat && apkStat.size > 0),
+      apkSizeBytes: apkStat ? apkStat.size : 0,
+      zipReady: Boolean(zipStat && zipStat.size > 0),
+      zipSizeBytes: zipStat ? zipStat.size : 0,
+    });
+  });
+
+  app.get('/api/auth/status', async (req, res) => {
+    res.json(await authManager.getStatusAsync(extractBearerToken(req), req.query?.deviceId));
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { username, password, deviceId, deviceLabel, platform } = (req.body ?? {}) as {
+        username?: unknown;
+        password?: unknown;
+        deviceId?: unknown;
+        deviceLabel?: unknown;
+        platform?: unknown;
+      };
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const result = await authManager.login(username, password, clientIp, {
+        deviceId,
+        deviceLabel,
+        platform,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(401).json({ ok: false, error: (err as Error).message || LOGIN_REJECT_MESSAGE });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    authManager.logoutToken(extractBearerToken(req));
+    res.json({ ok: true });
+  });
+
+  app.use('/api', (req, res, next) => {
+    const session = authManager.verifyToken(extractBearerToken(req));
+    if (!session) {
+      res.status(401).json({ ok: false, error: LOGIN_REJECT_MESSAGE });
+      return;
+    }
+    (req as express.Request & { authUser?: AllowedAuthUser }).authUser = session.user;
+    next();
+  });
+
+  app.get('/api/auth/users', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya owner (gan) yang dapat mengakses menu ini.' });
+      return;
+    }
+    res.json({ ok: true, users: authManager.listManagedUsers() });
+  });
+
+  app.post('/api/auth/users/add', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya admin/owner (gan) yang dapat menambahkan username.' });
+      return;
+    }
+    try {
+      const users = authManager.addManagedUser((req.body ?? {})?.username);
+      res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/users/remove', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya admin/owner (gan) yang dapat menghapus username.' });
+      return;
+    }
+    try {
+      const users = authManager.removeManagedUser((req.body ?? {})?.username);
+      res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/users/update', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya owner (gan) yang dapat mengubah akses.' });
+      return;
+    }
+    try {
+      const users = authManager.updateManagedUser((req.body ?? {}) as {
+        username?: unknown;
+        enabled?: unknown;
+      });
+      res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/users/sync', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya owner (gan) yang dapat menyinkronkan akses.' });
+      return;
+    }
+    try {
+      const users = authManager.syncManagedUsers((req.body ?? {})?.users);
+      res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/state', (_req, res) => {
+    res.json(engine.getSnapshot());
+  });
+
+  app.post('/api/troops/login-all', (req, res) => {
+    try {
+      const { slots, connectNow } = req.body as {
+        slots?: Array<{ slotIndex: number; username: string; password: string }>;
+        connectNow?: boolean;
+      };
+      if (!Array.isArray(slots)) throw new Error('Data slot troop tidak valid.');
+      const bots = engine.syncTroopSlotsAndLogin(slots, connectNow !== false);
+      res.json({ ok: true, count: bots.length, bots });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/bots', (req, res) => {
+    try {
+      const { username, password, connectNow, slotIndex } = req.body as {
+        username?: string;
+        password?: string;
+        connectNow?: boolean;
+        slotIndex?: number;
+      };
+      const bot = engine.addBot(username ?? '', password ?? '', connectNow !== false, slotIndex ?? null);
+      res.json({ ok: true, bot });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/bots/:id/connect', (req, res) => {
+    try {
+      engine.connectBot(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/bots/:id/disconnect', (req, res) => {
+    engine.disconnectBot(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/bots/:id', (req, res) => {
+    engine.removeBot(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/bots/connect-all', (_req, res) => {
+    engine.connectAll();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/bots/disconnect-all', (_req, res) => {
+    engine.disconnectAll();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/bots/ping', (req, res) => {
+    try {
+      const { botId } = (req.body ?? {}) as { botId?: string };
+      if (botId) {
+        engine.pingBot(botId);
+        res.json({ ok: true, count: 1 });
+      } else {
+        const count = engine.pingAll();
+        res.json({ ok: true, count });
+      }
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/bank/login', (req, res) => {
+    try {
+      const { username, password } = req.body as { username?: string; password?: string };
+      const bank = engine.loginBank(username ?? '', password ?? '');
+      res.json({ ok: true, bank });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/bank/logout', (_req, res) => {
+    engine.logoutBank();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/rooms/join', (req, res) => {
+    try {
+      const { room, botId } = req.body as { room?: string; botId?: string };
+      if (botId) {
+        if (!room) throw new Error('Nama room wajib diisi.');
+        engine.joinRoom(botId, room);
+        res.json({ ok: true, dispatched: 1 });
+      } else {
+        const dispatched = engine.joinRoomAll(room ?? '');
+        res.json({ ok: true, dispatched });
+      }
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/rooms/leave', (req, res) => {
+    try {
+      const { room, botId } = req.body as { room?: string; botId?: string };
+      if (botId) {
+        if (!room) throw new Error('Nama room wajib diisi.');
+        engine.leaveRoom(botId, room);
+        res.json({ ok: true, dispatched: 1 });
+      } else {
+        const dispatched = engine.leaveRoomAll(room ?? '');
+        res.json({ ok: true, dispatched });
+      }
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/rooms/participants', (req, res) => {
+    try {
+      const { room, botId, autoDetectTargets } = req.body as {
+        room?: string;
+        botId?: string;
+        autoDetectTargets?: boolean;
+      };
+      engine.fetchParticipants(room ?? '', botId, autoDetectTargets === true);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/duel/kick-all', async (req, res) => {
+    try {
+      const result = await engine.startKickAll(req.body as Partial<DuelKickSettings>);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/duel/stop', (_req, res) => {
+    engine.stopKickAll();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/duel/config', (req, res) => {
+    const updated = engine.updateDuelConfig(req.body as Partial<DuelKickSettings>);
+    res.json({ ok: true, duelConfig: updated });
+  });
+
+  app.post('/api/duel/countdown/reset', (_req, res) => {
+    engine.resetKickCountdown();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/duel/countdown/trigger', (req, res) => {
+    const { timerKickAllMs } = (req.body ?? {}) as { timerKickAllMs?: number };
+    const triggered = engine.checkAndTriggerCountdownKick(timerKickAllMs);
+    res.json({ ok: true, triggered });
+  });
+
+  app.post('/api/duel/targets/unkick', (req, res) => {
+    const { username } = (req.body ?? {}) as { username?: string };
+    if (username) {
+      engine.unmarkTargetKicked(username);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/rooms/message', (req, res) => {
+    try {
+      const { botId, room, message } = req.body as {
+        botId?: string;
+        room?: string;
+        message?: string;
+      };
+      if (!botId) throw new Error('Pilih bot pengirim.');
+      engine.sendRoomMessage(botId, room ?? '', message ?? '');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/wallet/balance', (req, res) => {
+    try {
+      const { botId } = req.body as { botId?: string };
+      if (botId) {
+        engine.fetchWalletBalance(botId);
+      } else {
+        engine.fetchAllBalances();
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/wallet/transfer', (req, res) => {
+    try {
+      const { botId, toUsername, amountMilliCr, pin, idempotencyKey } = req.body as {
+        botId?: string;
+        toUsername?: string;
+        amountMilliCr?: number;
+        pin?: string;
+        idempotencyKey?: string;
+      };
+      if (!botId) throw new Error('Pilih akun pengirim.');
+      const usedKey = engine.transferWallet({
+        botId,
+        toUsername: toUsername ?? '',
+        amountMilliCr: Number(amountMilliCr),
+        pin: pin ?? '',
+        idempotencyKey,
+      });
+      res.json({ ok: true, idempotencyKey: usedKey });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/flat/run', async (req, res) => {
+    try {
+      const { pin, targetCr } = req.body as { pin?: string; targetCr?: number };
+      await engine.runFlatTopup({ pin: pin ?? '', targetCr: Number(targetCr) });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/flat/even-out', async (req, res) => {
+    try {
+      const { pinTroop } = req.body as { pinTroop?: string };
+      await engine.runEvenOutBalance({ pinTroop: pinTroop ?? '' });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/raw', (req, res) => {
+    try {
+      const { botId, payload } = req.body as {
+        botId?: string;
+        payload?: Record<string, unknown>;
+      };
+      if (!botId) throw new Error('Pilih bot terlebih dahulu.');
+      if (!payload) throw new Error('Payload JSON tidak valid.');
+      engine.sendRawFrame(botId, payload);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/logs/clear', (_req, res) => {
+    engine.clearLogs();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stats/reset', (_req, res) => {
+    engine.resetStats();
+    res.json({ ok: true });
+  });
+
+  const server = http.createServer(app);
+  const uiWss = new WebSocketServer({ server, path: '/api/ws' });
+  uiWss.on('connection', (ws) => {
+    let authed = false;
+    const authTimeout = setTimeout(() => {
+      if (!authed) {
+        try {
+          ws.close(4001, 'Auth timeout');
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000);
+
+    ws.once('message', (raw) => {
+      clearTimeout(authTimeout);
+      try {
+        const parsed = JSON.parse(raw.toString()) as { type?: string; token?: string };
+        if (
+          parsed.type === 'auth' &&
+          typeof parsed.token === 'string' &&
+          authManager.attachSocket(parsed.token, ws)
+        ) {
+          authed = true;
+          engine.registerUiClient(ws as unknown as EngineSocket);
+          return;
+        }
+      } catch {
+        // invalid frame
+      }
+      try {
+        ws.close(4001, 'Unauthorized');
+      } catch {
+        // ignore
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+    });
+  });
+
+  app.get('/MIGSOCKNEW.apk', (_req, res) => {
+    const apkPath = path.resolve(process.cwd(), 'public', 'MIGSOCKNEW.apk');
+    if (!fs.existsSync(apkPath)) {
+      res.status(404).send('MIGSOCKNEW.apk belum selesai dibuat.');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.download(apkPath, 'MIGSOCKNEW.apk');
+  });
+
+  app.get('/MIGSOCKNEW-android-project.zip', (_req, res) => {
+    const zipPath = path.resolve(process.cwd(), 'public', 'MIGSOCKNEW-android-project.zip');
+    if (!fs.existsSync(zipPath)) {
+      res.status(404).send('Not found');
+      return;
+    }
+    res.download(zipPath, 'MIGSOCKNEW-android-project.zip');
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) {
+          next();
+          return;
+        }
+        const patchedCode = transformed.code
+          .replace(
+            /transport\.connect\(createHMRHandler\(handleMessage\)\);?/,
+            '/* HMR WebSocket disabled */'
+          )
+          .replace(
+            /else throw new SendBeforeConnectError\("send was called before connect"\);/,
+            'else return;'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(patchedCode);
+      } catch {
+        next();
+      }
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`MIGSOCK Duel V2 server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

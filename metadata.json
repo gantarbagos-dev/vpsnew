@@ -1,0 +1,6 @@
+{
+  "name": "MigSock — Konsol Duel Kick Bot MigReborn",
+  "description": "Aplikasi multi-ID duel vote-kick bot MigReborn (mig33.id) berbasis WebSocket real-time dengan manajemen skuad, radar room, pelacak job, dan dompet CR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

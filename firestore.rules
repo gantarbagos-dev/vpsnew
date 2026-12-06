@@ -1,0 +1,227 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == 'gantarbagos30@gmail.com'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function isValidUsername(username) {
+      return username is string
+        && username.size() >= 2
+        && username.size() <= 32
+        && username.matches('^[a-z0-9._-]{2,32}$');
+    }
+
+    function isValidDeviceId(deviceId) {
+      return deviceId is string
+        && deviceId.size() >= 8
+        && deviceId.size() <= 64
+        && deviceId.matches('^[a-z0-9_-]{8,64}$');
+    }
+
+    function isValidConfigId(configId) {
+      return configId == 'global';
+    }
+
+    // Validation Blueprint: LockGlobalConfig
+    function isValidGlobalConfig(data) {
+      return data.keys().hasAll(['allowedUsers', 'deviceLockEnabled', 'updatedAt', 'updatedByUid'])
+        && data.keys().hasOnly(['allowedUsers', 'deviceLockEnabled', 'updatedAt', 'updatedByUid'])
+        && data.allowedUsers is list
+        && data.allowedUsers.size() >= 1
+        && data.allowedUsers.size() <= 100
+        && data.allowedUsers[0] is string
+        && data.allowedUsers[0].size() >= 2
+        && data.allowedUsers[0].size() <= 32
+        && data.deviceLockEnabled is bool
+        && data.updatedAt == request.time
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid;
+    }
+
+    // Validation Blueprint: LockUser
+    function isValidLockUser(data, pathUsername) {
+      return data.keys().hasAll(['username', 'enabled', 'bypassDeviceLock', 'createdAt', 'updatedAt', 'updatedByUid'])
+        && data.keys().hasOnly(['username', 'enabled', 'bypassDeviceLock', 'createdAt', 'updatedAt', 'updatedByUid'])
+        && isValidUsername(data.username)
+        && data.username == pathUsername
+        && data.enabled is bool
+        && (pathUsername != 'gan' || data.enabled == true)
+        && data.bypassDeviceLock is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid;
+    }
+
+    // Validation Blueprint: LockDevice
+    function isValidDeviceCommon(data, pathDeviceId) {
+      return data.keys().hasAll([
+          'deviceId',
+          'label',
+          'platform',
+          'requestedUsername',
+          'boundUsername',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'approvedByUid'
+        ])
+        && data.keys().hasOnly([
+          'deviceId',
+          'label',
+          'platform',
+          'requestedUsername',
+          'boundUsername',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'approvedByUid'
+        ])
+        && isValidDeviceId(data.deviceId)
+        && data.deviceId == pathDeviceId
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.platform in ['android-apk', 'web']
+        && isValidUsername(data.requestedUsername)
+        && data.boundUsername is string
+        && data.boundUsername.size() <= 32
+        && data.boundUsername.matches('^(|[a-z0-9._-]{2,32})$')
+        && data.status in ['pending', 'approved', 'blocked']
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time
+        && data.approvedByUid is string
+        && data.approvedByUid.size() <= 128;
+    }
+
+    function isValidPendingDeviceCreate(data, pathDeviceId) {
+      return isValidDeviceCommon(data, pathDeviceId)
+        && data.status == 'pending'
+        && data.boundUsername == ''
+        && data.approvedByUid == ''
+        && data.createdAt == request.time;
+    }
+
+    function isValidAdminDeviceCreate(data, pathDeviceId) {
+      return isSignedIn()
+        && isValidDeviceCommon(data, pathDeviceId)
+        && data.createdAt == request.time
+        && data.approvedByUid == request.auth.uid
+        && isAdmin();
+    }
+
+    function isValidAdminDeviceUpdate(data, prev, pathDeviceId) {
+      return isSignedIn()
+        && isValidDeviceCommon(data, pathDeviceId)
+        && data.deviceId == prev.deviceId
+        && data.createdAt == prev.createdAt
+        && data.approvedByUid == request.auth.uid
+        && data.diff(prev).affectedKeys().hasOnly([
+          'label',
+          'platform',
+          'requestedUsername',
+          'boundUsername',
+          'status',
+          'updatedAt',
+          'approvedByUid'
+        ])
+        && isAdmin();
+    }
+
+    // Admins registry (read-only by self/admin; never client-writable)
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && (request.auth.uid == adminUid || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Global Lock Config
+    match /lock_config/{configId} {
+      allow get: if isValidConfigId(configId);
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidConfigId(configId)
+        && isValidGlobalConfig(incoming())
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isValidConfigId(configId)
+        && isValidGlobalConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'allowedUsers',
+          'deviceLockEnabled',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && isAdmin();
+      allow delete: if false;
+    }
+
+    // Username Lock Records
+    match /lock_users/{username} {
+      allow get: if isValidUsername(username);
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidUsername(username)
+        && isValidLockUser(incoming(), username)
+        && incoming().createdAt == request.time
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isValidUsername(username)
+        && isValidLockUser(incoming(), username)
+        && incoming().username == existing().username
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'enabled',
+          'bypassDeviceLock',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && isAdmin();
+      allow delete: if isSignedIn() && isValidUsername(username) && username != 'gan' && isAdmin();
+    }
+
+    // Device Lock Records
+    match /lock_devices/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if isAdmin();
+      allow create: if isValidDeviceId(deviceId)
+        && (isValidPendingDeviceCreate(incoming(), deviceId) || isValidAdminDeviceCreate(incoming(), deviceId));
+      allow update: if isValidDeviceId(deviceId)
+        && isValidAdminDeviceUpdate(incoming(), existing(), deviceId);
+      allow delete: if isSignedIn() && isValidDeviceId(deviceId) && isAdmin();
+    }
+
+    // Connection test document
+    match /test/{docId} {
+      allow get: if isSignedIn() && docId == 'connection' && isAdmin();
+      allow list, create, update, delete: if false;
+    }
+  }
+}
