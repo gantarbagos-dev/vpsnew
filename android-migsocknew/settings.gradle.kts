@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MIGSOCKNEW"
+rootProject.name = "MIGNEWSGP"
 include(":app")

@@ -122,7 +122,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openExternalAdminAuth(): Boolean {
-            val authUrl = "http://localhost:$activeLocalPort/?apk_admin_auth=1"
+            val authUrl = if (isUsingEmbeddedLocal) {
+                "http://localhost:$activeLocalPort/?apk_admin_auth=1"
+            } else {
+                VPS_SERVER_URL
+            }
             return try {
                 val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
                     setPackage("com.android.chrome")
@@ -362,7 +366,7 @@ class MainActivity : AppCompatActivity() {
                     val scheme = uri.scheme?.lowercase().orEmpty()
                     val host = uri.host?.lowercase().orEmpty()
 
-                    if (scheme == "http" && (host == "localhost" || host == "127.0.0.1")) {
+                    if (scheme == "http" && (host == VPS_HOST || host == "localhost" || host == "127.0.0.1")) {
                         return false
                     }
                     if (scheme == "https" && (host.endsWith(".run.app") || host.endsWith(".mig33.id"))) {
@@ -429,15 +433,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun bootLocalhost() {
         bootExecutor.execute {
-            val externalAlive = isExternalLocalhost3000Alive()
-            val useEmbedded = !externalAlive
-            val targetUrl = if (externalAlive) {
-                activeLocalPort = 3000
-                "http://localhost:3000/"
-            } else {
-                val port = LocalMigServer.ensureStarted(applicationContext)
-                activeLocalPort = port
-                "http://localhost:$port/?apk_local=1"
+            val vpsAlive = isVpsServerAlive()
+            val externalAlive = if (!vpsAlive) isExternalLocalhost3000Alive() else false
+            val useEmbedded = !vpsAlive && !externalAlive
+            val targetUrl = when {
+                vpsAlive -> {
+                    activeLocalPort = 3001
+                    VPS_SERVER_URL
+                }
+                externalAlive -> {
+                    activeLocalPort = 3000
+                    "http://localhost:3000/"
+                }
+                else -> {
+                    val port = LocalMigServer.ensureStarted(applicationContext)
+                    activeLocalPort = port
+                    "http://localhost:$port/?apk_local=1"
+                }
             }
             isUsingEmbeddedLocal = useEmbedded
             runOnUiThread {
@@ -452,6 +464,29 @@ class MainActivity : AppCompatActivity() {
                     webView.loadUrl(targetUrl)
                 }
             }
+        }
+    }
+
+    private fun isVpsServerAlive(): Boolean {
+        return try {
+            val conn = (URL(VPS_HEALTH_URL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            val contentType = conn.contentType?.lowercase().orEmpty()
+            val body = if (code in 200..299 && contentType.contains("application/json")) {
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            } else {
+                ""
+            }
+            conn.disconnect()
+            if (body.isBlank()) return false
+            val json = JSONObject(body)
+            json.optBoolean("ok", false)
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -583,5 +618,11 @@ class MainActivity : AppCompatActivity() {
         bootExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val VPS_HOST = "43.128.92.248"
+        private const val VPS_SERVER_URL = "http://43.128.92.248:3001/"
+        private const val VPS_HEALTH_URL = "http://43.128.92.248:3001/api/health"
     }
 }

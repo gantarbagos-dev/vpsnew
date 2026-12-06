@@ -1,4 +1,4 @@
-name: Build MIGSOCKNEW APK
+name: Build MIGNEWSGP APK
 
 on:
   workflow_dispatch:
@@ -65,14 +65,14 @@ jobs:
         working-directory: android-migsocknew
         run: gradle assembleDebug --no-daemon
 
-      - name: Prepare MIGSOCKNEW.apk
+      - name: Prepare MIGNEWSGP.apk
         working-directory: android-migsocknew
         run: |
           mkdir -p build-output
-          cp app/build/outputs/apk/debug/app-debug.apk build-output/MIGSOCKNEW.apk
+          cp app/build/outputs/apk/debug/app-debug.apk build-output/MIGNEWSGP.apk
 
-      - name: Upload MIGSOCKNEW.apk
+      - name: Upload MIGNEWSGP.apk
         uses: actions/upload-artifact@v4
         with:
-          name: MIGSOCKNEW-APK
-          path: android-migsocknew/build-output/MIGSOCKNEW.apk
+          name: MIGNEWSGP-APK
+          path: android-migsocknew/build-output/MIGNEWSGP.apk

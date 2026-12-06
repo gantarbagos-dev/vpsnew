@@ -1,17 +1,16 @@
-# MIGSOCKNEW — Proyek Android (Mode Localhost & Latar Belakang)
+# MIGNEWSGP — Proyek Android (VPS & Latar Belakang)
 
-Aplikasi Android Kotlin **`MIGSOCKNEW`** menggunakan logo MigSock sebagai ikon launcher dan berjalan **langsung di `localhost` (`127.0.0.1`)** tanpa bergantung pada server Cloud Run eksternal:
-- **Server Localhost Tertanam (`LocalMigServer`)**: menyajikan antarmuka MigSock dari `assets/www/` pada `http://localhost:3000` (atau port lokal otomatis bila 3000 dipakai server lain), sekaligus jembatan WebSocket native (`OkHttp`) ke `wss://developer.mig33.id/developer/ws` sehingga login developer & semua bot berjalan langsung dari HP.
-- **Deteksi Otomatis `localhost:3000` Eksternal**: jika kamu menjalankan `node server.ts` di Termux pada `http://localhost:3000`, APK otomatis terhubung ke server Termux tersebut.
+Aplikasi Android Kotlin **`MIGNEWSGP`** menggunakan logo MigSock sebagai ikon launcher (`id.migsock.mignewsgp`) dan otomatis terhubung ke VPS **`http://43.128.92.248:3001/`** (dengan fallback ke `LocalMigServer` bila server VPS sedang tidak terjangkau):
+- **Koneksi Langsung ke VPS (`43.128.92.248:3001`)**: antarmuka, persetujuan device lock, dan sesi berjalan langsung dari VPS kamu.
 - **Foreground Service (`KeepAliveForegroundService`)**: aktif di latar belakang dengan `PARTIAL_WAKE_LOCK`, `WifiLock`, dan notifikasi persisten agar WebSocket & timer tetap jalan saat layar mati atau diminimalkan.
 
-## Cara Build `MIGSOCKNEW.apk`
+## Cara Build `MIGNEWSGP.apk`
 
 ### Opsi 1: Otomatis via GitHub Actions
 1. Push repository ini ke GitHub.
-2. Buka tab **Actions** → **Build MIGSOCKNEW APK** → **Run workflow**.
-3. Unduh artifact **`MIGSOCKNEW-APK`** yang berisi **`MIGSOCKNEW.apk`**.
+2. Buka tab **Actions** → **Build MIGNEWSGP APK** → **Run workflow**.
+3. Unduh artifact **`MIGNEWSGP-APK`** yang berisi **`MIGNEWSGP.apk`**.
 
-### Opsi 2: Lokal via Android Studio / Gradle
+### Opsi 2: Lokal / VPS via Gradle / Android Studio
 1. Pastikan aset web sudah disalin ke `android-migsocknew/app/src/main/assets/www/` (`npm run build && cp -r dist/* android-migsocknew/app/src/main/assets/www/`).
-2. Buka folder `android-migsocknew/` di **Android Studio** (JDK 17, Android SDK 34) → **Build APK(s)**.
+2. Di folder `android-migsocknew/`, jalankan `gradle assembleDebug --no-daemon` (JDK 17, Android SDK 34), lalu ambil hasil APK di `app/build/outputs/apk/debug/app-debug.apk` (atau buka folder `android-migsocknew/` di **Android Studio** → **Build APK(s)**).

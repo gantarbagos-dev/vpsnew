@@ -70,6 +70,7 @@ export function getClientDeviceIdentity(): ClientDeviceIdentity {
 
   const bridge = getAndroidBridge();
   const isApk =
+    Boolean(bridge?.getDeviceId) ||
     Boolean(bridge?.isLocalApk?.()) ||
     window.navigator.userAgent.includes('MigSockLocalApk/') ||
     window.localStorage.getItem('migsock_apk_local') === '1';
