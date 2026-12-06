@@ -178,6 +178,18 @@ export interface EngineSnapshot {
 
 export type AllowedAuthUser = string;
 
+export type DeviceLockStatus = 'pending' | 'approved' | 'blocked';
+
+export interface ManagedDeviceLockRow {
+  deviceId: string;
+  label: string;
+  platform: 'android-apk' | 'web';
+  requestedUsername: string;
+  boundUsername: string;
+  status: DeviceLockStatus;
+  updatedAtMs: number;
+}
+
 export interface AuthStatusResponse {
   ok: boolean;
   authenticated: boolean;
@@ -186,6 +198,8 @@ export interface AuthStatusResponse {
   allowedUsers: AllowedAuthUser[];
   deviceLockEnabled?: boolean;
   cloudLockInitialized?: boolean;
+  deviceStatus?: DeviceLockStatus | 'unregistered';
+  deviceBoundUsername?: string;
   lockReason?: string | null;
 }
 
@@ -193,6 +207,8 @@ export interface ManagedUserAccessRow {
   username: AllowedAuthUser;
   isOwner: boolean;
   enabled: boolean;
+  bypassDeviceLock?: boolean;
   activeSessions: number;
 }
+
 

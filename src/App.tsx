@@ -31,6 +31,7 @@ import {
   signInGoogleForApkBridge,
   watchActiveSessionLocks,
 } from './lib/lockService';
+import { isApkLocalMode } from './lib/localRuntime';
 import { FIREBASE_ADMIN_EMAIL } from './lib/firebase';
 
 class AppErrorBoundary extends React.Component<
@@ -242,32 +243,51 @@ function MigSockAppInner() {
 
   useEffect(() => {
     if (!isAuthenticated || !authUser) return;
-    const identity = getClientDeviceIdentity();
-    return watchActiveSessionLocks({
-      username: authUser,
-      deviceId: identity.deviceId,
-      onLocked: (reason) => {
-        void (async () => {
-          try {
-            await apiRequest('/api/bots/disconnect-all', 'POST');
-          } catch {
-            // ignore
-          }
-          try {
-            await apiRequest('/api/auth/logout', 'POST');
-          } catch {
-            // ignore
-          }
-          setAuthToken(null);
-          setLocalAuthToken(null);
-          setAuthUser(null);
-          setIsOwner(false);
-          setAccessOpen(false);
-          setLockNotice(reason);
-        })();
-      },
-    });
-  }, [isAuthenticated, authUser]);
+    if (isApkLocalMode()) {
+      const identity = getClientDeviceIdentity();
+      return watchActiveSessionLocks({
+        username: authUser,
+        deviceId: identity.deviceId,
+        onLocked: (reason) => {
+          void (async () => {
+            try {
+              await apiRequest('/api/bots/disconnect-all', 'POST');
+            } catch {
+              // ignore
+            }
+            try {
+              await apiRequest('/api/auth/logout', 'POST');
+            } catch {
+              // ignore
+            }
+            setAuthToken(null);
+            setLocalAuthToken(null);
+            setAuthUser(null);
+            setIsOwner(false);
+            setAccessOpen(false);
+            setLockNotice(reason);
+          })();
+        },
+      });
+    }
+
+    const onFocusOrVis = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchAuthStatus();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVis);
+    document.addEventListener('visibilitychange', onFocusOrVis);
+    const timer = window.setInterval(() => {
+      void fetchAuthStatus();
+    }, 15_000);
+
+    return () => {
+      window.removeEventListener('focus', onFocusOrVis);
+      document.removeEventListener('visibilitychange', onFocusOrVis);
+      window.clearInterval(timer);
+    };
+  }, [isAuthenticated, authUser, fetchAuthStatus]);
 
   useEffect(() => {
     const html = document.documentElement;

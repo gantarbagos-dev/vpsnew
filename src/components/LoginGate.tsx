@@ -11,28 +11,16 @@ import {
   Smartphone,
   Copy,
   Check,
-  ShieldAlert,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react';
-import type { AllowedAuthUser } from '../types';
+import type { AllowedAuthUser, AuthStatusResponse, DeviceLockStatus } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
 import { apiRequest } from '../lib/api';
 import { getClientDeviceIdentity } from '../lib/deviceIdentity';
-import {
-  adminApproveDevice,
-  CLOUD_USERS_CACHE_KEY,
-  fetchCloudLockDevice,
-  fetchGlobalLockConfig,
-  OWNER_MIG_USER,
-  signInFirebaseAdmin,
-  subscribeCloudLockDevice,
-  subscribeGlobalLockConfig,
-  type DeviceLockStatus,
-} from '../lib/lockService';
+import { CLOUD_USERS_CACHE_KEY, OWNER_MIG_USER } from '../lib/lockService';
 import { PWAInstallButton } from './PWAInstallButton';
-import { ApkDownloadButton } from './ApkDownloadButton';
 import { OfflineIndicator } from './OfflineIndicator';
 
 const FIXED_USERS: AllowedAuthUser[] = [
@@ -108,7 +96,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   const [showPassword, setShowPassword] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
-  const [approvingOwner, setApprovingOwner] = useState(false);
   const [progress, setProgress] = useState(0);
   const [stageLabel, setStageLabel] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(initialNotice);
@@ -160,72 +147,44 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [comboOpen]);
 
-  useEffect(() => {
-    let active = true;
+  const refreshDeviceState = React.useCallback(async () => {
+    setSyncingList(true);
     try {
-      window.localStorage.removeItem('migsock_cloud_allowed_users_v1');
+      const status = await apiRequest<AuthStatusResponse>(
+        `/api/auth/status?deviceId=${encodeURIComponent(deviceIdentity.deviceId)}`,
+        'GET'
+      );
+      if (Array.isArray(status.allowedUsers) && status.allowedUsers.length > 0) {
+        setCloudUsers(status.allowedUsers);
+        try {
+          window.localStorage.setItem(CLOUD_USERS_CACHE_KEY, JSON.stringify(status.allowedUsers));
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof status.deviceLockEnabled === 'boolean') {
+        setDeviceLockActive(status.deviceLockEnabled);
+      }
+      setDeviceStatus(status.deviceStatus ?? 'unregistered');
+      setBoundUsername(status.deviceBoundUsername ?? '');
     } catch {
-      // ignore
+      // ignore transient error
+    } finally {
+      setSyncingList(false);
     }
-
-    const applyCloudConfig = (cfg: {
-      initialized: boolean;
-      allowedUsers: string[];
-      deviceLockEnabled: boolean;
-    }) => {
-      if (!active || !cfg.initialized) return;
-      setCloudUsers((prev) =>
-        prev &&
-        prev.length === cfg.allowedUsers.length &&
-        prev.every((v, idx) => v === cfg.allowedUsers[idx])
-          ? prev
-          : cfg.allowedUsers
-      );
-      setDeviceLockActive((prev) =>
-        prev === cfg.deviceLockEnabled ? prev : cfg.deviceLockEnabled
-      );
-      try {
-        window.localStorage.setItem(CLOUD_USERS_CACHE_KEY, JSON.stringify(cfg.allowedUsers));
-      } catch {
-        // ignore
-      }
-    };
-
-    const applyDeviceState = (
-      dev: { status: DeviceLockStatus; boundUsername: string } | null
-    ) => {
-      if (!active) return;
-      if (dev) {
-        setDeviceStatus((prev) => (prev === dev.status ? prev : dev.status));
-        setBoundUsername((prev) => (prev === dev.boundUsername ? prev : dev.boundUsername));
-      } else {
-        setDeviceStatus((prev) => (prev === 'unregistered' ? prev : 'unregistered'));
-        setBoundUsername((prev) => (prev === '' ? prev : ''));
-      }
-    };
-
-    const unsubConfig = subscribeGlobalLockConfig(applyCloudConfig);
-
-    const unsubDevice = subscribeCloudLockDevice(deviceIdentity.deviceId, applyDeviceState);
-
-    void (async () => {
-      try {
-        const [cfg, dev] = await Promise.all([
-          fetchGlobalLockConfig(true),
-          fetchCloudLockDevice(deviceIdentity.deviceId),
-        ]);
-        applyCloudConfig(cfg);
-        applyDeviceState(dev);
-      } catch {
-        // fallback to server/local list
-      }
-    })();
-    return () => {
-      active = false;
-      unsubConfig();
-      unsubDevice();
-    };
   }, [deviceIdentity.deviceId]);
+
+  useEffect(() => {
+    void refreshDeviceState();
+  }, [refreshDeviceState]);
+
+  useEffect(() => {
+    if (deviceStatus !== 'pending') return;
+    const timer = setInterval(() => {
+      void refreshDeviceState();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [deviceStatus, refreshDeviceState]);
 
   useEffect(() => {
     setUsername((prev) =>
@@ -239,36 +198,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     };
   }, []);
 
-  async function refreshDeviceState() {
-    setSyncingList(true);
-    try {
-      const [cfg, dev] = await Promise.all([
-        fetchGlobalLockConfig(true),
-        fetchCloudLockDevice(deviceIdentity.deviceId),
-      ]);
-      if (cfg.initialized) {
-        setCloudUsers(cfg.allowedUsers);
-        setDeviceLockActive(cfg.deviceLockEnabled);
-        try {
-          window.localStorage.setItem(CLOUD_USERS_CACHE_KEY, JSON.stringify(cfg.allowedUsers));
-        } catch {
-          // ignore
-        }
-      }
-      if (dev) {
-        setDeviceStatus(dev.status);
-        setBoundUsername(dev.boundUsername);
-      } else {
-        setDeviceStatus('unregistered');
-        setBoundUsername('');
-      }
-    } catch {
-      // ignore
-    } finally {
-      setSyncingList(false);
-    }
-  }
-
   async function handleCopyDeviceId() {
     try {
       await navigator.clipboard.writeText(deviceIdentity.deviceId);
@@ -276,28 +205,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
       setTimeout(() => setCopiedId(false), 1800);
     } catch {
       // ignore clipboard errors
-    }
-  }
-
-  async function handleOwnerSelfApprove() {
-    if (approvingOwner) return;
-    setApprovingOwner(true);
-    try {
-      await signInFirebaseAdmin();
-      await adminApproveDevice(
-        deviceIdentity.deviceId,
-        deviceIdentity.label,
-        deviceIdentity.platform,
-        OWNER_MIG_USER,
-        OWNER_MIG_USER
-      );
-      setDeviceStatus('approved');
-      setBoundUsername(OWNER_MIG_USER);
-      setErrorMessage(null);
-    } catch (err) {
-      setErrorMessage((err as Error).message || 'Gagal menyetujui perangkat via Admin Google.');
-    } finally {
-      setApprovingOwner(false);
     }
   }
 
@@ -701,21 +608,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                   <AlertOctagon className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                   <span className="break-words">{errorMessage}</span>
                 </div>
-                {username === OWNER_MIG_USER && deviceStatus !== 'approved' && (
-                  <button
-                    type="button"
-                    disabled={approvingOwner}
-                    onClick={() => void handleOwnerSelfApprove()}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-950/60 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-sky-200 hover:bg-sky-900/60"
-                  >
-                    {approvingOwner ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <ShieldAlert className="h-3.5 w-3.5 text-sky-400" />
-                    )}
-                    <span>Owner (gan)? Setujui Perangkat Ini via Google</span>
-                  </button>
-                )}
               </div>
             )}
 
@@ -781,7 +673,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
           )}
 
           <div className="space-y-2.5 pt-1">
-            <ApkDownloadButton theme={theme} fullWidth />
             <PWAInstallButton theme={theme} fullWidth />
           </div>
         </div>
