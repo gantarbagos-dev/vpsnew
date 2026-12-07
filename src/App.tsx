@@ -335,6 +335,9 @@ function MigSockAppInner() {
   }, []);
 
   const notify = useCallback((type: 'success' | 'error', message: string) => {
+    if (type !== 'error') {
+      return;
+    }
     setToast({ type, message });
     setTimeout(() => {
       setToast((curr) => (curr?.message === message ? null : curr));
@@ -434,7 +437,6 @@ function MigSockAppInner() {
               <button
                 type="button"
                 onClick={() => setAccessOpen(true)}
-                title="Kelola Lock & Tambah Username (Owner)"
                 className={`inline-flex h-11 items-center gap-1.5 rounded-xl border border-sky-500/35 px-3 text-[11px] font-extrabold uppercase tracking-wider transition-colors ${theme.darkBtn}`}
               >
                 <Shield className="h-4 w-4 text-[#D6F943]" />
@@ -445,7 +447,6 @@ function MigSockAppInner() {
             <button
               type="button"
               onClick={() => void handleAppLogout()}
-              title="Kunci / Logout Aplikasi"
               className={`inline-flex h-11 items-center gap-1.5 rounded-xl px-3 text-[11px] font-bold uppercase tracking-wider transition-colors ${theme.coralBtn}`}
             >
               <LogOut className="h-4 w-4" />

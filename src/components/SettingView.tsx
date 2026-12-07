@@ -291,14 +291,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
     setBusyAction('logout');
     try {
       await apiRequest('/api/bots/disconnect-all', 'POST');
-      onChangeSlots(
-        slots.map((s) => ({
-          slotIndex: s.slotIndex,
-          username: '',
-          password: '',
-        }))
-      );
-      onNotify('success', 'Seluruh akun troop diputuskan (logout) dan list login dibersihkan.');
+      onNotify('success', 'Seluruh akun troop & bank diputuskan (logout).');
     } catch (err) {
       onNotify('error', (err as Error).message);
     } finally {
@@ -400,14 +393,9 @@ export const SettingView: React.FC<SettingViewProps> = ({
           {isOwner && onOpenAccessManager && (
             <section className={`rounded-2xl border p-4 ${theme.cardBg} ${theme.cardBorder}`}>
               <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-semibold">
-                    <Shield className="h-4 w-4 text-[#D6F943]" />
-                    <span>Kelola Lock Username &amp; Device</span>
-                  </div>
-                  <p className={`mt-0.5 text-[11px] ${theme.textMuted}`}>
-                    Tambah, blokir, hapus username lock, dan setujui HP/device baru.
-                  </p>
+                <div className="flex items-center gap-2 text-sm font-semibold min-w-0">
+                  <Shield className="h-4 w-4 text-[#D6F943] shrink-0" />
+                  <span className="truncate">Kelola Lock Username &amp; Device</span>
                 </div>
                 <button
                   type="button"
@@ -557,7 +545,6 @@ export const SettingView: React.FC<SettingViewProps> = ({
                   type="button"
                   onClick={() => void handlePingAll()}
                   disabled={!bots.some((b) => b.status === 'ready')}
-                  title="Ping semua socket aktif ke developer MIG33"
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[9px] font-bold uppercase disabled:opacity-40 ${theme.darkBtn}`}
                 >
                   <Activity className="h-3 w-3 text-emerald-400" />
@@ -598,7 +585,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                         className={`min-w-0 flex-1 rounded-xl border px-3 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                       />
                       <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-400 tabular-nums">
-                        {bot?.wallet ? bot.wallet.balance_cr : '-'}
+                        {bot?.wallet ? bot.wallet.balance_cr : '0'}
                       </span>
                     </div>
                     <div className="col-span-3 flex items-center justify-end gap-1.5">
@@ -606,7 +593,6 @@ export const SettingView: React.FC<SettingViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handlePingOne(bot.id, bot.username)}
-                          title="Kirim ping ke developer MIG33"
                           className="font-mono text-[10px] font-semibold text-emerald-400 tabular-nums hover:underline"
                         >
                           {bot.latencyMs !== null ? `${bot.latencyMs}ms` : 'ping'}
@@ -694,7 +680,6 @@ export const SettingView: React.FC<SettingViewProps> = ({
                         type="button"
                         onClick={() => handleDeleteStoredPreset(name)}
                         className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-1.5 text-rose-300 hover:bg-rose-900/50"
-                        title="Hapus preset"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

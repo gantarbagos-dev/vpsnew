@@ -331,7 +331,6 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                     type="button"
                     onClick={() => void refreshDeviceState()}
                     disabled={syncingList}
-                    title="Sinkronkan ulang daftar username dari database"
                     className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-sky-400 transition-colors hover:bg-sky-500/15 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3 w-3 ${syncingList ? 'animate-spin' : ''}`} />

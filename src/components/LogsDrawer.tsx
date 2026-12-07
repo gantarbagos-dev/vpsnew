@@ -120,7 +120,6 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
                   type="button"
                   onClick={() => void apiRequest('/api/logs/clear', 'POST')}
                   className={`inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs ${theme.darkBtn}`}
-                  title="Bersihkan log"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>

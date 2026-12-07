@@ -386,7 +386,6 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
               onClick={() => void loadAllData()}
               disabled={loading}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
-              title="Refresh data lock"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -490,16 +489,11 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                 </button>
               </form>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[10px] font-medium flex-1 min-w-[200px] text-emerald-300/90">
-                  Persetujuan username &amp; perangkat tersimpan langsung di server VPS tanpa perlu
-                  login Google/AI Studio.
-                </p>
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"
                   disabled={anyUserActionBusy}
                   onClick={() => void handleApplyDefaultList()}
-                  title="Sinkronkan daftar lock menjadi: janda, cunong, ciu, gan, socket, arya, din"
                   className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold uppercase shrink-0 disabled:opacity-45 ${theme.darkBtn}`}
                 >
                   {busyKey === 'apply-default-list' ? (
@@ -556,7 +550,6 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                                 type="button"
                                 disabled={anyUserActionBusy}
                                 onClick={() => void handleToggleUserBypassDevice(row.username, bypass)}
-                                title="Izinkan login dari perangkat mana saja tanpa approval HP"
                                 className={`rounded-lg px-2 py-1 text-[9px] font-bold uppercase disabled:opacity-45 ${theme.darkBtn}`}
                               >
                                 {bypass ? 'Wajib HP' : 'Bebas HP'}
@@ -580,7 +573,6 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                                 type="button"
                                 disabled={anyUserActionBusy}
                                 onClick={() => void handleRemoveUser(row.username)}
-                                title={`Hapus ${row.username}`}
                                 className={`inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-45 ${theme.darkBtn}`}
                               >
                                 <Trash2 className="h-3.5 w-3.5 text-rose-400" />
@@ -739,7 +731,6 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                             type="button"
                             disabled={anyUserActionBusy}
                             onClick={() => void handleDeleteDeviceRow(dev)}
-                            title={`Hapus ${dev.deviceId}`}
                             className={`inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-45 ${theme.darkBtn}`}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-rose-400" />

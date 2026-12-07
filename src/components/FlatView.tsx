@@ -98,7 +98,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
       botId: b.id,
       slotIndex: b.slotIndex,
       username: b.username,
-      initialCr: b.wallet?.balance_cr ?? '-',
+      initialCr: b.wallet?.balance_cr ?? '0',
       targetCr: jumlahFlat || '-',
       status: 'pending' as const,
       note: undefined,
@@ -172,7 +172,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="font-mono text-lg font-bold text-emerald-400 tabular-nums">
-                {bankBot?.wallet ? bankBot.wallet.label : '-'}
+                {bankBot?.wallet ? bankBot.wallet.label : '0'}
               </div>
               <div className="flex items-center gap-2">
                 <button

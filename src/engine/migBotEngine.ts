@@ -38,8 +38,9 @@ const PING_INTERVAL_MS = 25_000;
 const WALLET_RATE_LIMIT_MAX = 10;
 const WALLET_RATE_LIMIT_WINDOW_MS = 1000;
 const KICK_RATE_LIMIT_WINDOW_MS = 500;
-const KICK_RATE_LIMIT_MAX_SAFE = 49; // Menyentuh 50/500ms menyebabkan socket suspend; batas aman <= 49
-const KICK_RATE_LIMIT_GUARD_BASE_MS = 20; // Buffer presisi timer & jitter jaringan agar server tidak melihat 50/500ms
+const KICK_RATE_LIMIT_MAX = 200;
+const KICK_RATE_LIMIT_DEFAULT = 150;
+const KICK_RATE_LIMIT_GUARD_BASE_MS = 20; // Buffer presisi timer & jitter jaringan
 const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
 const MAX_LOGS = 60;
 const MAX_JOBS = 30;
@@ -375,7 +376,7 @@ export class MigBotEngine {
     autoListMs: 60_000,
     autoListEnabled: false,
     timerKickAllMs: 100,
-    kickLimit: KICK_RATE_LIMIT_MAX_SAFE,
+    kickLimit: KICK_RATE_LIMIT_DEFAULT,
     delaySocketMs: 10,
     delayTargetMs: 10,
     loopCount: 50,
@@ -389,7 +390,7 @@ export class MigBotEngine {
   private duelRun: DuelRunStatus = {
     running: false,
     sent: 0,
-    limit: KICK_RATE_LIMIT_MAX_SAFE,
+    limit: KICK_RATE_LIMIT_DEFAULT,
     currentLoop: 0,
     totalLoops: 0,
     startedAt: null,
@@ -967,6 +968,10 @@ export class MigBotEngine {
       bot.jobsFailed = 0;
     }
     this.bots.clear();
+    if (this.bankBot) {
+      this.disconnectSession(this.bankBot, true);
+      this.bankBot = null;
+    }
     this.duelRun.sent = 0;
     this.duelRun.currentLoop = 0;
     this.duelRun.totalLoops = 0;
@@ -2232,9 +2237,9 @@ export class MigBotEngine {
   private getEffectiveKickLimit(): number {
     const raw = Number(this.duelConfig.kickLimit);
     if (!Number.isFinite(raw) || raw < 1) {
-      return KICK_RATE_LIMIT_MAX_SAFE;
+      return KICK_RATE_LIMIT_DEFAULT;
     }
-    return Math.max(1, Math.min(KICK_RATE_LIMIT_MAX_SAFE, Math.floor(raw)));
+    return Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, Math.floor(raw)));
   }
 
   private getEffectiveKickWindowMs(bot: InternalBotSession): number {
@@ -2950,7 +2955,7 @@ export class MigBotEngine {
     if (typeof partial.kickLimit === 'number' && Number.isFinite(partial.kickLimit)) {
       this.duelConfig.kickLimit = Math.max(
         1,
-        Math.min(KICK_RATE_LIMIT_MAX_SAFE, Math.floor(partial.kickLimit))
+        Math.min(KICK_RATE_LIMIT_MAX, Math.floor(partial.kickLimit))
       );
     }
     if (typeof partial.delaySocketMs === 'number' && Number.isFinite(partial.delaySocketMs)) {

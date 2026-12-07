@@ -55,7 +55,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
   });
   const [timerKickAllMs, setTimerKickAllMs] = useState(String(duelConfig.timerKickAllMs ?? 100));
   const [kickLimit, setKickLimit] = useState(
-    String(Math.min(49, Math.max(1, duelConfig.kickLimit ?? 49)))
+    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 150)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
@@ -232,7 +232,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       setTimerKickAllMs((prev) => (prev === nextVal ? prev : nextVal));
     }
     if (f !== 'kickLimit' && !('kickLimit' in pendingPatchRef.current)) {
-      const nextVal = String(Math.min(49, Math.max(1, duelConfig.kickLimit ?? 49)));
+      const nextVal = String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 150)));
       setKickLimit((prev) => (prev === nextVal ? prev : nextVal));
     }
     if (f !== 'delaySocketMs' && !('delaySocketMs' in pendingPatchRef.current)) {
@@ -457,7 +457,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       arenaRoom: resolveLiveRoom(),
       autoListMs: parseNumOrDefault(autoListMs, 60000, 1500),
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 100, 0),
-      kickLimit: parseNumOrDefault(kickLimit, 49, 1, 49),
+      kickLimit: parseNumOrDefault(kickLimit, 150, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
@@ -520,7 +520,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
     if (typeof data.autoListMs === 'number') setAutoListMs(String(data.autoListMs));
     if (typeof data.timerKickAllMs === 'number') setTimerKickAllMs(String(data.timerKickAllMs));
     if (typeof data.kickLimit === 'number') {
-      setKickLimit(String(Math.min(49, Math.max(1, Math.floor(data.kickLimit)))));
+      setKickLimit(String(Math.min(200, Math.max(1, Math.floor(data.kickLimit)))));
     }
     if (typeof data.delaySocketMs === 'number') setDelaySocketMs(String(data.delaySocketMs));
     if (typeof data.delayTargetMs === 'number') setDelayTargetMs(String(data.delayTargetMs));
@@ -672,7 +672,6 @@ export const DuelView: React.FC<DuelViewProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleClearTargets()}
-                      title="Hapus semua target"
                       className={`inline-flex h-6 w-6 items-center justify-center rounded-lg border ${theme.cardBorder} text-slate-400 hover:text-rose-400`}
                     >
                       <Trash2 className="h-3 w-3" />
@@ -704,7 +703,6 @@ export const DuelView: React.FC<DuelViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleUnmarkKicked(t)}
-                              title="Target sudah kicked (klik untuk aktifkan ulang)"
                               className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-rose-300 uppercase hover:bg-rose-500/35"
                             >
                               KICKED
@@ -820,8 +818,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleResetCountdown()}
-                  title="Reset timer countdown ke 60000"
-                  aria-label="Reset timer countdown ke 60000"
+                  aria-label="Reset timer countdown"
                   className={`inline-flex h-11 items-center justify-center gap-1.5 rounded-xl px-3.5 shrink-0 ${theme.darkBtn}`}
                 >
                   <History className="h-4 w-4" />
@@ -913,12 +910,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
               <div>
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
-                  KICK LIMIT <span className="font-normal opacity-75">(MAX 49/500MS)</span>
+                  KICK LIMIT
                 </label>
                 <input
                   type="number"
                   min={1}
-                  max={49}
+                  max={200}
                   value={kickLimit}
                   onFocus={() => {
                     focusedFieldRef.current = 'kickLimit';
@@ -927,12 +924,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
                     setKickLimit(e.target.value);
                     const parsed = Number.parseInt(e.target.value, 10);
                     if (Number.isFinite(parsed) && parsed >= 1) {
-                      schedulePatch({ kickLimit: Math.min(49, parsed) });
+                      schedulePatch({ kickLimit: Math.min(200, parsed) });
                     }
                   }}
                   onBlur={() => {
                     focusedFieldRef.current = null;
-                    const val = parseNumOrDefault(kickLimit, 49, 1, 49);
+                    const val = parseNumOrDefault(kickLimit, 150, 1, 200);
                     setKickLimit(String(val));
                     void patchConfig({ kickLimit: val });
                   }}
@@ -942,7 +939,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
               <div>
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
-                  DELAY SOCKET (MS) <span className="font-normal opacity-75">· KICK</span>
+                  DELAY SOCKET (MS)
                 </label>
                 <input
                   type="text"
@@ -979,7 +976,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
               <div>
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
-                  DELAY TARGET (MS) <span className="font-normal opacity-75">· WAVE 10</span>
+                  DELAY TARGET (MS)
                 </label>
                 <input
                   type="text"
@@ -1168,7 +1165,6 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         type="button"
                         onClick={() => handleDeleteStoredSet(name)}
                         className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-1.5 text-rose-300 hover:bg-rose-900/50"
-                        title="Hapus preset"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
