@@ -153,6 +153,74 @@ export interface FlatRunStatus {
   rows: FlatRowState[];
 }
 
+export interface DuelKickTimelineEvent {
+  id: string;
+  side: 'squad' | 'enemy';
+  username: string;
+  room: string;
+  kickedAtMs: number;
+  kickedAtIso: string;
+  deltaFromCountdownStartMs: number | null;
+  deltaFromCountdownEndMs: number | null;
+  deltaFromKickAllStartMs: number | null;
+  source: string;
+  observedBy?: string;
+}
+
+export interface DuelAnalysisRecommendation {
+  delaySocketMs: number;
+  delayTargetMs: number;
+  timerKickAllMs: number;
+  outcome: 'win' | 'loss' | 'draw' | 'idle';
+  headline: string;
+  reasons: string[];
+  avgRttMs: number | null;
+  maxRttMs: number | null;
+  minRttMs?: number | null;
+  rttJitterMs?: number | null;
+  countdownDriftMs: number;
+  firstSquadKickedOffsetMs: number | null;
+  firstEnemyKickedOffsetMs: number | null;
+  kickLimitUsed?: number;
+  effectiveWindowMs?: number;
+  firstBurstVotes?: number;
+  firstBurstLoops?: number;
+  estimatedLoop1Ms?: number;
+  sustainableDelaySocketMs?: number;
+  estKicksPer500ms?: number;
+  rateLimitWaitsCount?: number;
+  rateLimitTotalWaitMs?: number;
+  rateLimitRejections?: number;
+}
+
+export interface DuelAnalysisReport {
+  sessionId: string;
+  room: string;
+  startedAtMs: number | null;
+  startedAtIso: string | null;
+  endedAtMs: number | null;
+  countdownStartedAtMs: number | null;
+  countdownEndsAtMs: number | null;
+  kickAllTriggeredAtMs: number | null;
+  countdownTriggeredAtRemainingMs: number | null;
+  countdownAccumulatedDelayMs: number;
+  usedConfig: {
+    timerKickAllMs: number;
+    kickLimit: number;
+    delaySocketMs: number;
+    delayTargetMs: number;
+    loopCount: number;
+  };
+  squadTotal: number;
+  enemyTotal: number;
+  totalVotesSent: number;
+  jobsSucceeded: number;
+  jobsFailed: number;
+  squadKicked: DuelKickTimelineEvent[];
+  enemyKicked: DuelKickTimelineEvent[];
+  recommendation: DuelAnalysisRecommendation;
+}
+
 export interface EngineSnapshot {
   bots: BotPublicState[];
   bankBot: BotPublicState | null;
@@ -161,6 +229,7 @@ export interface EngineSnapshot {
   duelStats: DuelStats;
   kickedTargets: string[];
   kickCountdown: KickCountdownState;
+  lastDuelAnalysis: DuelAnalysisReport | null;
   flatRun: FlatRunStatus;
   participantsByRoom: Record<
     string,

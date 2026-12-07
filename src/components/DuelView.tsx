@@ -14,6 +14,10 @@ import {
   Zap,
   Square,
   X,
+  BarChart3,
+  CheckCircle2,
+  ShieldAlert,
+  Clock,
 } from 'lucide-react';
 import type { EngineSnapshot, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
@@ -55,7 +59,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
   });
   const [timerKickAllMs, setTimerKickAllMs] = useState(String(duelConfig.timerKickAllMs ?? 100));
   const [kickLimit, setKickLimit] = useState(
-    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 150)))
+    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
@@ -69,6 +73,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
   const [presetFmt, setPresetFmt] = useState<'json'>('json');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [loadModalOpen, setLoadModalOpen] = useState(false);
+  const [analysOpen, setAnalysOpen] = useState(false);
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets'))
   );
@@ -232,7 +237,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       setTimerKickAllMs((prev) => (prev === nextVal ? prev : nextVal));
     }
     if (f !== 'kickLimit' && !('kickLimit' in pendingPatchRef.current)) {
-      const nextVal = String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 150)));
+      const nextVal = String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)));
       setKickLimit((prev) => (prev === nextVal ? prev : nextVal));
     }
     if (f !== 'delaySocketMs' && !('delaySocketMs' in pendingPatchRef.current)) {
@@ -457,7 +462,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       arenaRoom: resolveLiveRoom(),
       autoListMs: parseNumOrDefault(autoListMs, 60000, 1500),
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 100, 0),
-      kickLimit: parseNumOrDefault(kickLimit, 150, 1, 200),
+      kickLimit: parseNumOrDefault(kickLimit, 49, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
@@ -929,7 +934,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   }}
                   onBlur={() => {
                     focusedFieldRef.current = null;
-                    const val = parseNumOrDefault(kickLimit, 150, 1, 200);
+                    const val = parseNumOrDefault(kickLimit, 49, 1, 200);
                     setKickLimit(String(val));
                     void patchConfig({ kickLimit: val });
                   }}
@@ -1097,13 +1102,13 @@ export const DuelView: React.FC<DuelViewProps> = ({
               </div>
             </div>
 
-            {/* Bottom Execution Bar: KICK ALL */}
-            <div className="pt-1">
+            {/* Bottom Execution Bar: KICK ALL + ANALYS */}
+            <div className="grid grid-cols-12 gap-2.5 pt-1">
               <button
                 type="button"
                 disabled={busyKey === 'kickall' || busyKey === 'stop'}
                 onClick={() => void handleKickAllOrStop()}
-                className={`flex w-full items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-50 ${theme.coralBtn}`}
+                className={`col-span-8 flex items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-50 ${theme.coralBtn}`}
               >
                 {duelRun.running ? (
                   <>
@@ -1116,6 +1121,14 @@ export const DuelView: React.FC<DuelViewProps> = ({
                     KICK ALL
                   </>
                 )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAnalysOpen(true)}
+                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
+              >
+                <BarChart3 className="h-4 w-4 text-sky-400" />
+                ANALYS
               </button>
             </div>
           </section>
@@ -1187,6 +1200,373 @@ export const DuelView: React.FC<DuelViewProps> = ({
           </div>
         </div>
       )}
+
+      {analysOpen && (() => {
+        const report = snapshot.lastDuelAnalysis;
+        const formatExactMsTime = (ms: number | null | undefined) => {
+          if (ms === null || ms === undefined || !Number.isFinite(ms)) return '-';
+          const d = new Date(ms);
+          const hh = String(d.getHours()).padStart(2, '0');
+          const mm = String(d.getMinutes()).padStart(2, '0');
+          const ss = String(d.getSeconds()).padStart(2, '0');
+          const msPart = String(d.getMilliseconds()).padStart(3, '0');
+          return `${hh}:${mm}:${ss}.${msPart}`;
+        };
+        const formatOffset = (delta: number | null | undefined) => {
+          if (delta === null || delta === undefined || !Number.isFinite(delta)) return '-';
+          const rounded = Math.round(delta * 10) / 10;
+          return `${rounded >= 0 ? '+' : ''}${rounded} ms`;
+        };
+        const rec = report?.recommendation;
+        const combinedTimeline = report
+          ? [...report.squadKicked, ...report.enemyKicked].sort(
+              (a, b) => a.kickedAtMs - b.kickedAtMs
+            )
+          : [];
+
+        const applyRecommendedSettings = async () => {
+          if (!rec) return;
+          setTimerKickAllMs(String(rec.timerKickAllMs));
+          setDelaySocketMs(String(rec.delaySocketMs));
+          setDelayTargetMs(String(rec.delayTargetMs));
+          await patchConfig({
+            timerKickAllMs: rec.timerKickAllMs,
+            delaySocketMs: rec.delaySocketMs,
+            delayTargetMs: rec.delayTargetMs,
+          });
+          setAnalysOpen(false);
+        };
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-sm">
+            <div
+              className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
+            >
+              <div className={`flex items-center justify-between border-b px-4 py-3 ${theme.cardBorder}`}>
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="h-4 w-4 text-sky-400" />
+                  <h3 className="font-display text-sm font-bold uppercase tracking-wider">
+                    ANALYS DUEL TERAKHIR
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAnalysOpen(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                  aria-label="Tutup"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-4 overflow-y-auto p-4">
+                {!report ? (
+                  <div className={`rounded-xl border px-4 py-8 text-center text-xs ${theme.inputBg} ${theme.inputBorder} ${theme.textMuted}`}>
+                    Belum ada data duel terakhir. Jalankan minimal 1 duel atau countdown untuk melihat analisa lengkap.
+                  </div>
+                ) : (
+                  <>
+                    {/* Outcome + Meta */}
+                    <div className={`rounded-xl border p-3.5 space-y-2.5 ${theme.inputBg} ${theme.inputBorder}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-xs font-bold uppercase ${
+                            rec?.outcome === 'win'
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : rec?.outcome === 'loss'
+                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                          }`}
+                        >
+                          {rec?.outcome === 'win' ? (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          ) : rec?.outcome === 'loss' ? (
+                            <ShieldAlert className="h-3.5 w-3.5" />
+                          ) : (
+                            <Clock className="h-3.5 w-3.5" />
+                          )}
+                          {rec?.headline ?? 'RINGKASAN DUEL'}
+                        </span>
+                        <span className={`font-mono text-[11px] ${theme.textMuted}`}>
+                          Room: <strong className="text-slate-200">{report.room || '-'}</strong>
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px] tabular-nums">
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>VOTES / SUKSES / GAGAL</div>
+                          <div className="font-bold">
+                            {report.totalVotesSent} /{' '}
+                            <span className="text-emerald-400">{report.jobsSucceeded}</span> /{' '}
+                            <span className="text-amber-400">{report.jobsFailed}</span>
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>PING (MIN / AVG / MAX)</div>
+                          <div className="font-bold">
+                            {rec?.minRttMs ?? '-'} / {rec?.avgRttMs ?? '-'} / {rec?.maxRttMs ?? '-'} ms
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>COUNTDOWN 0MS</div>
+                          <div className="font-bold">{formatExactMsTime(report.countdownEndsAtMs)}</div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>KICK ALL MULAI</div>
+                          <div className="font-bold">
+                            {formatExactMsTime(report.kickAllTriggeredAtMs)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px] tabular-nums">
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT KICK</div>
+                          <div className="font-bold text-sky-400">
+                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 590}ms
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>BURST AWAL</div>
+                          <div className="font-bold">
+                            {rec?.firstBurstVotes ?? '-'} vote ({rec?.firstBurstLoops ?? '-'} loop)
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA LIMIT AMAN</div>
+                          <div className="font-bold text-emerald-400">
+                            {rec?.sustainableDelaySocketMs ?? '-'} ms
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT PAUSE / JITTER</div>
+                          <div className="font-bold">
+                            <span className={(rec?.rateLimitWaitsCount ?? 0) > 0 ? 'text-amber-400' : ''}>
+                              {rec?.rateLimitWaitsCount ?? 0}x ({rec?.rateLimitTotalWaitMs ?? 0}ms)
+                            </span>
+                            {' · '}
+                            {rec?.rttJitterMs ?? '-'}ms
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Recommendation Card */}
+                    {rec && (
+                      <div className={`rounded-xl border border-emerald-500/35 p-3.5 space-y-3 ${theme.inputBg}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-bold tracking-wider uppercase text-emerald-400">
+                              REKOMENDASI SETTING PRESISI
+                            </span>
+                            <div className={`font-mono text-[10px] ${theme.textMuted}`}>
+                              Laju Aman: <strong className="text-emerald-400">~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Est. Loop 1: <strong className="text-slate-200">{rec.estimatedLoop1Ms ?? '-'} ms</strong> · Drift: <strong className="text-slate-200">{rec.countdownDriftMs} ms</strong>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void applyRecommendedSettings()}
+                            className={`rounded-lg px-3 py-1.5 text-[11px] font-bold uppercase tracking-wide ${theme.emeraldBtn}`}
+                          >
+                            TERAPKAN REKOMENDASI
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                              TIMER KICKALL
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                              <span className="opacity-60 line-through">
+                                {report.usedConfig.timerKickAllMs}ms
+                              </span>
+                              <span className="font-bold text-emerald-400">
+                                {rec.timerKickAllMs}ms
+                              </span>
+                            </div>
+                          </div>
+                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                              DELAY SOCKET
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                              <span className="opacity-60 line-through">
+                                {report.usedConfig.delaySocketMs}ms
+                              </span>
+                              <span className="font-bold text-emerald-400">
+                                {rec.delaySocketMs}ms
+                              </span>
+                            </div>
+                          </div>
+                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                              DELAY TARGET
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                              <span className="opacity-60 line-through">
+                                {report.usedConfig.delayTargetMs}ms
+                              </span>
+                              <span className="font-bold text-emerald-400">
+                                {rec.delayTargetMs}ms
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {rec.reasons.length > 0 && (
+                          <ul className={`space-y-1 text-[11px] ${theme.textMuted}`}>
+                            {rec.reasons.map((r, idx) => (
+                              <li key={idx}>• {r}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Squad Kicked vs Enemy Kicked Side by Side */}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {/* Squad Kicked */}
+                      <div className={`rounded-xl border border-amber-500/35 p-3 space-y-2 ${theme.inputBg}`}>
+                        <div className="flex items-center justify-between text-xs font-bold uppercase">
+                          <span className="text-amber-400">SQUAD KITA KICKED</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {report.squadKicked.length}/{report.squadTotal}
+                          </span>
+                        </div>
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                          {report.squadKicked.length === 0 ? (
+                            <p className={`py-4 text-center ${theme.textMuted}`}>
+                              Tidak ada squad ter-kick
+                            </p>
+                          ) : (
+                            report.squadKicked.map((ev) => (
+                              <div
+                                key={ev.id}
+                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-bold text-amber-300">
+                                    {ev.username}
+                                  </div>
+                                  <div className={`text-[10px] ${theme.textMuted}`}>
+                                    {formatExactMsTime(ev.kickedAtMs)} · {ev.source}
+                                  </div>
+                                </div>
+                                <div className="shrink-0 text-right tabular-nums">
+                                  <div className="text-[11px] font-bold text-amber-400">
+                                    {formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)}
+                                  </div>
+                                  <div className={`text-[9px] ${theme.textMuted}`}>
+                                    {ev.deltaFromCountdownEndMs !== null ? 'vs 0ms' : 'vs kickAll'}
+                                  </div>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Enemy Kicked */}
+                      <div className={`rounded-xl border border-emerald-500/35 p-3 space-y-2 ${theme.inputBg}`}>
+                        <div className="flex items-center justify-between text-xs font-bold uppercase">
+                          <span className="text-emerald-400">MUSUH KICKED</span>
+                          <span className="font-mono tabular-nums text-emerald-300">
+                            {report.enemyKicked.length}/{report.enemyTotal}
+                          </span>
+                        </div>
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                          {report.enemyKicked.length === 0 ? (
+                            <p className={`py-4 text-center ${theme.textMuted}`}>
+                              Belum ada musuh ter-kick
+                            </p>
+                          ) : (
+                            report.enemyKicked.map((ev) => (
+                              <div
+                                key={ev.id}
+                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-bold text-emerald-300">
+                                    {ev.username}
+                                  </div>
+                                  <div className={`text-[10px] ${theme.textMuted}`}>
+                                    {formatExactMsTime(ev.kickedAtMs)} · {ev.source}
+                                  </div>
+                                </div>
+                                <div className="shrink-0 text-right tabular-nums">
+                                  <div className="text-[11px] font-bold text-emerald-400">
+                                    {formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)}
+                                  </div>
+                                  <div className={`text-[9px] ${theme.textMuted}`}>
+                                    {ev.deltaFromCountdownEndMs !== null ? 'vs 0ms' : 'vs kickAll'}
+                                  </div>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Combined Chronological Timeline */}
+                    <div className={`rounded-xl border p-3 space-y-2 ${theme.inputBg} ${theme.inputBorder}`}>
+                      <div className="flex items-center justify-between text-xs font-bold uppercase">
+                        <span>TIMELINE KICK (URUTAN WAKTU)</span>
+                        <span className={`font-mono text-[11px] ${theme.textMuted}`}>
+                          {combinedTimeline.length} kejadian
+                        </span>
+                      </div>
+                      {combinedTimeline.length === 0 ? (
+                        <p className={`py-3 text-center font-mono text-[11px] ${theme.textMuted}`}>
+                          Belum ada kejadian kick tercatat pada sesi ini.
+                        </p>
+                      ) : (
+                        <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                          {combinedTimeline.map((ev, idx) => (
+                            <div
+                              key={ev.id}
+                              className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ${theme.cardBg}`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span className={`w-5 shrink-0 text-[10px] ${theme.textMuted}`}>
+                                  #{idx + 1}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                    ev.side === 'enemy'
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-amber-500/20 text-amber-300'
+                                  }`}
+                                >
+                                  {ev.side === 'enemy' ? 'MUSUH' : 'SQUAD'}
+                                </span>
+                                <span className="truncate font-bold">{ev.username}</span>
+                              </div>
+                              <div className="shrink-0 text-right tabular-nums">
+                                <span className={theme.textMuted}>
+                                  {formatExactMsTime(ev.kickedAtMs)}
+                                </span>{' '}
+                                <span
+                                  className={`font-bold ${
+                                    ev.side === 'enemy' ? 'text-emerald-400' : 'text-amber-400'
+                                  }`}
+                                >
+                                  ({formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)})
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
