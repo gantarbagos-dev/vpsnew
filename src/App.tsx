@@ -229,6 +229,7 @@ function MigSockAppInner() {
       setAuthUser(null);
       setIsOwner(false);
       setAccessOpen(false);
+      setSlots(createDefaultSlots());
     });
     void fetchAuthStatus();
     const handleAdminReady = () => {
@@ -265,6 +266,7 @@ function MigSockAppInner() {
             setAuthUser(null);
             setIsOwner(false);
             setAccessOpen(false);
+            setSlots(createDefaultSlots());
             setLockNotice(reason);
           })();
         },
@@ -341,10 +343,28 @@ function MigSockAppInner() {
 
   async function handleAppLogout() {
     try {
+      await apiRequest('/api/bots/disconnect-all', 'POST');
+    } catch {
+      // ignore
+    }
+    try {
+      await apiRequest('/api/bank/logout', 'POST');
+    } catch {
+      // ignore
+    }
+    try {
       await apiRequest('/api/auth/logout', 'POST');
     } catch {
       // ignore
     } finally {
+      setSlots(createDefaultSlots());
+      setFlatDraft({
+        bankUsername: '',
+        bankPassword: '',
+        bankPin: '',
+        jumlahFlat: '3',
+        pinTroop: '',
+      });
       setAuthToken(null);
       setLocalAuthToken(null);
       setAuthUser(null);

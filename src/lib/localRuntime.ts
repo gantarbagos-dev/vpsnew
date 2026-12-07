@@ -652,6 +652,8 @@ export async function localApiRequest<T = unknown>(
     })) as T;
   }
   if (url === '/api/auth/logout' && method === 'POST') {
+    engine.disconnectAll();
+    engine.logoutBank();
     auth.logout(authToken);
     return { ok: true } as T;
   }

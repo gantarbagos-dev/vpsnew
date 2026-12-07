@@ -966,6 +966,7 @@ export class MigBotEngine {
       bot.jobsCompleted = 0;
       bot.jobsFailed = 0;
     }
+    this.bots.clear();
     this.duelRun.sent = 0;
     this.duelRun.currentLoop = 0;
     this.duelRun.totalLoops = 0;
@@ -3587,5 +3588,27 @@ export class MigBotEngine {
       squadRejoins: 0,
     };
     this.scheduleBroadcast();
+  }
+
+  public destroy(): void {
+    if (this.autoListTimer) {
+      clearInterval(this.autoListTimer);
+      this.autoListTimer = null;
+    }
+    this.disconnectAll();
+    this.logoutBank();
+    if (this.broadcastTimer) {
+      clearTimeout(this.broadcastTimer);
+      this.broadcastTimer = null;
+    }
+    for (const client of this.clients) {
+      try {
+        client.close(4001, 'Session closed');
+      } catch {
+        // ignore
+      }
+    }
+    this.clients.clear();
+    this.snapshotListeners.clear();
   }
 }

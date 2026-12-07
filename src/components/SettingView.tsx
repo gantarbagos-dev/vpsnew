@@ -291,7 +291,14 @@ export const SettingView: React.FC<SettingViewProps> = ({
     setBusyAction('logout');
     try {
       await apiRequest('/api/bots/disconnect-all', 'POST');
-      onNotify('success', 'Seluruh akun troop diputuskan (logout) dan duel dibersihkan.');
+      onChangeSlots(
+        slots.map((s) => ({
+          slotIndex: s.slotIndex,
+          username: '',
+          password: '',
+        }))
+      );
+      onNotify('success', 'Seluruh akun troop diputuskan (logout) dan list login dibersihkan.');
     } catch (err) {
       onNotify('error', (err as Error).message);
     } finally {
