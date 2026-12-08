@@ -81,7 +81,13 @@ export const DuelView: React.FC<DuelViewProps> = ({
   const roomInputRef = useRef<HTMLInputElement | null>(null);
   const localDeadlinePerfRef = useRef<number>(0);
   const syncedCountdownKeyRef = useRef<string>('');
-  const resettingCountdownRef = useRef<boolean>(false);
+  const resetGuardRef = useRef<{ active: boolean; prevKey: string; requestedAtMs: number }>({
+    active: false,
+    prevKey: '',
+    requestedAtMs: 0,
+  });
+  const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [resetGuardTick, setResetGuardTick] = useState(0);
   const wasCountdownActiveRef = useRef<boolean>(false);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPatchRef = useRef<Record<string, unknown>>({});
@@ -119,10 +125,17 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
   const activeRoom = roomInput.trim() || duelConfig.arenaRoom.trim();
   const roomRoster = useMemo(() => {
-    if (!activeRoom) return undefined;
-    if (participantsByRoom[activeRoom]) return participantsByRoom[activeRoom];
-    const lower = activeRoom.toLowerCase();
-    return Object.values(participantsByRoom).find((r) => r.room.toLowerCase() === lower);
+    const entries = Object.values(participantsByRoom);
+    if (entries.length === 0) return undefined;
+    if (activeRoom) {
+      if (participantsByRoom[activeRoom]) return participantsByRoom[activeRoom];
+      const lower = activeRoom.toLowerCase();
+      const matched = entries.find((r) => r.room.toLowerCase() === lower);
+      if (matched) return matched;
+    }
+    return entries.reduce((latest, cur) =>
+      cur.updatedAt.localeCompare(latest.updatedAt) > 0 ? cur : latest
+    );
   }, [participantsByRoom, activeRoom]);
 
   const participants = roomRoster?.participants ?? [];
@@ -232,6 +245,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
     }
     return () => {
       clearListPollTimers();
+      if (resetTimeoutRef.current) {
+        clearTimeout(resetTimeoutRef.current);
+        resetTimeoutRef.current = null;
+      }
       if (syncTimerRef.current) {
         clearTimeout(syncTimerRef.current);
         syncTimerRef.current = null;
@@ -298,25 +315,38 @@ export const DuelView: React.FC<DuelViewProps> = ({
   // Keep localDeadlinePerfRef synchronized with exact server remainingMs & snapshot receipt timestamp
   useEffect(() => {
     if (!kickCountdown.active) {
-      resettingCountdownRef.current = false;
+      resetGuardRef.current.active = false;
+      if (resetTimeoutRef.current) {
+        clearTimeout(resetTimeoutRef.current);
+        resetTimeoutRef.current = null;
+      }
       if (wasCountdownActiveRef.current) {
         wasCountdownActiveRef.current = false;
         syncedCountdownKeyRef.current = '';
         const nextVal =
           kickCountdown.remainingMs === 0 ? '0' : String(duelConfig.autoListMs || 60000);
         setAutoListMs((prev) => (prev === nextVal ? prev : nextVal));
-      } else if (kickCountdown.remainingMs === 0) {
+      } else if (kickCountdown.remainingMs === 0 && focusedFieldRef.current !== 'autoListMs') {
         setAutoListMs((prev) => (prev === '0' ? prev : '0'));
       }
       return;
     }
 
-    if (resettingCountdownRef.current) {
-      return;
+    const key = `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`;
+    if (resetGuardRef.current.active) {
+      const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
+      const newVote = key !== resetGuardRef.current.prevKey;
+      if (!expired && !newVote) {
+        return;
+      }
+      resetGuardRef.current.active = false;
+      if (resetTimeoutRef.current) {
+        clearTimeout(resetTimeoutRef.current);
+        resetTimeoutRef.current = null;
+      }
     }
 
     wasCountdownActiveRef.current = true;
-    const key = `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`;
     const baseRem = Math.max(0, kickCountdown.remainingMs ?? kickCountdown.durationMs);
     const candidateDeadlinePerf = snapshotReceivedAtPerf + baseRem;
 
@@ -336,34 +366,37 @@ export const DuelView: React.FC<DuelViewProps> = ({
     kickCountdown.accumulatedDelayMs,
     snapshotReceivedAtPerf,
     duelConfig.autoListMs,
+    resetGuardTick,
   ]);
 
   // Smooth ~30fps display-only countdown ticker (execution is triggered strictly by backend timer)
   useEffect(() => {
-    if (!kickCountdown.active || resettingCountdownRef.current) {
+    if (!kickCountdown.active) {
+      return;
+    }
+    const key = `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`;
+    if (
+      resetGuardRef.current.active &&
+      key === resetGuardRef.current.prevKey &&
+      Date.now() - resetGuardRef.current.requestedAtMs <= 1500
+    ) {
       return;
     }
 
-    let intervalId: ReturnType<typeof setInterval> | null = null;
-    let lastRendered = '';
-
     const tick = () => {
-      if (resettingCountdownRef.current) return;
+      if (resetGuardRef.current.active) {
+        const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
+        const newVote = key !== resetGuardRef.current.prevKey;
+        if (!expired && !newVote) return;
+        resetGuardRef.current.active = false;
+      }
       const rem = Math.max(0, Math.round(localDeadlinePerfRef.current - performance.now()));
       const nextStr = String(rem);
-      if (nextStr !== lastRendered) {
-        lastRendered = nextStr;
-        setAutoListMs(nextStr);
-      }
-
-      if (rem <= 0 && intervalId !== null) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
+      setAutoListMs((prev) => (prev === nextStr ? prev : nextStr));
     };
 
     tick();
-    intervalId = setInterval(tick, 33);
+    const intervalId = setInterval(tick, 33);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
@@ -372,13 +405,14 @@ export const DuelView: React.FC<DuelViewProps> = ({
     document.addEventListener('visibilitychange', onVisChange);
 
     return () => {
-      if (intervalId !== null) clearInterval(intervalId);
+      clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisChange);
     };
   }, [
     kickCountdown.active,
     kickCountdown.startedAtMs,
     kickCountdown.endsAtMs,
+    resetGuardTick,
   ]);
 
   useEffect(() => {
@@ -423,7 +457,24 @@ export const DuelView: React.FC<DuelViewProps> = ({
   }
 
   async function handleResetCountdown() {
-    resettingCountdownRef.current = kickCountdown.active;
+    if (resetTimeoutRef.current) {
+      clearTimeout(resetTimeoutRef.current);
+      resetTimeoutRef.current = null;
+    }
+    resetGuardRef.current = {
+      active: kickCountdown.active,
+      prevKey: `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`,
+      requestedAtMs: Date.now(),
+    };
+    if (kickCountdown.active) {
+      resetTimeoutRef.current = setTimeout(() => {
+        resetTimeoutRef.current = null;
+        if (resetGuardRef.current.active) {
+          resetGuardRef.current.active = false;
+          setResetGuardTick((n) => n + 1);
+        }
+      }, 1550);
+    }
     wasCountdownActiveRef.current = false;
     syncedCountdownKeyRef.current = '';
     setAutoListMs('60000');
@@ -431,7 +482,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
       await apiRequest('/api/duel/countdown/reset', 'POST');
       onNotify('success', 'Timer countdown direset ke 60000. Menunggu event room.kick.state berikutnya.');
     } catch (err) {
-      resettingCountdownRef.current = false;
+      resetGuardRef.current.active = false;
+      if (resetTimeoutRef.current) {
+        clearTimeout(resetTimeoutRef.current);
+        resetTimeoutRef.current = null;
+      }
+      setResetGuardTick((n) => n + 1);
       onNotify('error', (err as Error).message);
     }
   }
@@ -864,12 +920,16 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   type="number"
                   value={autoListMs}
                   readOnly={kickCountdown.active}
+                  onFocus={() => {
+                    focusedFieldRef.current = 'autoListMs';
+                  }}
                   onChange={(e) => {
                     if (!kickCountdown.active) {
                       setAutoListMs(e.target.value);
                     }
                   }}
                   onBlur={() => {
+                    focusedFieldRef.current = null;
                     if (!kickCountdown.active) {
                       void patchConfig({
                         autoListMs: Math.max(1500, Number.parseInt(autoListMs, 10) || 60000),

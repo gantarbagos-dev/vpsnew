@@ -34,7 +34,42 @@ class LocalMigServer private constructor(private val assets: AssetManager) {
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val clientExecutor = Executors.newCachedThreadPool()
 
+    private val noDelaySocketFactory = object : javax.net.SocketFactory() {
+        private val delegate = getDefault()
+
+        private fun tune(socket: Socket): Socket {
+            try {
+                socket.tcpNoDelay = true
+            } catch (_: Throwable) {
+            }
+            return socket
+        }
+
+        override fun createSocket(): Socket = tune(delegate.createSocket())
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            tune(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            host: String?,
+            port: Int,
+            localHost: InetAddress?,
+            localPort: Int
+        ): Socket = tune(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            tune(delegate.createSocket(host, port))
+
+        override fun createSocket(
+            address: InetAddress?,
+            port: Int,
+            localAddress: InetAddress?,
+            localPort: Int
+        ): Socket = tune(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     private val okHttpClient = OkHttpClient.Builder()
+        .socketFactory(noDelaySocketFactory)
         .pingInterval(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()

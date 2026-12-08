@@ -54,6 +54,28 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function createFastMig33WebSocket(url: string): WebSocket {
+  const ws = new WebSocket(url, { perMessageDeflate: false });
+  const enableNoDelay = () => {
+    try {
+      const sock = (ws as unknown as { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket;
+      sock?.setNoDelay?.(true);
+    } catch {
+      // ignore
+    }
+  };
+  ws.on('upgrade', (res) => {
+    try {
+      res.socket?.setNoDelay?.(true);
+    } catch {
+      // ignore
+    }
+    enableNoDelay();
+  });
+  ws.on('open', enableNoDelay);
+  return ws;
+}
+
 
 interface PersistedAllowlistStore {
   users: string[];
@@ -356,7 +378,7 @@ class AuthManager {
     return new Promise((resolve) => {
       let settled = false;
       let sentLogin = false;
-      const ws = new WebSocket(MIG33_WS_URL);
+      const ws = createFastMig33WebSocket(MIG33_WS_URL);
 
       const finish = (ok: boolean) => {
         if (settled) return;
@@ -1052,7 +1074,13 @@ function extractBearerToken(req: express.Request): string | null {
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json());
 
   const authManager = new AuthManager();
@@ -1061,7 +1089,7 @@ async function startServer(): Promise<void> {
   const getOrCreateEngine = (workspaceKey: string): MigBotEngine => {
     let instance = engines.get(workspaceKey);
     if (!instance) {
-      instance = new MigBotEngine((url) => new WebSocket(url) as unknown as EngineSocket);
+      instance = new MigBotEngine((url) => createFastMig33WebSocket(url) as unknown as EngineSocket);
       engines.set(workspaceKey, instance);
     }
     return instance;
@@ -1589,7 +1617,14 @@ async function startServer(): Promise<void> {
   });
 
   const server = http.createServer(app);
-  const uiWss = new WebSocketServer({ server, path: '/api/ws' });
+  server.on('connection', (sock) => {
+    try {
+      sock.setNoDelay(true);
+    } catch {
+      // ignore
+    }
+  });
+  const uiWss = new WebSocketServer({ server, path: '/api/ws', perMessageDeflate: false });
   const wsAliveMap = new WeakMap<WebSocket, boolean>();
   const wsHeartbeatTimer = setInterval(() => {
     for (const client of uiWss.clients) {
