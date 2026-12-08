@@ -1218,6 +1218,18 @@ export const DuelView: React.FC<DuelViewProps> = ({
           return `${rounded >= 0 ? '+' : ''}${rounded} ms`;
         };
         const rec = report?.recommendation;
+        const loopsUsedDisplay =
+          report?.loopsExecuted ?? rec?.loopsExecuted ?? 0;
+        const loopsTotalDisplay =
+          rec?.totalLoopsConfigured ?? report?.usedConfig.loopCount ?? 50;
+        const getZeroAnchoredDelta = (ev: {
+          deltaFromDuelZeroMs?: number | null;
+          deltaFromKickAllStartMs: number | null;
+          deltaFromCountdownEndMs: number | null;
+        }) =>
+          ev.deltaFromDuelZeroMs !== undefined && ev.deltaFromDuelZeroMs !== null
+            ? ev.deltaFromDuelZeroMs
+            : ev.deltaFromKickAllStartMs ?? ev.deltaFromCountdownEndMs;
         const combinedTimeline = report
           ? [...report.squadKicked, ...report.enemyKicked].sort(
               (a, b) => a.kickedAtMs - b.kickedAtMs
@@ -1308,13 +1320,15 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>COUNTDOWN 0MS</div>
-                          <div className="font-bold">{formatExactMsTime(report.countdownEndsAtMs)}</div>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>DUEL MULAI (0MS)</div>
+                          <div className="font-bold">
+                            {formatExactMsTime(report.duelZeroAtMs ?? report.kickAllTriggeredAtMs ?? report.countdownEndsAtMs)}
+                          </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>KICK ALL MULAI</div>
-                          <div className="font-bold">
-                            {formatExactMsTime(report.kickAllTriggeredAtMs)}
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>LOOP DIGUNAKAN</div>
+                          <div className="font-bold text-sky-400">
+                            {loopsUsedDisplay} / {loopsTotalDisplay} loop
                           </div>
                         </div>
                       </div>
@@ -1323,7 +1337,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT GUARD</div>
                           <div className="font-bold text-sky-400">
-                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 545}ms
+                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 520}ms
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
@@ -1346,6 +1360,33 @@ export const DuelView: React.FC<DuelViewProps> = ({
                             </span>
                             {' · '}
                             {rec?.rttJitterMs ?? '-'}ms
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA KICK #1</div>
+                          <div className="font-bold">
+                            {rec?.firstKickGapMs !== null && rec?.firstKickGapMs !== undefined
+                              ? formatOffset(rec.firstKickGapMs)
+                              : '-'}
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA ANTAR MUSUH</div>
+                          <div className="font-bold text-emerald-400">
+                            {rec?.avgEnemyKickIntervalMs !== null && rec?.avgEnemyKickIntervalMs !== undefined
+                              ? `${rec.avgEnemyKickIntervalMs} ms`
+                              : '-'}
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA ANTAR SQUAD</div>
+                          <div className="font-bold text-amber-400">
+                            {rec?.avgSquadKickIntervalMs !== null && rec?.avgSquadKickIntervalMs !== undefined
+                              ? `${rec.avgSquadKickIntervalMs} ms`
+                              : '-'}
                           </div>
                         </div>
                       </div>
@@ -1455,10 +1496,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                 </div>
                                 <div className="shrink-0 text-right tabular-nums">
                                   <div className="text-[11px] font-bold text-amber-400">
-                                    {formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)}
+                                    {formatOffset(getZeroAnchoredDelta(ev))}
                                   </div>
                                   <div className={`text-[9px] ${theme.textMuted}`}>
-                                    {ev.deltaFromCountdownEndMs !== null ? 'vs 0ms' : 'vs kickAll'}
+                                    vs 0ms
                                   </div>
                                 </div>
                               </div>
@@ -1496,10 +1537,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                 </div>
                                 <div className="shrink-0 text-right tabular-nums">
                                   <div className="text-[11px] font-bold text-emerald-400">
-                                    {formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)}
+                                    {formatOffset(getZeroAnchoredDelta(ev))}
                                   </div>
                                   <div className={`text-[9px] ${theme.textMuted}`}>
-                                    {ev.deltaFromCountdownEndMs !== null ? 'vs 0ms' : 'vs kickAll'}
+                                    vs 0ms
                                   </div>
                                 </div>
                               </div>
@@ -1523,40 +1564,56 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </p>
                       ) : (
                         <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px]">
-                          {combinedTimeline.map((ev, idx) => (
-                            <div
-                              key={ev.id}
-                              className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ${theme.cardBg}`}
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <span className={`w-5 shrink-0 text-[10px] ${theme.textMuted}`}>
-                                  #{idx + 1}
-                                </span>
-                                <span
-                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                                    ev.side === 'enemy'
-                                      ? 'bg-emerald-500/20 text-emerald-300'
-                                      : 'bg-amber-500/20 text-amber-300'
-                                  }`}
-                                >
-                                  {ev.side === 'enemy' ? 'MUSUH' : 'SQUAD'}
-                                </span>
-                                <span className="truncate font-bold">{ev.username}</span>
+                          {combinedTimeline.map((ev, idx) => {
+                            const prevEv = idx > 0 ? combinedTimeline[idx - 1] : null;
+                            const stepGapMs =
+                              prevEv !== null
+                                ? Math.round(
+                                    ((getZeroAnchoredDelta(ev) ?? ev.kickedAtMs) -
+                                      (getZeroAnchoredDelta(prevEv) ?? prevEv.kickedAtMs)) *
+                                      10
+                                  ) / 10
+                                : null;
+                            return (
+                              <div
+                                key={ev.id}
+                                className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ${theme.cardBg}`}
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span className={`w-5 shrink-0 text-[10px] ${theme.textMuted}`}>
+                                    #{idx + 1}
+                                  </span>
+                                  <span
+                                    className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                      ev.side === 'enemy'
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : 'bg-amber-500/20 text-amber-300'
+                                    }`}
+                                  >
+                                    {ev.side === 'enemy' ? 'MUSUH' : 'SQUAD'}
+                                  </span>
+                                  <span className="truncate font-bold">{ev.username}</span>
+                                </div>
+                                <div className="shrink-0 text-right tabular-nums">
+                                  {stepGapMs !== null && (
+                                    <span className={`mr-1.5 text-[10px] ${theme.textMuted}`}>
+                                      +{stepGapMs}ms
+                                    </span>
+                                  )}
+                                  <span className={theme.textMuted}>
+                                    {formatExactMsTime(ev.kickedAtMs)}
+                                  </span>{' '}
+                                  <span
+                                    className={`font-bold ${
+                                      ev.side === 'enemy' ? 'text-emerald-400' : 'text-amber-400'
+                                    }`}
+                                  >
+                                    ({formatOffset(getZeroAnchoredDelta(ev))})
+                                  </span>
+                                </div>
                               </div>
-                              <div className="shrink-0 text-right tabular-nums">
-                                <span className={theme.textMuted}>
-                                  {formatExactMsTime(ev.kickedAtMs)}
-                                </span>{' '}
-                                <span
-                                  className={`font-bold ${
-                                    ev.side === 'enemy' ? 'text-emerald-400' : 'text-amber-400'
-                                  }`}
-                                >
-                                  ({formatOffset(ev.deltaFromCountdownEndMs ?? ev.deltaFromKickAllStartMs)})
-                                </span>
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

@@ -163,6 +163,7 @@ export interface DuelKickTimelineEvent {
   deltaFromCountdownStartMs: number | null;
   deltaFromCountdownEndMs: number | null;
   deltaFromKickAllStartMs: number | null;
+  deltaFromDuelZeroMs: number | null;
   source: string;
   observedBy?: string;
 }
@@ -181,6 +182,12 @@ export interface DuelAnalysisRecommendation {
   countdownDriftMs: number;
   firstSquadKickedOffsetMs: number | null;
   firstEnemyKickedOffsetMs: number | null;
+  firstKickGapMs?: number | null;
+  avgEnemyKickIntervalMs?: number | null;
+  avgSquadKickIntervalMs?: number | null;
+  avgEnemyVsSquadLeadMs?: number | null;
+  loopsExecuted?: number;
+  totalLoopsConfigured?: number;
   kickLimitUsed?: number;
   effectiveWindowMs?: number;
   firstBurstVotes?: number;
@@ -202,6 +209,7 @@ export interface DuelAnalysisReport {
   countdownStartedAtMs: number | null;
   countdownEndsAtMs: number | null;
   kickAllTriggeredAtMs: number | null;
+  duelZeroAtMs?: number | null;
   countdownTriggeredAtRemainingMs: number | null;
   countdownAccumulatedDelayMs: number;
   usedConfig: {
@@ -211,6 +219,7 @@ export interface DuelAnalysisReport {
     delayTargetMs: number;
     loopCount: number;
   };
+  loopsExecuted?: number;
   squadTotal: number;
   enemyTotal: number;
   totalVotesSent: number;
