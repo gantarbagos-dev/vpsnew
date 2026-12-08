@@ -129,17 +129,33 @@ function createRelaySocket(_targetUrl: string): EngineSocket {
     },
     close(code?: number, reason?: string) {
       try {
+        if (
+          raw.readyState === window.WebSocket.CLOSING ||
+          raw.readyState === window.WebSocket.CLOSED
+        ) {
+          return;
+        }
         if (code !== undefined) {
           raw.close(code, reason);
         } else {
           raw.close();
         }
       } catch {
-        // ignore
+        try {
+          raw.close();
+        } catch {
+          // ignore
+        }
       }
     },
     terminate() {
       try {
+        if (
+          raw.readyState === window.WebSocket.CLOSING ||
+          raw.readyState === window.WebSocket.CLOSED
+        ) {
+          return;
+        }
         raw.close();
       } catch {
         // ignore
@@ -150,6 +166,10 @@ function createRelaySocket(_targetUrl: string): EngineSocket {
       listeners.message.clear();
       listeners.error.clear();
       listeners.close.clear();
+      raw.onopen = null;
+      raw.onmessage = null;
+      raw.onerror = null;
+      raw.onclose = null;
     },
     on(event: 'open' | 'message' | 'error' | 'close', listener: (...args: never[]) => void) {
       (listeners[event] as Set<(...args: unknown[]) => void>).add(
@@ -706,7 +726,7 @@ export async function localApiRequest<T = unknown>(
     const slots = rec.slots as Array<{ slotIndex: number; username: string; password: string }>;
     if (!Array.isArray(slots)) throw new Error('Data slot troop tidak valid.');
     const bots = engine.syncTroopSlotsAndLogin(slots, rec.connectNow !== false);
-    return { ok: true, count: bots.length, bots } as T;
+    return { ok: true, count: bots.length, bots, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/bots' && method === 'POST') {
     const bot = engine.addBot(
@@ -715,15 +735,15 @@ export async function localApiRequest<T = unknown>(
       rec.connectNow !== false,
       typeof rec.slotIndex === 'number' ? rec.slotIndex : null
     );
-    return { ok: true, bot } as T;
+    return { ok: true, bot, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/bots/connect-all' && method === 'POST') {
     engine.connectAll();
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/bots/disconnect-all' && method === 'POST') {
     engine.disconnectAll();
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/bots/ping' && method === 'POST') {
     if (typeof rec.botId === 'string' && rec.botId) {
@@ -736,26 +756,26 @@ export async function localApiRequest<T = unknown>(
   const botConnectMatch = /^\/api\/bots\/([^/]+)\/connect$/.exec(url);
   if (botConnectMatch && method === 'POST') {
     engine.connectBot(decodeURIComponent(botConnectMatch[1]));
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   const botDisconnectMatch = /^\/api\/bots\/([^/]+)\/disconnect$/.exec(url);
   if (botDisconnectMatch && method === 'POST') {
     engine.disconnectBot(decodeURIComponent(botDisconnectMatch[1]));
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   const botDeleteMatch = /^\/api\/bots\/([^/]+)$/.exec(url);
   if (botDeleteMatch && method === 'DELETE') {
     engine.removeBot(decodeURIComponent(botDeleteMatch[1]));
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
   if (url === '/api/bank/login' && method === 'POST') {
     const bank = engine.loginBank(String(rec.username ?? ''), String(rec.password ?? ''));
-    return { ok: true, bank } as T;
+    return { ok: true, bank, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/bank/logout' && method === 'POST') {
     engine.logoutBank();
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
   if (url === '/api/rooms/join' && method === 'POST') {
@@ -763,20 +783,20 @@ export async function localApiRequest<T = unknown>(
     if (typeof rec.botId === 'string' && rec.botId) {
       if (!room) throw new Error('Nama room wajib diisi.');
       engine.joinRoom(rec.botId, room);
-      return { ok: true, dispatched: 1 } as T;
+      return { ok: true, dispatched: 1, snapshot: engine.getSnapshot() } as T;
     }
     const dispatched = engine.joinRoomAll(room);
-    return { ok: true, dispatched } as T;
+    return { ok: true, dispatched, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/rooms/leave' && method === 'POST') {
     const room = String(rec.room ?? '');
     if (typeof rec.botId === 'string' && rec.botId) {
       if (!room) throw new Error('Nama room wajib diisi.');
       engine.leaveRoom(rec.botId, room);
-      return { ok: true, dispatched: 1 } as T;
+      return { ok: true, dispatched: 1, snapshot: engine.getSnapshot() } as T;
     }
     const dispatched = engine.leaveRoomAll(room);
-    return { ok: true, dispatched } as T;
+    return { ok: true, dispatched, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/rooms/participants' && method === 'POST') {
     const room = String(rec.room ?? '');
@@ -785,7 +805,7 @@ export async function localApiRequest<T = unknown>(
       typeof rec.botId === 'string' ? rec.botId : undefined,
       rec.autoDetectTargets === true
     );
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/rooms/message' && method === 'POST') {
     if (typeof rec.botId !== 'string' || !rec.botId) throw new Error('Pilih bot pengirim.');
@@ -795,19 +815,19 @@ export async function localApiRequest<T = unknown>(
 
   if (url === '/api/duel/kick-all' && method === 'POST') {
     const result = await engine.startKickAll(rec as Partial<DuelKickSettings>);
-    return { ok: true, ...result } as T;
+    return { ok: true, ...result, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/duel/stop' && method === 'POST') {
     engine.stopKickAll();
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/duel/config' && method === 'POST') {
     const updated = engine.updateDuelConfig(rec as Partial<DuelKickSettings>);
-    return { ok: true, duelConfig: updated } as T;
+    return { ok: true, duelConfig: updated, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/duel/countdown/reset' && method === 'POST') {
     engine.resetKickCountdown();
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
   if (url === '/api/duel/countdown/trigger' && method === 'POST') {
     const triggered = engine.checkAndTriggerCountdownKick(
@@ -819,7 +839,7 @@ export async function localApiRequest<T = unknown>(
     if (typeof rec.username === 'string' && rec.username) {
       engine.unmarkTargetKicked(rec.username);
     }
-    return { ok: true } as T;
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
   if (url === '/api/wallet/balance' && method === 'POST') {

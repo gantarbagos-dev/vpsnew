@@ -44,16 +44,39 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
 }
 
+type SnapshotListener = (snapshot: EngineSnapshot) => void;
+const snapshotListeners = new Set<SnapshotListener>();
+
+export function pushEngineSnapshot(snapshot: EngineSnapshot): void {
+  for (const listener of snapshotListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 export async function apiRequest<T = unknown>(
   url: string,
   method: 'GET' | 'POST' | 'DELETE' = 'POST',
   body?: unknown
 ): Promise<T> {
   if (isApkLocalMode()) {
-    return localApiRequest<T>(url, method, body, inMemoryAuthToken, () => {
+    const localRes = await localApiRequest<T>(url, method, body, inMemoryAuthToken, () => {
       inMemoryAuthToken = null;
       unauthorizedHandler?.();
     });
+    if (
+      localRes &&
+      typeof localRes === 'object' &&
+      'snapshot' in localRes &&
+      (localRes as { snapshot?: unknown }).snapshot &&
+      Array.isArray(((localRes as { snapshot?: EngineSnapshot }).snapshot)?.bots)
+    ) {
+      pushEngineSnapshot((localRes as { snapshot: EngineSnapshot }).snapshot);
+    }
+    return localRes;
   }
 
   const headers: Record<string, string> = {};
@@ -66,6 +89,7 @@ export async function apiRequest<T = unknown>(
 
   const res = await fetch(url, {
     method,
+    cache: 'no-store',
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
@@ -75,11 +99,37 @@ export async function apiRequest<T = unknown>(
     unauthorizedHandler?.();
   }
 
-  const data = (await res.json()) as T & { ok?: boolean; error?: string };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: string;
+    snapshot?: EngineSnapshot;
+  };
   if (!res.ok || (typeof data === 'object' && data && data.ok === false)) {
     throw new Error(data?.error || `Permintaan gagal (${res.status})`);
   }
+  if (
+    data &&
+    typeof data === 'object' &&
+    data.snapshot &&
+    Array.isArray(data.snapshot.bots)
+  ) {
+    pushEngineSnapshot(data.snapshot);
+  }
   return data;
+}
+
+export async function refreshEngineSnapshot(): Promise<EngineSnapshot | null> {
+  if (!inMemoryAuthToken) return null;
+  try {
+    const snap = await apiRequest<EngineSnapshot>('/api/state', 'GET');
+    if (snap && Array.isArray(snap.bots)) {
+      pushEngineSnapshot(snap);
+      return snap;
+    }
+  } catch {
+    // ignore transient refresh failure
+  }
+  return null;
 }
 
 const EMPTY_SNAPSHOT: EngineSnapshot = {
@@ -95,7 +145,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     delayTargetMs: 10,
     loopCount: 50,
     targetOrder: 'ascending',
-    autoRejoin: true,
+    autoRejoin: false,
     targets: [],
     whitelist: [],
   },
@@ -154,7 +204,6 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   );
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [loading, setLoading] = useState(false);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!enabled || !authToken) {
@@ -164,46 +213,84 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       return;
     }
 
+    const applySnapshot = (snap: EngineSnapshot) => {
+      setSnapshotReceivedAtPerf(performance.now());
+      setSnapshot(snap);
+    };
+
+    snapshotListeners.add(applySnapshot);
+
     if (isApkLocalMode()) {
       setBridgeConnected(true);
       setLoading(false);
-      return subscribeLocalEngine((snap) => {
-        setSnapshotReceivedAtPerf(performance.now());
-        setSnapshot(snap);
-      });
+      const unsubLocal = subscribeLocalEngine(applySnapshot);
+      return () => {
+        snapshotListeners.delete(applySnapshot);
+        unsubLocal();
+      };
     }
 
     let active = true;
     let ws: WebSocket | null = null;
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
     setLoading(true);
 
-    apiRequest<EngineSnapshot>('/api/state', 'GET')
-      .then((data) => {
-        if (active && data && Array.isArray(data.bots)) {
-          setSnapshotReceivedAtPerf(performance.now());
-          setSnapshot(data);
-          setLoading(false);
-        }
-      })
-      .catch(() => {
-        if (active) setLoading(false);
-      });
+    const clearHeartbeat = () => {
+      if (pingInterval) {
+        clearInterval(pingInterval);
+        pingInterval = null;
+      }
+    };
+
+    const fetchState = () => {
+      apiRequest<EngineSnapshot>('/api/state', 'GET')
+        .then((data) => {
+          if (active && data && Array.isArray(data.bots)) {
+            applySnapshot(data);
+            setLoading(false);
+          }
+        })
+        .catch(() => {
+          if (active) setLoading(false);
+        });
+    };
+
+    const sendHeartbeatPing = () => {
+      if (!active || !ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        // ignore
+      }
+    };
+
+    fetchState();
 
     function connectBridge() {
       if (!active || !authToken) return;
+      if (
+        ws &&
+        (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+      clearHeartbeat();
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/api/ws`;
-      ws = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
 
-      ws.onopen = () => {
-        if (!active || !ws) return;
-        ws.send(JSON.stringify({ type: 'auth', token: authToken }));
+      socket.onopen = () => {
+        if (!active || ws !== socket) return;
+        socket.send(JSON.stringify({ type: 'auth', token: authToken }));
         setBridgeConnected(true);
         setLoading(false);
+        fetchState();
+        pingInterval = setInterval(sendHeartbeatPing, 20000);
       };
 
-      ws.onmessage = (event) => {
-        if (!active) return;
+      socket.onmessage = (event) => {
+        if (!active || ws !== socket) return;
         const recvPerf = performance.now();
         try {
           const parsed = JSON.parse(event.data as string) as {
@@ -219,28 +306,57 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         }
       };
 
-      ws.onclose = (ev) => {
+      socket.onclose = (ev) => {
+        if (ws === socket) {
+          clearHeartbeat();
+          ws = null;
+        }
         if (!active) return;
         setBridgeConnected(false);
         if (ev.code === 4001) {
           inMemoryAuthToken = null;
           unauthorizedHandler?.();
-          return;
         }
-        reconnectTimer.current = setTimeout(connectBridge, 1500);
       };
 
-      ws.onerror = () => {
-        ws?.close();
+      socket.onerror = () => {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
       };
     }
+
+    const handleVisibility = () => {
+      if (active && document.visibilityState === 'visible') {
+        fetchState();
+      }
+    };
+
+    const handleFocus = () => {
+      if (active) {
+        fetchState();
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     connectBridge();
 
     return () => {
       active = false;
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      ws?.close();
+      snapshotListeners.delete(applySnapshot);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      clearHeartbeat();
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
     };
   }, [enabled, authToken]);
 

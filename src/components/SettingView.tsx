@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { BotPublicState, UiThemeId } from '../types';
 import { UI_THEMES, type UiThemeTokens } from '../lib/themes';
-import { apiRequest } from '../lib/api';
+import { apiRequest, refreshEngineSnapshot } from '../lib/api';
 import {
   deleteStoredPreset,
   exportPresetFile,
@@ -290,7 +290,13 @@ export const SettingView: React.FC<SettingViewProps> = ({
   async function handleLogoutAll() {
     setBusyAction('logout');
     try {
-      await apiRequest('/api/bots/disconnect-all', 'POST');
+      const res = await apiRequest<{ snapshot?: unknown }>('/api/bots/disconnect-all', 'POST');
+      if (!res?.snapshot) {
+        await refreshEngineSnapshot();
+      }
+      window.setTimeout(() => {
+        void refreshEngineSnapshot();
+      }, 250);
       onNotify('success', 'Seluruh akun troop & bank diputuskan (logout).');
     } catch (err) {
       onNotify('error', (err as Error).message);

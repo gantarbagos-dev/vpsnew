@@ -1301,8 +1301,9 @@ async function startServer(): Promise<void> {
         connectNow?: boolean;
       };
       if (!Array.isArray(slots)) throw new Error('Data slot troop tidak valid.');
-      const bots = getReqEngine(req).syncTroopSlotsAndLogin(slots, connectNow !== false);
-      res.json({ ok: true, count: bots.length, bots });
+      const reqEngine = getReqEngine(req);
+      const bots = reqEngine.syncTroopSlotsAndLogin(slots, connectNow !== false);
+      res.json({ ok: true, count: bots.length, bots, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -1316,13 +1317,14 @@ async function startServer(): Promise<void> {
         connectNow?: boolean;
         slotIndex?: number;
       };
-      const bot = getReqEngine(req).addBot(
+      const reqEngine = getReqEngine(req);
+      const bot = reqEngine.addBot(
         username ?? '',
         password ?? '',
         connectNow !== false,
         slotIndex ?? null
       );
-      res.json({ ok: true, bot });
+      res.json({ ok: true, bot, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -1330,31 +1332,36 @@ async function startServer(): Promise<void> {
 
   app.post('/api/bots/:id/connect', (req, res) => {
     try {
-      getReqEngine(req).connectBot(req.params.id);
-      res.json({ ok: true });
+      const reqEngine = getReqEngine(req);
+      reqEngine.connectBot(req.params.id);
+      res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
   });
 
   app.post('/api/bots/:id/disconnect', (req, res) => {
-    getReqEngine(req).disconnectBot(req.params.id);
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.disconnectBot(req.params.id);
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.delete('/api/bots/:id', (req, res) => {
-    getReqEngine(req).removeBot(req.params.id);
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.removeBot(req.params.id);
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/bots/connect-all', (req, res) => {
-    getReqEngine(req).connectAll();
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.connectAll();
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/bots/disconnect-all', (req, res) => {
-    getReqEngine(req).disconnectAll();
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.disconnectAll();
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/bots/ping', (req, res) => {
@@ -1376,16 +1383,18 @@ async function startServer(): Promise<void> {
   app.post('/api/bank/login', (req, res) => {
     try {
       const { username, password } = req.body as { username?: string; password?: string };
-      const bank = getReqEngine(req).loginBank(username ?? '', password ?? '');
-      res.json({ ok: true, bank });
+      const reqEngine = getReqEngine(req);
+      const bank = reqEngine.loginBank(username ?? '', password ?? '');
+      res.json({ ok: true, bank, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
   });
 
   app.post('/api/bank/logout', (req, res) => {
-    getReqEngine(req).logoutBank();
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.logoutBank();
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/rooms/join', (req, res) => {
@@ -1395,10 +1404,10 @@ async function startServer(): Promise<void> {
       if (botId) {
         if (!room) throw new Error('Nama room wajib diisi.');
         reqEngine.joinRoom(botId, room);
-        res.json({ ok: true, dispatched: 1 });
+        res.json({ ok: true, dispatched: 1, snapshot: reqEngine.getSnapshot() });
       } else {
         const dispatched = reqEngine.joinRoomAll(room ?? '');
-        res.json({ ok: true, dispatched });
+        res.json({ ok: true, dispatched, snapshot: reqEngine.getSnapshot() });
       }
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -1412,10 +1421,10 @@ async function startServer(): Promise<void> {
       if (botId) {
         if (!room) throw new Error('Nama room wajib diisi.');
         reqEngine.leaveRoom(botId, room);
-        res.json({ ok: true, dispatched: 1 });
+        res.json({ ok: true, dispatched: 1, snapshot: reqEngine.getSnapshot() });
       } else {
         const dispatched = reqEngine.leaveRoomAll(room ?? '');
-        res.json({ ok: true, dispatched });
+        res.json({ ok: true, dispatched, snapshot: reqEngine.getSnapshot() });
       }
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -1429,8 +1438,9 @@ async function startServer(): Promise<void> {
         botId?: string;
         autoDetectTargets?: boolean;
       };
-      getReqEngine(req).fetchParticipants(room ?? '', botId, autoDetectTargets === true);
-      res.json({ ok: true });
+      const reqEngine = getReqEngine(req);
+      reqEngine.fetchParticipants(room ?? '', botId, autoDetectTargets === true);
+      res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
@@ -1438,40 +1448,46 @@ async function startServer(): Promise<void> {
 
   app.post('/api/duel/kick-all', async (req, res) => {
     try {
-      const result = await getReqEngine(req).startKickAll(req.body as Partial<DuelKickSettings>);
-      res.json({ ok: true, ...result });
+      const reqEngine = getReqEngine(req);
+      const result = await reqEngine.startKickAll(req.body as Partial<DuelKickSettings>);
+      res.json({ ok: true, ...result, snapshot: reqEngine.getSnapshot() });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
   });
 
   app.post('/api/duel/stop', (req, res) => {
-    getReqEngine(req).stopKickAll();
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.stopKickAll();
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/duel/config', (req, res) => {
-    const updated = getReqEngine(req).updateDuelConfig(req.body as Partial<DuelKickSettings>);
-    res.json({ ok: true, duelConfig: updated });
+    const reqEngine = getReqEngine(req);
+    const updated = reqEngine.updateDuelConfig(req.body as Partial<DuelKickSettings>);
+    res.json({ ok: true, duelConfig: updated, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/duel/countdown/reset', (req, res) => {
-    getReqEngine(req).resetKickCountdown();
-    res.json({ ok: true });
+    const reqEngine = getReqEngine(req);
+    reqEngine.resetKickCountdown();
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/duel/countdown/trigger', (req, res) => {
     const { timerKickAllMs } = (req.body ?? {}) as { timerKickAllMs?: number };
-    const triggered = getReqEngine(req).checkAndTriggerCountdownKick(timerKickAllMs);
+    const reqEngine = getReqEngine(req);
+    const triggered = reqEngine.checkAndTriggerCountdownKick(timerKickAllMs);
     res.json({ ok: true, triggered });
   });
 
   app.post('/api/duel/targets/unkick', (req, res) => {
     const { username } = (req.body ?? {}) as { username?: string };
+    const reqEngine = getReqEngine(req);
     if (username) {
-      getReqEngine(req).unmarkTargetKicked(username);
+      reqEngine.unmarkTargetKicked(username);
     }
-    res.json({ ok: true });
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
   app.post('/api/rooms/message', (req, res) => {
@@ -1574,7 +1590,33 @@ async function startServer(): Promise<void> {
 
   const server = http.createServer(app);
   const uiWss = new WebSocketServer({ server, path: '/api/ws' });
+  const wsAliveMap = new WeakMap<WebSocket, boolean>();
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of uiWss.clients) {
+      if (wsAliveMap.get(client) === false) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      wsAliveMap.set(client, false);
+      try {
+        if (client.readyState === WebSocket.OPEN) {
+          client.ping();
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, 20_000);
+  uiWss.on('close', () => {
+    clearInterval(wsHeartbeatTimer);
+  });
+
   uiWss.on('connection', (ws) => {
+    wsAliveMap.set(ws, true);
     let authed = false;
     const authTimeout = setTimeout(() => {
       if (!authed) {
@@ -1586,27 +1628,44 @@ async function startServer(): Promise<void> {
       }
     }, 5000);
 
-    ws.once('message', (raw) => {
-      clearTimeout(authTimeout);
+    ws.on('pong', () => {
+      wsAliveMap.set(ws, true);
+    });
+
+    ws.on('message', (raw) => {
+      wsAliveMap.set(ws, true);
+      if (!authed) {
+        clearTimeout(authTimeout);
+        try {
+          const parsed = JSON.parse(raw.toString()) as { type?: string; token?: string };
+          const session =
+            parsed.type === 'auth' && typeof parsed.token === 'string'
+              ? authManager.attachSocket(parsed.token, ws)
+              : null;
+          if (session) {
+            authed = true;
+            const userEngine = getOrCreateEngine(session.workspaceKey);
+            userEngine.registerUiClient(ws as unknown as EngineSocket);
+            return;
+          }
+        } catch {
+          // invalid frame
+        }
+        try {
+          ws.close(4001, 'Unauthorized');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       try {
-        const parsed = JSON.parse(raw.toString()) as { type?: string; token?: string };
-        const session =
-          parsed.type === 'auth' && typeof parsed.token === 'string'
-            ? authManager.attachSocket(parsed.token, ws)
-            : null;
-        if (session) {
-          authed = true;
-          const userEngine = getOrCreateEngine(session.workspaceKey);
-          userEngine.registerUiClient(ws as unknown as EngineSocket);
-          return;
+        const parsed = JSON.parse(raw.toString()) as { type?: string };
+        if (parsed.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
         }
       } catch {
-        // invalid frame
-      }
-      try {
-        ws.close(4001, 'Unauthorized');
-      } catch {
-        // ignore
+        // ignore non-JSON frames
       }
     });
 

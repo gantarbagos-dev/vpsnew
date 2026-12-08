@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import type { EngineSnapshot, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
-import { apiRequest } from '../lib/api';
+import { apiRequest, refreshEngineSnapshot } from '../lib/api';
 import {
   deleteStoredPreset,
   exportPresetFile,
@@ -85,6 +85,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
   const wasCountdownActiveRef = useRef<boolean>(false);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPatchRef = useRef<Record<string, unknown>>({});
+  const inFlightFieldsRef = useRef<Set<string>>(new Set());
+  const lastLocalEditAtRef = useRef<Record<string, number>>({});
+  const userEditedRoomEmptyRef = useRef<boolean>(false);
+  const listPollTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const focusedFieldRef = useRef<string | null>(null);
   const onNotifyRef = useRef(onNotify);
   useEffect(() => {
@@ -100,13 +104,20 @@ export const DuelView: React.FC<DuelViewProps> = ({
     prevUpdatedAt: undefined,
   });
 
+  function clearListPollTimers() {
+    for (const timer of listPollTimersRef.current) {
+      clearTimeout(timer);
+    }
+    listPollTimersRef.current = [];
+  }
+
   const readyBots = useMemo(() => bots.filter((b) => b.status === 'ready'), [bots]);
   const botUserSet = useMemo(
     () => new Set(bots.map((b) => b.username.toLowerCase())),
     [bots]
   );
 
-  const activeRoom = roomInput.trim();
+  const activeRoom = roomInput.trim() || duelConfig.arenaRoom.trim();
   const roomRoster = useMemo(() => {
     if (!activeRoom) return undefined;
     if (participantsByRoom[activeRoom]) return participantsByRoom[activeRoom];
@@ -143,10 +154,20 @@ export const DuelView: React.FC<DuelViewProps> = ({
     }
     const merged = { ...pendingPatchRef.current, ...partial };
     pendingPatchRef.current = {};
+    const keys = Object.keys(merged);
+    const now = Date.now();
+    for (const k of keys) {
+      inFlightFieldsRef.current.add(k);
+      lastLocalEditAtRef.current[k] = now;
+    }
     try {
       await apiRequest('/api/duel/config', 'POST', merged);
     } catch (err) {
       onNotify('error', (err as Error).message);
+    } finally {
+      for (const k of keys) {
+        inFlightFieldsRef.current.delete(k);
+      }
     }
   }
 
@@ -210,6 +231,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       }
     }
     return () => {
+      clearListPollTimers();
       if (syncTimerRef.current) {
         clearTimeout(syncTimerRef.current);
         syncTimerRef.current = null;
@@ -224,35 +246,42 @@ export const DuelView: React.FC<DuelViewProps> = ({
   }, []);
 
   useEffect(() => {
-    const f = focusedFieldRef.current;
-    if (f !== 'arenaRoom' && !('arenaRoom' in pendingPatchRef.current)) {
+    const canSyncFromServer = (field: string) => {
+      if (focusedFieldRef.current === field) return false;
+      if (field in pendingPatchRef.current) return false;
+      if (inFlightFieldsRef.current.has(field)) return false;
+      const editedAt = lastLocalEditAtRef.current[field] ?? 0;
+      return Date.now() - editedAt > 1500;
+    };
+
+    if (canSyncFromServer('arenaRoom')) {
       const nextRoom = duelConfig.arenaRoom.trim();
       if (nextRoom) {
-        setRoomInput((prev) => (prev === duelConfig.arenaRoom ? prev : duelConfig.arenaRoom));
+        setRoomInput((prev) => (prev.trim() === nextRoom ? prev : duelConfig.arenaRoom));
         localStorage.setItem('migsock_arena_room', nextRoom);
       }
     }
-    if (f !== 'timerKickAllMs' && !('timerKickAllMs' in pendingPatchRef.current)) {
+    if (canSyncFromServer('timerKickAllMs')) {
       const nextVal = String(duelConfig.timerKickAllMs ?? 100);
       setTimerKickAllMs((prev) => (prev === nextVal ? prev : nextVal));
     }
-    if (f !== 'kickLimit' && !('kickLimit' in pendingPatchRef.current)) {
+    if (canSyncFromServer('kickLimit')) {
       const nextVal = String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)));
       setKickLimit((prev) => (prev === nextVal ? prev : nextVal));
     }
-    if (f !== 'delaySocketMs' && !('delaySocketMs' in pendingPatchRef.current)) {
+    if (canSyncFromServer('delaySocketMs')) {
       const nextVal = String(duelConfig.delaySocketMs ?? 10);
       setDelaySocketMs((prev) => (prev === nextVal ? prev : nextVal));
     }
-    if (f !== 'delayTargetMs' && !('delayTargetMs' in pendingPatchRef.current)) {
+    if (canSyncFromServer('delayTargetMs')) {
       const nextVal = String(duelConfig.delayTargetMs ?? 10);
       setDelayTargetMs((prev) => (prev === nextVal ? prev : nextVal));
     }
-    if (f !== 'loopCount' && !('loopCount' in pendingPatchRef.current)) {
+    if (canSyncFromServer('loopCount')) {
       const nextVal = String(duelConfig.loopCount ?? 50);
       setLoopCount((prev) => (prev === nextVal ? prev : nextVal));
     }
-    if (f !== 'targetOrder' && !('targetOrder' in pendingPatchRef.current)) {
+    if (canSyncFromServer('targetOrder')) {
       const nextOrder = duelConfig.targetOrder || 'ascending';
       setTargetOrder((prev) => (prev === nextOrder ? prev : nextOrder));
     }
@@ -357,6 +386,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
     if (!info.awaiting) return;
     if (roomRoster?.updatedAt && roomRoster.updatedAt !== info.prevUpdatedAt) {
       info.awaiting = false;
+      clearListPollTimers();
       const added = duelConfig.targets.length - info.prevTargetCount;
       if (added > 0) {
         onNotifyRef.current(
@@ -376,13 +406,18 @@ export const DuelView: React.FC<DuelViewProps> = ({
     await runBusy('list', async () => {
       listTriggerRef.current = {
         awaiting: true,
-        prevTargetCount: 0,
-        prevUpdatedAt: undefined,
+        prevTargetCount: duelConfig.targets.length,
+        prevUpdatedAt: roomRoster?.updatedAt,
       };
       await apiRequest('/api/rooms/participants', 'POST', {
         room: targetRoom,
         autoDetectTargets: true,
       });
+      clearListPollTimers();
+      listPollTimersRef.current = [
+        setTimeout(() => void refreshEngineSnapshot(), 550),
+        setTimeout(() => void refreshEngineSnapshot(), 1300),
+      ];
       onNotify('success', `Mengambil LIST USER dari room "${targetRoom}".`);
     });
   }
@@ -518,9 +553,18 @@ export const DuelView: React.FC<DuelViewProps> = ({
   }
 
   function applyLoadedSet(data: Record<string, unknown>) {
+    const payload: Record<string, unknown> = { ...data };
     if (typeof data.arenaRoom === 'string') {
-      setRoomInput(data.arenaRoom);
-      localStorage.setItem('migsock_arena_room', data.arenaRoom.trim());
+      const trimmedRoom = data.arenaRoom.trim();
+      if (trimmedRoom.length > 0) {
+        lastLocalEditAtRef.current.arenaRoom = Date.now();
+        userEditedRoomEmptyRef.current = false;
+        setRoomInput(data.arenaRoom);
+        localStorage.setItem('migsock_arena_room', trimmedRoom);
+        payload.arenaRoom = trimmedRoom;
+      } else {
+        delete payload.arenaRoom;
+      }
     }
     if (typeof data.autoListMs === 'number') setAutoListMs(String(data.autoListMs));
     if (typeof data.timerKickAllMs === 'number') setTimerKickAllMs(String(data.timerKickAllMs));
@@ -538,8 +582,8 @@ export const DuelView: React.FC<DuelViewProps> = ({
       setTargetOrder(data.targetOrder);
     }
     const patched = Array.isArray(data.targets)
-      ? { ...data, targets: data.targets.slice(0, 10) }
-      : data;
+      ? { ...payload, targets: data.targets.slice(0, 10) }
+      : payload;
     void patchConfig(patched);
   }
 
@@ -741,19 +785,34 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   value={roomInput}
                   onFocus={() => {
                     focusedFieldRef.current = 'arenaRoom';
+                    userEditedRoomEmptyRef.current = false;
                   }}
                   onChange={(e) => {
                     const next = e.target.value;
                     setRoomInput(next);
+                    lastLocalEditAtRef.current.arenaRoom = Date.now();
                     const trimmed = next.trim();
-                    localStorage.setItem('migsock_arena_room', trimmed);
-                    schedulePatch({ arenaRoom: trimmed });
+                    if (trimmed.length > 0) {
+                      userEditedRoomEmptyRef.current = false;
+                      localStorage.setItem('migsock_arena_room', trimmed);
+                      schedulePatch({ arenaRoom: trimmed });
+                    } else {
+                      userEditedRoomEmptyRef.current = true;
+                    }
                   }}
                   onBlur={() => {
                     focusedFieldRef.current = null;
+                    lastLocalEditAtRef.current.arenaRoom = Date.now();
                     const trimmed = (roomInputRef.current?.value ?? roomInput).trim();
-                    localStorage.setItem('migsock_arena_room', trimmed);
-                    void patchConfig({ arenaRoom: trimmed });
+                    if (trimmed.length > 0) {
+                      userEditedRoomEmptyRef.current = false;
+                      localStorage.setItem('migsock_arena_room', trimmed);
+                      void patchConfig({ arenaRoom: trimmed });
+                    } else if (userEditedRoomEmptyRef.current) {
+                      userEditedRoomEmptyRef.current = false;
+                      localStorage.setItem('migsock_arena_room', '');
+                      void patchConfig({ arenaRoom: '' });
+                    }
                   }}
                   placeholder="Nama room"
                   className={`min-w-0 flex-1 rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
