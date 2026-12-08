@@ -1321,9 +1321,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px] tabular-nums">
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT KICK</div>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT GUARD</div>
                           <div className="font-bold text-sky-400">
-                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 590}ms
+                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 545}ms
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
@@ -1333,7 +1333,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA LIMIT AMAN</div>
+                          <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA NON-PAUSE</div>
                           <div className="font-bold text-emerald-400">
                             {rec?.sustainableDelaySocketMs ?? '-'} ms
                           </div>
@@ -1357,10 +1357,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <span className="text-xs font-bold tracking-wider uppercase text-emerald-400">
-                              REKOMENDASI SETTING PRESISI
+                              REKOMENDASI SETTING DUEL
                             </span>
                             <div className={`font-mono text-[10px] ${theme.textMuted}`}>
-                              Laju Aman: <strong className="text-emerald-400">~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Est. Loop 1: <strong className="text-slate-200">{rec.estimatedLoop1Ms ?? '-'} ms</strong> · Drift: <strong className="text-slate-200">{rec.countdownDriftMs} ms</strong>
+                              Est. Loop 1: <strong className="text-emerald-400">{rec.estimatedLoop1Ms ?? '-'} ms</strong> · Laju Guard: <strong className="text-slate-200">~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Drift: <strong className="text-slate-200">{rec.countdownDriftMs} ms</strong>
                             </div>
                           </div>
                           <button

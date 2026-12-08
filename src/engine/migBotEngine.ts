@@ -43,7 +43,7 @@ const WALLET_RATE_LIMIT_WINDOW_MS = 1000;
 const KICK_RATE_LIMIT_WINDOW_MS = 500;
 const KICK_RATE_LIMIT_MAX = 200;
 const KICK_RATE_LIMIT_DEFAULT = 49;
-const KICK_RATE_LIMIT_GUARD_BASE_MS = 85; // Buffer presisi RTT, jitter TCP & window 500ms server anti-suspend
+const KICK_RATE_LIMIT_GUARD_BASE_MS = 40; // Guard presisi RTT spread + margin timer agar burst duel cepat & aman dari suspend
 const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
 const MAX_LOGS = 60;
 const MAX_JOBS = 30;
@@ -963,118 +963,103 @@ export class MigBotEngine {
     const currTimer = Math.max(0, Math.round(session.usedConfig.timerKickAllMs));
     const currSock = Math.max(0, session.usedConfig.delaySocketMs);
     const currTarget = Math.max(0, session.usedConfig.delayTargetMs);
+    const totalLoopsUsed = Math.max(1, Math.round(session.usedConfig.loopCount || 50));
 
     const totalJobs = jobsSucceeded + jobsFailed;
     const failRatio = totalJobs > 0 ? jobsFailed / totalJobs : 0;
 
-    // Exact kickLimit burst & anti-suspend rate-limit physics
+    // Realistic multi-loop duel physics:
+    // Each loop sends `enemyTargets` kicks per socket. With kickLimitUsed (e.g. 49),
+    // one 500ms window covers `firstBurstLoops` loops (~4.9 loops for 10 targets).
+    // Bursting 0.2ms freezes all sockets ~450ms at Loop 5; continuous pacing near
+    // sustainableDelaySocketMs (~1.1ms for 10 sockets) keeps full ~44.5 kick/500ms non-stop across all loops!
     const firstBurstVotes = kickLimitUsed * readySockets;
     const firstBurstLoops = this.roundTenths(kickLimitUsed / enemyTargets);
-    const sustainableDelaySocketMs = this.ceilTenths(
-      Math.max(0.5, effectiveWindowMs / (kickLimitUsed * Math.max(0.9, readySockets - 0.1)))
+    const sustainableDelaySocketMs = this.roundTenths(
+      Math.max(0.4, effectiveWindowMs / (kickLimitUsed * Math.max(0.9, readySockets - 0.1)))
     );
 
     const rateLimitWaitsCount = session.rateLimitWaitsCount;
     const rateLimitTotalWaitMs = Math.round(session.rateLimitTotalWaitMs);
     const rateLimitRejections = session.rateLimitRejections;
 
-    // Strict anti-suspend ceiling (Mig33 suspends above ~49-50 kicks per 500ms)
-    const serverSafeCeiling = Math.min(kickLimitUsed, KICK_RATE_LIMIT_DEFAULT);
-    const targetUtilization =
-      rateLimitRejections > 0 || failRatio >= 0.25
-        ? 0.7
-        : rateLimitWaitsCount > 0
-          ? 0.78
-          : 0.85;
-    const safeKicksPerWindow = Math.max(1, Math.floor(serverSafeCeiling * targetUtilization));
-    const perSocketSafeIntervalMs = effectiveWindowMs / safeKicksPerWindow;
-    const antiSuspendSockFloorMs = this.ceilTenths(
-      Math.max(0.5, perSocketSafeIntervalMs / Math.max(0.9, readySockets - 0.1))
-    );
-
-    let recSock = antiSuspendSockFloorMs;
-    let recTarget = antiSuspendSockFloorMs;
+    let recSock = sustainableDelaySocketMs;
+    let recTarget = this.roundTenths(Math.max(1.0, Math.min(2.5, sustainableDelaySocketMs * 1.2)));
     let recTimer = currTimer;
     const reasons: string[] = [];
 
     const enemyFasterThanUs =
       firstSquadOffset !== null && (firstEnemyOffset === null || firstSquadOffset < firstEnemyOffset);
 
-    // 1. Optimal DELAY SOCKET (MS) strictly above anti-suspend floor for kickLimit / 500ms
+    // 1. Realistic multi-loop DELAY SOCKET (MS)
     if (rateLimitRejections > 0 || failRatio >= 0.25) {
       recSock = this.ceilTenths(
-        Math.min(50, Math.max(antiSuspendSockFloorMs, currSock > 0 ? currSock * 1.15 : antiSuspendSockFloorMs))
+        Math.max(sustainableDelaySocketMs * 1.2, Math.min(25, currSock > 0 ? currSock * 1.2 : sustainableDelaySocketMs * 1.25))
       );
       reasons.push(
-        `Terdeteksi penolakan/suspend (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}); naikkan DELAY SOCKET ke ${recSock} ms agar laju tetap aman di bawah limit ${kickLimitUsed}/500ms.`
-      );
-    } else if (rateLimitWaitsCount > 0) {
-      recSock = antiSuspendSockFloorMs;
-      reasons.push(
-        `Socket sempat tertahan ${rateLimitWaitsCount}x (${rateLimitTotalWaitMs} ms) oleh limit ${kickLimitUsed}; set DELAY SOCKET ke ${recSock} ms untuk laju konstan tanpa terkena pause/suspend.`
+        `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${enemyTargets} target (${totalLoopsUsed} loop); naikkan DELAY SOCKET ke ${recSock} ms agar aliran multi-loop stabil tanpa suspend.`
       );
     } else if (outcome === 'loss' || enemyFasterThanUs) {
-      recSock = antiSuspendSockFloorMs;
+      // Aggressive continuous push (~85% of steady floor) for faster early loops without a 450ms dead freeze
+      recSock = this.roundTenths(Math.max(0.5, sustainableDelaySocketMs * 0.85));
       reasons.push(
-        `Set DELAY SOCKET ${recSock} ms (${readySockets} socket · limit ${kickLimitUsed}): memaksimalkan kecepatan serangan dengan buffer anti-suspend di bawah batas ${effectiveWindowMs} ms.`
+        `Duel ${enemyTargets} target (${totalLoopsUsed} loop · limit ${kickLimitUsed} ≈ ${firstBurstLoops} loop/window): set DELAY SOCKET ${recSock} ms agar loop awal tetap lebih cepat tanpa terkena freeze panjang tiap habis ${firstBurstLoops} loop.`
+      );
+    } else if (rateLimitWaitsCount > 0) {
+      recSock = this.ceilTenths(sustainableDelaySocketMs);
+      reasons.push(
+        `Socket sempat terhenti ${rateLimitWaitsCount}x (${rateLimitTotalWaitMs} ms) di batas ${kickLimitUsed}/${effectiveWindowMs}ms; set DELAY SOCKET ${recSock} ms agar aliran vote ${totalLoopsUsed} loop mengalir penuh tanpa putus.`
       );
     } else if (outcome === 'win') {
-      const targetWinSock = Math.max(antiSuspendSockFloorMs, Math.min(currSock || antiSuspendSockFloorMs, this.ceilTenths(antiSuspendSockFloorMs * 1.1)));
-      recSock = this.roundTenths(targetWinSock);
+      const lowBound = this.roundTenths(Math.max(0.5, sustainableDelaySocketMs * 0.85));
+      const highBound = this.ceilTenths(sustainableDelaySocketMs * 1.1);
+      recSock =
+        currSock > 0
+          ? this.roundTenths(Math.min(highBound, Math.max(lowBound, currSock)))
+          : sustainableDelaySocketMs;
       reasons.push(
-        `Skuad menang aman; pertahankan DELAY SOCKET ${recSock} ms (batas aman anti-suspend limit ${kickLimitUsed}: ${antiSuspendSockFloorMs} ms).`
+        `Skuad menang; pertahankan DELAY SOCKET ${recSock} ms agar ritme stabil di sepanjang ${totalLoopsUsed} loop (batas optimal kontinyu: ${sustainableDelaySocketMs} ms).`
       );
     } else {
-      recSock = antiSuspendSockFloorMs;
+      recSock = sustainableDelaySocketMs;
       reasons.push(
-        `Rekomendasi DELAY SOCKET ${recSock} ms disesuaikan untuk ${readySockets} socket agar tidak melampaui limit ${kickLimitUsed}/500ms.`
+        `Untuk ${enemyTargets} target (${totalLoopsUsed} loop) & ${readySockets} socket, limit ${kickLimitUsed} hanya mencakup ~${firstBurstLoops} loop/${effectiveWindowMs}ms. Set DELAY SOCKET ${recSock} ms untuk laju penuh berkelanjutan tanpa freeze.`
       );
     }
 
-    // 2. Optimal DELAY TARGET (MS) after each wave of 10 targets (never faster than recSock)
+    // 2. Realistic wave DELAY TARGET (MS) after every 10 targets
     if (rateLimitRejections > 0 || failRatio >= 0.25) {
-      recTarget = this.ceilTenths(Math.min(60, Math.max(recSock * 2, 4)));
+      recTarget = this.ceilTenths(Math.min(25, Math.max(2.5, recSock * 1.8)));
       reasons.push(
-        `Atur jeda antar wave DELAY TARGET ${recTarget} ms sebagai napas server setelah setiap 10 target.`
+        `Atur DELAY TARGET ${recTarget} ms tiap 10 target sebagai jeda napas antar-loop agar tidak menumpuk di server.`
       );
-    } else if (rateLimitWaitsCount > 0) {
-      recTarget = this.ceilTenths(Math.min(30, Math.max(recSock * 1.8, 3)));
-      reasons.push(`Set DELAY TARGET ${recTarget} ms untuk mencegah penumpukan antrian antar wave.`);
     } else if (outcome === 'loss' || enemyFasterThanUs) {
-      recTarget = this.ceilTenths(Math.max(recSock, Math.min(4, recSock * 1.5)));
+      recTarget = this.roundTenths(Math.max(0.8, Math.min(1.8, recSock * 1.1)));
       reasons.push(
-        `Set DELAY TARGET ${recTarget} ms agar pergantian wave tetap rapat namun tetap menjaga margin limit ${kickLimitUsed}.`
+        `Set DELAY TARGET ${recTarget} ms agar transisi antar-loop tetap rapat di duel ${enemyTargets} target.`
       );
     } else {
-      recTarget = this.ceilTenths(Math.max(recSock, Math.min(5, recSock * 1.6)));
+      recTarget = this.roundTenths(Math.max(1.0, Math.min(2.5, recSock * 1.2)));
     }
 
-    // Final invariant: guarantee estimated kicks / 500ms stays strictly below safe ceiling
-    let perSockIntervalMs = Math.max(0.5, (readySockets - 0.1) * recSock + 0.1 * recTarget);
-    let estKicksPer500ms = this.roundTenths(500 / perSockIntervalMs);
-    const maxAllowedPer500ms = Math.max(1, Math.floor(serverSafeCeiling * 0.85));
-    while (estKicksPer500ms > maxAllowedPer500ms && recSock < 50) {
-      recSock = this.roundTenths(recSock + 0.1);
-      recTarget = Math.max(recTarget, recSock);
-      perSockIntervalMs = Math.max(0.5, (readySockets - 0.1) * recSock + 0.1 * recTarget);
-      estKicksPer500ms = this.roundTenths(500 / perSockIntervalMs);
-    }
+    const perSockIntervalMs = Math.max(0.4, (readySockets - 0.1) * recSock + 0.1 * recTarget);
+    const guardCappedPer500ms = kickLimitUsed * (KICK_RATE_LIMIT_WINDOW_MS / effectiveWindowMs);
+    const estKicksPer500ms = this.roundTenths(Math.min(guardCappedPer500ms, 500 / perSockIntervalMs));
 
     const estimatedLoop1Ms = this.roundTenths(
-      Math.max(0, enemyTargets * (readySockets - 0.1) * recSock + (enemyTargets / WAVE_TARGET_COUNT) * recTarget)
+      Math.max(1, enemyTargets * (readySockets - 0.1) * recSock + (enemyTargets / WAVE_TARGET_COUNT) * recTarget)
     );
 
-    // 3. High-precision TIMER KICKALL (MS) factoring RTT, jitter, loop duration, and kickLimit budget
-    const jitterMargin = Math.min(35, Math.max(4, Math.round((rttJitterMs ?? 8) * 0.45)));
-    const driftComp = Math.min(50, Math.round(countdownDriftMs * 0.25));
-    const sweepLead = Math.min(90, Math.round(estimatedLoop1Ms * 0.4));
+    // 3. Realistic TIMER KICKALL (MS) factoring RTT, jitter, and Loop 1 sweep across targets
+    const jitterMargin = Math.min(25, Math.max(3, Math.round((rttJitterMs ?? 8) * 0.4)));
+    const driftComp = Math.min(40, Math.round(countdownDriftMs * 0.25));
+    const sweepLead = Math.min(60, Math.round(estimatedLoop1Ms * 0.4));
     const idealBaseTimer = Math.round(oneWayMs + jitterMargin + driftComp + sweepLead);
 
-    // Maximum pre-zero trigger so burst votes land across 0ms instead of burning early
-    const maxBurstDurationMs = Math.min(500, firstBurstLoops * Math.max(10, estimatedLoop1Ms));
+    // Cap pre-zero lead so we don't waste early votes before countdown 0ms
     const maxSafePreZeroCap = Math.min(
-      900,
-      Math.max(90, Math.round(oneWayMs + jitterMargin + maxBurstDurationMs * 0.5))
+      450,
+      Math.max(60, Math.round(oneWayMs + jitterMargin + estimatedLoop1Ms * 0.85))
     );
 
     if (enemyFasterThanUs && firstSquadOffset !== null && failRatio < 0.35) {
@@ -1082,10 +1067,10 @@ export class MigBotEngine {
         firstEnemyOffset !== null
           ? Math.max(10, firstEnemyOffset - firstSquadOffset)
           : Math.max(20, Math.abs(firstSquadOffset));
-      const boost = Math.max(15, Math.round(timeGap * 0.65 + oneWayMs * 0.5 + jitterMargin));
+      const boost = Math.max(12, Math.round(timeGap * 0.65 + oneWayMs * 0.45 + jitterMargin));
       recTimer = Math.min(maxSafePreZeroCap, Math.max(idealBaseTimer, currTimer + boost));
       reasons.push(
-        `Skuad lebih dulu ter-kick (${firstSquadOffset >= 0 ? `+${firstSquadOffset}` : firstSquadOffset} ms${firstEnemyOffset !== null ? ` vs musuh ${firstEnemyOffset >= 0 ? `+${firstEnemyOffset}` : firstEnemyOffset} ms` : ''}); majukan TIMER KICKALL ke ${recTimer} ms (estimasi laju aman: ~${estKicksPer500ms}/500ms).`
+        `Skuad lebih dulu ter-kick (${firstSquadOffset >= 0 ? `+${firstSquadOffset}` : firstSquadOffset} ms${firstEnemyOffset !== null ? ` vs musuh ${firstEnemyOffset >= 0 ? `+${firstEnemyOffset}` : firstEnemyOffset} ms` : ''}); majukan TIMER KICKALL ke ${recTimer} ms (Loop 1 ~${estimatedLoop1Ms} ms · ~${estKicksPer500ms}/500ms).`
       );
     } else if (failRatio >= 0.45 && firstSquadOffset === null && enemyCount === 0) {
       const pulledBack = Math.max(
@@ -1097,25 +1082,25 @@ export class MigBotEngine {
         `${Math.round(failRatio * 100)}% vote gagal sebelum 0ms (kuota limit ${kickLimitUsed} terbuang); mundurkan TIMER KICKALL ke ${recTimer} ms.`
       );
     } else if (outcome === 'loss') {
-      const boost = Math.round(oneWayMs + jitterMargin + driftComp * 0.5 + 20);
+      const boost = Math.round(oneWayMs + jitterMargin + driftComp * 0.45 + 15);
       recTimer = Math.min(maxSafePreZeroCap, Math.max(idealBaseTimer, currTimer + boost));
       reasons.push(
-        `Duel kalah (ping ${avgRttMs ?? '-'} ms, jitter ${rttJitterMs ?? '-'} ms, drift ${countdownDriftMs} ms); majukan TIMER KICKALL ke ${recTimer} ms (~${estKicksPer500ms}/500ms).`
+        `Duel kalah (ping ${avgRttMs ?? '-'} ms, jitter ${rttJitterMs ?? '-'} ms, drift ${countdownDriftMs} ms); majukan TIMER KICKALL ke ${recTimer} ms (Loop 1 ~${estimatedLoop1Ms} ms · ~${estKicksPer500ms}/500ms).`
       );
     } else if (outcome === 'win') {
-      if (firstEnemyOffset !== null && firstEnemyOffset > 80) {
-        const shift = Math.min(45, Math.round((firstEnemyOffset - 40) * 0.4));
+      if (firstEnemyOffset !== null && firstEnemyOffset > 70) {
+        const shift = Math.min(40, Math.round((firstEnemyOffset - 35) * 0.4));
         recTimer = Math.min(maxSafePreZeroCap, Math.round(currTimer * 0.55 + (currTimer + shift) * 0.45));
       } else {
         recTimer = Math.min(maxSafePreZeroCap, Math.round(currTimer * 0.7 + idealBaseTimer * 0.3));
       }
       reasons.push(
-        `Kalibrasi presisi TIMER KICKALL ke ${recTimer} ms (one-way ~${this.roundTenths(oneWayMs)} ms + jitter ${jitterMargin} ms + estimasi loop 1 ${estimatedLoop1Ms} ms · ~${estKicksPer500ms}/500ms).`
+        `Kalibrasi presisi TIMER KICKALL ke ${recTimer} ms (one-way ~${this.roundTenths(oneWayMs)} ms + jitter ${jitterMargin} ms + Loop 1 ~${estimatedLoop1Ms} ms · ~${estKicksPer500ms}/500ms).`
       );
     } else {
       recTimer = Math.min(maxSafePreZeroCap, Math.max(15, idealBaseTimer));
       reasons.push(
-        `Estimasi TIMER KICKALL presisi ${recTimer} ms (~${estKicksPer500ms}/500ms dari limit ${kickLimitUsed}, loop 1 ~${estimatedLoop1Ms} ms).`
+        `Estimasi TIMER KICKALL presisi ${recTimer} ms (Loop 1 ~${estimatedLoop1Ms} ms · ~${estKicksPer500ms}/500ms kontinyu untuk ${totalLoopsUsed} loop).`
       );
     }
 
@@ -2975,14 +2960,14 @@ export class MigBotEngine {
   }
 
   private getEffectiveKickWindowMs(bot: InternalBotSession): number {
-    const minRtt = this.minObservedRttMs ?? bot.latencyMs ?? 20;
+    const minRtt = this.minObservedRttMs ?? bot.latencyMs ?? 15;
     const maxRtt = Math.max(this.maxObservedRttMs ?? 0, bot.latencyMs ?? 0, minRtt);
     const rttSpreadMs = Math.max(0, maxRtt - minRtt);
     const guardMs = Math.max(
-      90,
+      45,
       Math.min(
-        220,
-        KICK_RATE_LIMIT_GUARD_BASE_MS + Math.round(maxRtt * 0.65) + Math.round(rttSpreadMs * 0.75)
+        130,
+        KICK_RATE_LIMIT_GUARD_BASE_MS + Math.round(rttSpreadMs * 0.65) + Math.round(maxRtt * 0.15)
       )
     );
     return KICK_RATE_LIMIT_WINDOW_MS + guardMs;
