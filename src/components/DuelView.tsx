@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Gauge,
   Loader2,
+  Wifi,
 } from 'lucide-react';
 import type { EngineSnapshot, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
@@ -40,42 +41,158 @@ interface DuelViewProps {
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
 
+interface LiveNetworkEstimate {
+  hasLivePing: boolean;
+  pingCount: number;
+  minRttMs: number;
+  avgRttMs: number;
+  maxRttMs: number;
+  oneWayMs: number;
+  jitterMs: number;
+  preFireSpreadMs: number;
+  condition: 'stable' | 'moderate' | 'high_jitter' | 'default';
+  conditionLabel: string;
+}
+
+function computeLiveNetworkMetrics(snapshot: EngineSnapshot): LiveNetworkEstimate {
+  const readyRtts = snapshot.bots
+    .filter(
+      (b) =>
+        b.status === 'ready' &&
+        b.latencyMs !== null &&
+        Number.isFinite(b.latencyMs) &&
+        b.latencyMs >= 0
+    )
+    .map((b) => Math.round(b.latencyMs!));
+  const anyRtts = snapshot.bots
+    .filter((b) => b.latencyMs !== null && Number.isFinite(b.latencyMs) && b.latencyMs >= 0)
+    .map((b) => Math.round(b.latencyMs!));
+  const rtts = readyRtts.length > 0 ? readyRtts : anyRtts;
+  const rec = snapshot.lastDuelAnalysis?.recommendation;
+  const calRtt = snapshot.calibration?.rttMs ?? null;
+
+  let hasLivePing = false;
+  let minRttMs = 40;
+  let avgRttMs = 55;
+  let maxRttMs = 70;
+  let jitterMs = 15;
+
+  if (rtts.length > 0) {
+    hasLivePing = true;
+    minRttMs = Math.min(...rtts);
+    maxRttMs = Math.max(...rtts);
+    avgRttMs = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length);
+    const spread = maxRttMs - minRttMs;
+    const histJitter = rec?.rttJitterMs ?? 0;
+    jitterMs = Math.max(
+      spread,
+      histJitter,
+      Math.min(18, Math.max(6, Math.round(avgRttMs * 0.12)))
+    );
+  } else if (rec?.avgRttMs !== null && rec?.avgRttMs !== undefined) {
+    hasLivePing = true;
+    avgRttMs = Math.round(rec.avgRttMs);
+    minRttMs = Math.round(rec.minRttMs ?? avgRttMs);
+    maxRttMs = Math.round(rec.maxRttMs ?? avgRttMs);
+    jitterMs = Math.max(
+      rec.rttJitterMs ?? 0,
+      maxRttMs - minRttMs,
+      Math.min(18, Math.max(6, Math.round(avgRttMs * 0.12)))
+    );
+  } else if (calRtt !== null && Number.isFinite(calRtt)) {
+    hasLivePing = true;
+    minRttMs = Math.round(calRtt);
+    avgRttMs = Math.round(calRtt);
+    maxRttMs = Math.round(calRtt);
+    jitterMs = Math.min(18, Math.max(6, Math.round(avgRttMs * 0.12)));
+  }
+
+  const oneWayMs = Math.round((avgRttMs / 2) * 10) / 10;
+  const preFireSpreadMs = Math.min(
+    350,
+    Math.round(((maxRttMs - minRttMs) / 2) * 10) / 10
+  );
+
+  let condition: LiveNetworkEstimate['condition'] = 'default';
+  let conditionLabel = 'ESTIMASI DEFAULT';
+  if (hasLivePing) {
+    if (jitterMs <= 15 && avgRttMs <= 80) {
+      condition = 'stable';
+      conditionLabel = 'STABIL';
+    } else if (jitterMs <= 35 && avgRttMs <= 160) {
+      condition = 'moderate';
+      conditionLabel = 'SEDANG';
+    } else {
+      condition = 'high_jitter';
+      conditionLabel = 'JITTER TINGGI';
+    }
+  }
+
+  return {
+    hasLivePing,
+    pingCount: rtts.length,
+    minRttMs,
+    avgRttMs,
+    maxRttMs,
+    oneWayMs,
+    jitterMs,
+    preFireSpreadMs,
+    condition,
+    conditionLabel,
+  };
+}
+
 interface SandboxCalcResult {
   delaySocketMs: number;
   delayTargetMs: number;
   kickLimit: number;
   targetCount: number;
+  loopCount: number;
+  totalKicksPerSocket: number;
+  totalSquadKicks: number;
   readySockets: number;
   avgIntervalMs: number;
   waveDurationMs: number;
-  loopDurationMs: number;
-  continuousIn500ms: number;
-  serverIn500ms: number;
+  loop1DurationMs: number;
+  totalLoopDurationMs: number;
+  waveGapsTotal: number;
+  clientPeakIn500ms: number;
+  serverArrivalIn500ms: number;
   sendKickPer500ms: number;
   exactRatePer500ms: number;
   squadTotalPer500ms: number;
   isDanger: boolean;
+  dangerDueToNetworkOnly: boolean;
+  cappedByLoopTotal: boolean;
   diffFromLimit: number;
   minSafeDelayMs: number;
   recommendedSafeDelayMs: number;
+  networkJitterMs: number;
+  networkCompressionMs: number;
+  effectiveServerWindowMs: number;
+  avgRttMs: number;
+  minRttMs: number;
+  maxRttMs: number;
+  oneWayMs: number;
+  preFireSpreadMs: number;
+  hasLivePing: boolean;
+  networkCondition: LiveNetworkEstimate['condition'];
+  networkConditionLabel: string;
   serverRoundingNote: string | null;
 }
 
-function simulate500msWindowMaxKicks(sockMs: number, waveMs: number): number {
-  if (sockMs <= 0 && waveMs <= 0) return 9999;
-  let maxKicks = 0;
-  for (let startPhase = 0; startPhase < 10; startPhase++) {
-    let t = 0;
-    let kicks = 0;
-    while (t < 500 && kicks < 2000) {
-      kicks += 1;
-      const isWaveEnd = (startPhase + kicks) % 10 === 0;
-      const stepDelay = isWaveEnd ? waveMs : sockMs;
-      t += stepDelay;
+function maxCountInSlidingWindow(timesMs: number[], windowMs: number): number {
+  if (timesMs.length === 0) return 0;
+  let maxCount = 0;
+  let left = 0;
+  for (let right = 0; right < timesMs.length; right++) {
+    while (left < right && timesMs[right] - timesMs[left] >= windowMs) {
+      left += 1;
     }
-    if (kicks > maxKicks) maxKicks = kicks;
+    const count = right - left + 1;
+    if (count > maxCount) maxCount = count;
   }
-  return maxKicks;
+  return maxCount;
 }
 
 function computeSandboxKickRate(params: {
@@ -83,44 +200,125 @@ function computeSandboxKickRate(params: {
   delayTargetMs: number;
   kickLimit: number;
   targetCount: number;
+  loopCount: number;
+  networkJitterMs: number;
+  networkInfo: LiveNetworkEstimate;
   readySockets: number;
   localApkMode: boolean;
 }): SandboxCalcResult {
   const sock = Math.max(0, Number.isFinite(params.delaySocketMs) ? params.delaySocketMs : 0);
   const wave = Math.max(0, Number.isFinite(params.delayTargetMs) ? params.delayTargetMs : 0);
-  const limit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(params.kickLimit) ? params.kickLimit : 49)));
-  const targets = Math.max(1, Math.floor(Number.isFinite(params.targetCount) ? params.targetCount : 10));
+  const limit = Math.max(
+    1,
+    Math.min(200, Math.floor(Number.isFinite(params.kickLimit) ? params.kickLimit : 49))
+  );
+  const targets = Math.max(
+    1,
+    Math.min(50, Math.floor(Number.isFinite(params.targetCount) ? params.targetCount : 10))
+  );
+  const loops = Math.max(
+    1,
+    Math.min(1000, Math.floor(Number.isFinite(params.loopCount) ? params.loopCount : 50))
+  );
   const sockets = Math.max(0, params.readySockets);
+  const jitter = Math.max(
+    0,
+    Math.min(300, Number.isFinite(params.networkJitterMs) ? params.networkJitterMs : 15)
+  );
+  const net = params.networkInfo;
 
-  const continuousIn500ms = simulate500msWindowMaxKicks(sock, wave);
-  const serverSock = sock >= 1 ? Math.round(sock) : sock;
-  const serverWave = wave >= 1 ? Math.round(wave) : wave;
-  const serverIn500ms = simulate500msWindowMaxKicks(serverSock, serverWave);
+  const resolveEffectiveDelay = (ms: number): number => {
+    if (!params.localApkMode) {
+      if (ms >= 1) return Math.round(ms);
+      if (ms > 0) return 0.25;
+      return 0.05;
+    }
+    if (ms >= 15) return Math.round(ms);
+    if (ms > 0) return Math.max(0.15, ms);
+    return 0.05;
+  };
 
-  const sendKickPer500ms = params.localApkMode
-    ? continuousIn500ms
-    : Math.max(continuousIn500ms, serverIn500ms);
+  const effectiveSock = resolveEffectiveDelay(sock);
+  const effectiveWave = resolveEffectiveDelay(wave);
+  const totalKicksPerSocket = targets * loops;
+  const totalSquadKicks = totalKicksPerSocket * sockets;
 
-  const avgIntervalMs = Math.round(((9 * sock + wave) / 10) * 100) / 100;
-  const exactRatePer500ms =
-    avgIntervalMs > 0 ? Math.round((500 / avgIntervalMs) * 10) / 10 : 9999;
+  // Simulate exact kick-by-kick loop timestamps (matching executeKickLoop's targetsInWave = 10 rule)
+  const simCount = Math.min(totalKicksPerSocket, 3000);
+  const sendTimesMs: number[] = new Array(simCount);
+  let t = 0;
+  let targetsInWave = 0;
+  sendTimesMs[0] = 0;
+  for (let i = 1; i < simCount; i++) {
+    targetsInWave += 1;
+    if (targetsInWave >= 10) {
+      targetsInWave = 0;
+      t += effectiveWave;
+    } else {
+      t += effectiveSock;
+    }
+    sendTimesMs[i] = t;
+  }
 
-  const waveDurationMs = Math.round((9 * sock + wave) * 10) / 10;
-  const loopDurationMs = Math.round(
-    (Math.max(0, targets - 1) * sock + (targets >= 10 ? wave : 0)) * 10
-  ) / 10;
+  const clientPeakIn500ms = maxCountInSlidingWindow(sendTimesMs, 500);
 
-  const isDanger = sendKickPer500ms > limit || exactRatePer500ms > limit;
+  // Network packet arrival compression (one-way jitter + RTT/TCP coalescing burst)
+  const rttPadMs = net.avgRttMs > 0 ? Math.min(30, net.avgRttMs * 0.08) : 0;
+  const networkCompressionMs = Math.min(
+    180,
+    Math.max(0, Math.round((jitter * 0.75 + rttPadMs) * 10) / 10)
+  );
+  const effectiveServerWindowMs = Math.round((500 + networkCompressionMs) * 10) / 10;
+  const serverArrivalIn500ms = maxCountInSlidingWindow(sendTimesMs, effectiveServerWindowMs);
+
+  const sendKickPer500ms = serverArrivalIn500ms;
+  const cappedByLoopTotal = totalKicksPerSocket <= limit;
+  const isDanger = sendKickPer500ms > limit;
+  const dangerDueToNetworkOnly = clientPeakIn500ms <= limit && serverArrivalIn500ms > limit;
   const diffFromLimit = Math.round((sendKickPer500ms - limit) * 10) / 10;
-  const squadTotalPer500ms =
-    sockets > 0 && sendKickPer500ms < 9999 ? sendKickPer500ms * sockets : 0;
 
-  const minSafeDelayMs = Math.ceil((500 / limit) * 10) / 10;
-  const recommendedSafeDelayMs = Math.ceil((525 / limit) * 10) / 10;
+  const waveGapsTotal = Math.floor(Math.max(0, totalKicksPerSocket - 1) / 10);
+  const sockGapsTotal = Math.max(0, totalKicksPerSocket - 1) - waveGapsTotal;
+  const totalLoopDurationMs =
+    Math.round((sockGapsTotal * effectiveSock + waveGapsTotal * effectiveWave) * 10) / 10;
+  const loop1EndIdx = Math.min(simCount, targets) - 1;
+  const loop1DurationMs =
+    loop1EndIdx >= 0 ? Math.round((sendTimesMs[loop1EndIdx] ?? 0) * 10) / 10 : 0;
+  const waveDurationMs = Math.round((9 * effectiveSock + effectiveWave) * 10) / 10;
+  const avgIntervalMs =
+    totalKicksPerSocket > 1
+      ? Math.round((totalLoopDurationMs / (totalKicksPerSocket - 1)) * 100) / 100
+      : 0;
+  const exactRatePer500ms = cappedByLoopTotal
+    ? totalKicksPerSocket
+    : avgIntervalMs > 0
+      ? Math.min(totalKicksPerSocket, Math.round((500 / avgIntervalMs) * 10) / 10)
+      : totalKicksPerSocket;
+  const squadTotalPer500ms = sockets > 0 ? sendKickPer500ms * sockets : 0;
+
+  // Minimum & recommended delay accounting for BOTH loop total AND network compression + timer rounding
+  let minSafeDelayMs = 0;
+  let recommendedSafeDelayMs = 0;
+  if (!cappedByLoopTotal) {
+    const rawMin = effectiveServerWindowMs / limit;
+    if (!params.localApkMode && rawMin >= 1) {
+      minSafeDelayMs = Math.ceil(rawMin);
+      recommendedSafeDelayMs = minSafeDelayMs + 1;
+    } else {
+      minSafeDelayMs = Math.ceil(rawMin * 10) / 10;
+      recommendedSafeDelayMs = Math.ceil((rawMin + 0.5) * 10) / 10;
+    }
+  }
 
   let serverRoundingNote: string | null = null;
-  if (!params.localApkMode && serverIn500ms > continuousIn500ms && serverIn500ms > limit) {
-    serverRoundingNote = `Timer server membulatkan delay (${sock}ms → ${serverSock}ms, ${wave}ms → ${serverWave}ms) sehingga laju aktual menjadi ${serverIn500ms} sendkick/500ms.`;
+  if (!params.localApkMode) {
+    const roundedSock = sock >= 1 ? Math.round(sock) : 0;
+    const roundedWave = wave >= 1 ? Math.round(wave) : 0;
+    if ((sock >= 1 && roundedSock !== sock) || (wave >= 1 && roundedWave !== wave)) {
+      serverRoundingNote = `Timer server membulatkan delay (${sock}ms → ${roundedSock}ms, ${wave}ms → ${roundedWave}ms) pada eksekusi ${loops} loop.`;
+    } else if (sock > 0 && sock < 1) {
+      serverRoundingNote = `Delay < 1ms (${sock}ms) di server berjalan secepat micro-hop (~0.25ms/kick).`;
+    }
   }
 
   return {
@@ -128,19 +326,37 @@ function computeSandboxKickRate(params: {
     delayTargetMs: wave,
     kickLimit: limit,
     targetCount: targets,
+    loopCount: loops,
+    totalKicksPerSocket,
+    totalSquadKicks,
     readySockets: sockets,
     avgIntervalMs,
     waveDurationMs,
-    loopDurationMs,
-    continuousIn500ms,
-    serverIn500ms,
+    loop1DurationMs,
+    totalLoopDurationMs,
+    waveGapsTotal,
+    clientPeakIn500ms,
+    serverArrivalIn500ms,
     sendKickPer500ms,
     exactRatePer500ms,
     squadTotalPer500ms,
     isDanger,
+    dangerDueToNetworkOnly,
+    cappedByLoopTotal,
     diffFromLimit,
     minSafeDelayMs,
     recommendedSafeDelayMs,
+    networkJitterMs: jitter,
+    networkCompressionMs,
+    effectiveServerWindowMs,
+    avgRttMs: net.avgRttMs,
+    minRttMs: net.minRttMs,
+    maxRttMs: net.maxRttMs,
+    oneWayMs: net.oneWayMs,
+    preFireSpreadMs: net.preFireSpreadMs,
+    hasLivePing: net.hasLivePing,
+    networkCondition: net.condition,
+    networkConditionLabel: net.conditionLabel,
     serverRoundingNote,
   };
 }
@@ -188,6 +404,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [sandboxSockInput, setSandboxSockInput] = useState('');
   const [sandboxTargetInput, setSandboxTargetInput] = useState('');
   const [sandboxLimitInput, setSandboxLimitInput] = useState('');
+  const [sandboxLoopInput, setSandboxLoopInput] = useState('');
+  const [sandboxTargetCountInput, setSandboxTargetCountInput] = useState('');
+  const [sandboxJitterInput, setSandboxJitterInput] = useState('');
   const [sandboxResult, setSandboxResult] = useState<SandboxCalcResult | null>(null);
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets'))
@@ -1447,15 +1666,30 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   const sVal = parseDecimalOrDefault(delaySocketMs, 10, 0);
                   const tVal = parseDecimalOrDefault(delayTargetMs, 10, 0);
                   const lVal = parseNumOrDefault(kickLimit, 49, 1, 200);
+                  const loopVal = parseNumOrDefault(loopCount, 50, 1, 1000);
+                  const activeTargets = duelConfig.targets.filter(
+                    (t) => !kickedSet.has(t.toLowerCase()) && !botUserSet.has(t.toLowerCase())
+                  );
+                  const tgtCountVal = Math.max(
+                    1,
+                    activeTargets.length || duelConfig.targets.length || 10
+                  );
+                  const netInfo = computeLiveNetworkMetrics(snapshot);
                   setSandboxSockInput(String(sVal));
                   setSandboxTargetInput(String(tVal));
                   setSandboxLimitInput(String(lVal));
+                  setSandboxLoopInput(String(loopVal));
+                  setSandboxTargetCountInput(String(tgtCountVal));
+                  setSandboxJitterInput(String(netInfo.jitterMs));
                   setSandboxResult(
                     computeSandboxKickRate({
                       delaySocketMs: sVal,
                       delayTargetMs: tVal,
                       kickLimit: lVal,
-                      targetCount: duelConfig.targets.length || 10,
+                      targetCount: tgtCountVal,
+                      loopCount: loopVal,
+                      networkJitterMs: netInfo.jitterMs,
+                      networkInfo: netInfo,
                       readySockets: readyBots.length,
                       localApkMode: isApkLocalMode(),
                     })
@@ -2092,7 +2326,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 <div className="flex items-baseline justify-between gap-3 pt-1">
                   <div>
                     <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
-                      ESTIMASI SENDKICK PER SOCKET
+                      EST. TIBA DI SERVER / 500MS
                     </div>
                     <div
                       className={`font-mono text-2xl font-extrabold tabular-nums ${
@@ -2105,18 +2339,14 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                             : 'text-emerald-700'
                       }`}
                     >
-                      {sandboxResult.sendKickPer500ms >= 9999
-                        ? '∞'
-                        : sandboxResult.sendKickPer500ms}{' '}
+                      {sandboxResult.sendKickPer500ms}{' '}
                       <span className="text-sm font-bold">sendkick / 500ms</span>
                     </div>
                   </div>
                   <div className="text-right font-mono text-xs tabular-nums">
-                    <div className={theme.textMuted}>Laju Rata-rata</div>
+                    <div className={theme.textMuted}>Kirim Lokal / 500ms</div>
                     <div className="font-bold">
-                      {sandboxResult.exactRatePer500ms >= 9999
-                        ? '∞'
-                        : `${sandboxResult.exactRatePer500ms} / 500ms`}
+                      {sandboxResult.clientPeakIn500ms} / 500ms
                     </div>
                   </div>
                 </div>
@@ -2133,8 +2363,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   }`}
                 >
                   {sandboxResult.isDanger
-                    ? `Melebihi limit ${sandboxResult.kickLimit}/500ms (+${Math.max(1, sandboxResult.diffFromLimit)} sendkick). Risiko tinggi skuad terkena suspen! Naikkan DELAY SOCKET & DELAY TARGET minimal ${sandboxResult.recommendedSafeDelayMs}ms.`
-                    : `Sama atau di bawah limit ${sandboxResult.kickLimit}/500ms (margin aman ${Math.max(0, sandboxResult.kickLimit - sandboxResult.sendKickPer500ms)} sendkick). Aman dijalankan tanpa risiko melebihi limit.`}
+                    ? sandboxResult.dangerDueToNetworkOnly
+                      ? `Kirim lokal (${sandboxResult.clientPeakIn500ms}/500ms) terlihat <= limit, TETAPI dengan jitter jaringan ${sandboxResult.networkJitterMs}ms (+${sandboxResult.networkCompressionMs}ms kompresi) paket dapat menumpuk di server menjadi ${sandboxResult.serverArrivalIn500ms}/500ms > limit ${sandboxResult.kickLimit}. Naikkan DELAY SOCKET & DELAY TARGET minimal ${sandboxResult.recommendedSafeDelayMs}ms.`
+                      : `Pada simulasi ${sandboxResult.loopCount} loop × ${sandboxResult.targetCount} target + kondisi jaringan (jitter ${sandboxResult.networkJitterMs}ms), puncak mencapai ${sandboxResult.sendKickPer500ms}/500ms (melebihi limit +${Math.max(1, sandboxResult.diffFromLimit)}). Naikkan DELAY SOCKET & DELAY TARGET minimal ${sandboxResult.recommendedSafeDelayMs}ms.`
+                    : sandboxResult.cappedByLoopTotal
+                      ? `Total ${sandboxResult.totalKicksPerSocket} sendkick (${sandboxResult.loopCount} loop × ${sandboxResult.targetCount} target) masih di bawah limit ${sandboxResult.kickLimit}/500ms sehingga tetap aman meski jeda cepat.`
+                      : `Aman dijalankan untuk ${sandboxResult.loopCount} loop × ${sandboxResult.targetCount} target termasuk margin jitter jaringan ${sandboxResult.networkJitterMs}ms (puncak tiba ~${sandboxResult.serverArrivalIn500ms}/${sandboxResult.kickLimit} per 500ms, margin aman ${Math.max(0, sandboxResult.kickLimit - sandboxResult.sendKickPer500ms)}).`}
                 </p>
 
                 {sandboxResult.serverRoundingNote && (
@@ -2144,31 +2378,77 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 )}
               </div>
 
-              {/* Detail Metrics */}
+              {/* Network Condition Estimate Card */}
+              <div className={`rounded-xl border p-3 space-y-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider">
+                    <Wifi
+                      className={`h-3.5 w-3.5 ${
+                        sandboxResult.networkCondition === 'high_jitter'
+                          ? 'text-rose-400'
+                          : sandboxResult.networkCondition === 'moderate'
+                            ? 'text-amber-400'
+                            : 'text-emerald-400'
+                      }`}
+                    />
+                    <span>KONDISI JARINGAN ({sandboxResult.networkConditionLabel})</span>
+                  </div>
+                  <span className={`font-mono text-[10px] tabular-nums ${theme.textMuted}`}>
+                    {sandboxResult.hasLivePing ? 'Ping Skuad Live' : 'Default (belum ada ping)'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                  <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>PING (MIN/AVG/MAX)</div>
+                    <div className="font-bold">
+                      {sandboxResult.minRttMs}/{sandboxResult.avgRttMs}/{sandboxResult.maxRttMs}ms
+                    </div>
+                  </div>
+                  <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>JITTER / KOMPRESI</div>
+                    <div className="font-bold">
+                      {sandboxResult.networkJitterMs}ms (+{sandboxResult.networkCompressionMs}ms)
+                    </div>
+                  </div>
+                  <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>ONE-WAY / SPREAD</div>
+                    <div className="font-bold">
+                      ~{sandboxResult.oneWayMs}ms / {sandboxResult.preFireSpreadMs}ms
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Loop & Squad Detail Metrics */}
               <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
                 <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>RATA-RATA JEDA / KICK</div>
-                  <div className="font-bold">{sandboxResult.avgIntervalMs} ms</div>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>PENERAPAN LOOP</div>
+                  <div className="font-bold">
+                    {sandboxResult.loopCount}×{sandboxResult.targetCount} = {sandboxResult.totalKicksPerSocket} kick/sock
+                  </div>
                 </div>
                 <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>DURASI 1 WAVE (10 KICK)</div>
-                  <div className="font-bold">{sandboxResult.waveDurationMs} ms</div>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>DURASI LOOP 1 / TOTAL</div>
+                  <div className="font-bold">
+                    {sandboxResult.loop1DurationMs}ms /{' '}
+                    {sandboxResult.totalLoopDurationMs >= 1000
+                      ? `${Math.round((sandboxResult.totalLoopDurationMs / 1000) * 100) / 100}s`
+                      : `${sandboxResult.totalLoopDurationMs}ms`}
+                  </div>
                 </div>
                 <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
                   <div className={`text-[9px] uppercase ${theme.textMuted}`}>
-                    TOTAL SKUAD ({sandboxResult.readySockets} SOCKET)
+                    SKUAD ({sandboxResult.readySockets} SOCKET READY)
                   </div>
                   <div className="font-bold">
                     {sandboxResult.readySockets > 0
-                      ? sandboxResult.sendKickPer500ms >= 9999
-                        ? '∞ / 500ms'
-                        : `${sandboxResult.squadTotalPer500ms} sendkick / 500ms`
+                      ? `${sandboxResult.squadTotalPer500ms}/500ms · ${sandboxResult.totalSquadKicks} total`
                       : 'Belum ada socket ready'}
                   </div>
                 </div>
                 <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
                   <div className={`text-[9px] uppercase ${theme.textMuted}`}>
-                    BATAS MIN / REKOMENDASI AMAN
+                    MIN / REKOMENDASI AMAN
                   </div>
                   <div className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                     {sandboxResult.minSafeDelayMs}ms / {sandboxResult.recommendedSafeDelayMs}ms
@@ -2178,9 +2458,40 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
               {/* Sandbox Input Controls */}
               <div className={`rounded-xl border p-3.5 space-y-3 ${theme.inputBg} ${theme.cardBorder}`}>
-                <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
-                  UJI PARAMETER DELAY &amp; LIMIT
+                <div className="flex items-center justify-between gap-2">
+                  <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
+                    UJI DELAY, LOOP &amp; KONDISI JARINGAN
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const liveNet = computeLiveNetworkMetrics(snapshot);
+                      setSandboxJitterInput(String(liveNet.jitterMs));
+                      const sVal = parseDecimalOrDefault(sandboxSockInput, 10, 0);
+                      const tVal = parseDecimalOrDefault(sandboxTargetInput, 10, 0);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
+                      const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
+                      setSandboxResult(
+                        computeSandboxKickRate({
+                          delaySocketMs: sVal,
+                          delayTargetMs: tVal,
+                          kickLimit: lVal,
+                          targetCount: tgtVal,
+                          loopCount: loopVal,
+                          networkJitterMs: liveNet.jitterMs,
+                          networkInfo: liveNet,
+                          readySockets: readyBots.length,
+                          localApkMode: isApkLocalMode(),
+                        })
+                      );
+                    }}
+                    className={`rounded-md border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider ${theme.cardBg} ${theme.cardBorder} ${theme.textMuted} hover:text-emerald-400`}
+                  >
+                    SYNC PING LIVE
+                  </button>
                 </div>
+
                 <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
@@ -2235,6 +2546,45 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
                     />
                   </div>
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      LOOP
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={sandboxLoopInput}
+                      onChange={(e) => setSandboxLoopInput(e.target.value)}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      JML TARGET
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={sandboxTargetCountInput}
+                      onChange={(e) => setSandboxTargetCountInput(e.target.value)}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      JITTER NET (MS)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      value={sandboxJitterInput}
+                      onChange={(e) => setSandboxJitterInput(e.target.value)}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 pt-1">
@@ -2244,15 +2594,25 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       const sVal = parseDecimalOrDefault(sandboxSockInput, 0, 0);
                       const tVal = parseDecimalOrDefault(sandboxTargetInput, 0, 0);
                       const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
+                      const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
+                      const liveNet = computeLiveNetworkMetrics(snapshot);
+                      const jitVal = parseNumOrDefault(sandboxJitterInput, liveNet.jitterMs, 0, 300);
                       setSandboxSockInput(String(sVal));
                       setSandboxTargetInput(String(tVal));
                       setSandboxLimitInput(String(lVal));
+                      setSandboxLoopInput(String(loopVal));
+                      setSandboxTargetCountInput(String(tgtVal));
+                      setSandboxJitterInput(String(jitVal));
                       setSandboxResult(
                         computeSandboxKickRate({
                           delaySocketMs: sVal,
                           delayTargetMs: tVal,
                           kickLimit: lVal,
-                          targetCount: duelConfig.targets.length || 10,
+                          targetCount: tgtVal,
+                          loopCount: loopVal,
+                          networkJitterMs: jitVal,
+                          networkInfo: liveNet,
                           readySockets: readyBots.length,
                           localApkMode: isApkLocalMode(),
                         })
@@ -2268,15 +2628,23 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       const sVal = parseDecimalOrDefault(sandboxSockInput, 10, 0);
                       const tVal = parseDecimalOrDefault(sandboxTargetInput, 10, 0);
                       const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
+                      const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
+                      const liveNet = computeLiveNetworkMetrics(snapshot);
+                      const jitVal = parseNumOrDefault(sandboxJitterInput, liveNet.jitterMs, 0, 300);
                       setDelaySocketMs(String(sVal));
                       setDelayTargetMs(String(tVal));
                       setKickLimit(String(lVal));
+                      setLoopCount(String(loopVal));
                       setSandboxResult(
                         computeSandboxKickRate({
                           delaySocketMs: sVal,
                           delayTargetMs: tVal,
                           kickLimit: lVal,
-                          targetCount: duelConfig.targets.length || 10,
+                          targetCount: tgtVal,
+                          loopCount: loopVal,
+                          networkJitterMs: jitVal,
+                          networkInfo: liveNet,
                           readySockets: readyBots.length,
                           localApkMode: isApkLocalMode(),
                         })
@@ -2285,6 +2653,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         delaySocketMs: sVal,
                         delayTargetMs: tVal,
                         kickLimit: lVal,
+                        loopCount: loopVal,
                       });
                       setSandboxOpen(false);
                     }}
