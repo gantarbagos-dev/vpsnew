@@ -713,7 +713,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       return;
     }
 
-    const key = `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`;
+    const key = String(kickCountdown.startedAtMs);
     if (resetGuardRef.current.active) {
       const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
       const newVote = key !== resetGuardRef.current.prevKey;
@@ -735,8 +735,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
     if (
       syncedCountdownKeyRef.current !== key ||
-      Math.abs(candidateDeadlinePerf - localDeadlinePerfRef.current) > 4 ||
-      Math.abs(candidateDeadlineWall - localDeadlineWallRef.current) > 150
+      Math.abs(candidateDeadlinePerf - localDeadlinePerfRef.current) > 120 ||
+      Math.abs(candidateDeadlineWall - localDeadlineWallRef.current) > 250
     ) {
       syncedCountdownKeyRef.current = key;
       anchorSnapshotPerfRef.current = snapshotReceivedAtPerf;
@@ -762,7 +762,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     if (!kickCountdown.active) {
       return;
     }
-    const key = `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`;
+    const key = String(kickCountdown.startedAtMs);
     if (
       resetGuardRef.current.active &&
       key === resetGuardRef.current.prevKey &&
@@ -814,7 +814,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }, [
     kickCountdown.active,
     kickCountdown.startedAtMs,
-    kickCountdown.endsAtMs,
     resetGuardTick,
   ]);
 
@@ -872,7 +871,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
     resetGuardRef.current = {
       active: kickCountdown.active,
-      prevKey: `${kickCountdown.startedAtMs}:${kickCountdown.endsAtMs}`,
+      prevKey: String(kickCountdown.startedAtMs),
       requestedAtMs: Date.now(),
     };
     if (kickCountdown.active) {

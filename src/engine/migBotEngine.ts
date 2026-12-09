@@ -359,16 +359,6 @@ function parseKickStateDurationMs(text: string): number | null {
     const ms = Math.round((Number(minSec[1]) * 60 + Number(minSec[2])) * 1000);
     if (Number.isFinite(ms) && ms > 0) return ms;
   }
-  const msMatch = /(\d+(?:\.\d+)?)\s*ms\b/i.exec(text);
-  if (msMatch) {
-    const ms = Math.round(Number(msMatch[1]));
-    if (Number.isFinite(ms) && ms > 0) return ms;
-  }
-  const clockMatch = /\b(\d{1,2}):([0-5]\d)\b/.exec(text);
-  if (clockMatch) {
-    const ms = (Number(clockMatch[1]) * 60 + Number(clockMatch[2])) * 1000;
-    if (Number.isFinite(ms) && ms > 0) return ms;
-  }
   const secMatch = /(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds|detik)\b/i.exec(text);
   if (secMatch) {
     const ms = Math.round(Number(secMatch[1]) * 1000);
@@ -377,6 +367,16 @@ function parseKickStateDurationMs(text: string): number | null {
   const minMatch = /(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes|menit)\b/i.exec(text);
   if (minMatch) {
     const ms = Math.round(Number(minMatch[1]) * 60_000);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const msMatch = /(\d+(?:\.\d+)?)\s*ms\b/i.exec(text);
+  if (msMatch) {
+    const ms = Math.round(Number(msMatch[1]));
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const clockMatch = /\b([0-9]):([0-5]\d)(?!:\d|\s*(?:am|pm)\b)\b/i.exec(text);
+  if (clockMatch) {
+    const ms = (Number(clockMatch[1]) * 60 + Number(clockMatch[2])) * 1000;
     if (Number.isFinite(ms) && ms > 0) return ms;
   }
   return null;
@@ -2349,9 +2349,12 @@ export class MigBotEngine {
         inner.active === false ||
         kickObj.active === false ||
         stateObj.active === false ||
+        data.vote_active === false ||
+        data.in_progress === false ||
         [
           'idle',
           'none',
+          'inactive',
           'ended',
           'cancelled',
           'canceled',
@@ -2360,13 +2363,25 @@ export class MigBotEngine {
           'failed',
           'completed',
           'kicked',
+          'finished',
+          'stopped',
+          'closed',
+          'disabled',
+          'rejected',
         ].includes(statusRaw.trim().toLowerCase()) ||
         combinedStatus.includes('vote cancelled') ||
         combinedStatus.includes('vote canceled') ||
         combinedStatus.includes('vote failed') ||
         combinedStatus.includes('vote ended') ||
+        combinedStatus.includes('vote passed') ||
         combinedStatus.includes('has been kicked') ||
-        combinedStatus.includes('no active');
+        combinedStatus.includes('no active') ||
+        combinedStatus.includes('no vote') ||
+        combinedStatus.includes('not active') ||
+        combinedStatus.includes('cannot vote') ||
+        combinedStatus.includes('cannot start') ||
+        combinedStatus.includes('must wait') ||
+        combinedStatus.includes('cooldown');
 
       if (explicitInactive) {
         const kickedSubject =
@@ -2667,6 +2682,17 @@ export class MigBotEngine {
           parseKickStateDurationMs(statusRaw);
       }
 
+      const hasPositiveStatusSignal =
+        type === 'room.kick.started' ||
+        type === 'room.kick.start' ||
+        data.active === true ||
+        inner.active === true ||
+        kickObj.active === true ||
+        stateObj.active === true ||
+        ['active', 'voting', 'in_progress', 'in-progress', 'running', 'open', 'started'].includes(
+          statusRaw.trim().toLowerCase()
+        );
+
       if (
         rawServerRemainingMs === null &&
         (!this.kickCountdown.active || !this.kickCountdownHasExplicitMs)
@@ -2677,8 +2703,8 @@ export class MigBotEngine {
         } else if (rawDurationSec !== undefined) {
           const n = Number(rawDurationSec);
           if (Number.isFinite(n) && n > 0) rawServerRemainingMs = Math.round(n * 1000);
-        } else if (!this.kickCountdown.active) {
-          rawServerRemainingMs = Math.max(1500, this.duelConfig.autoListMs || 60_000);
+        } else if (!this.kickCountdown.active && hasPositiveStatusSignal) {
+          rawServerRemainingMs = 60_000;
         }
       }
 
@@ -2887,8 +2913,7 @@ export class MigBotEngine {
       type === 'room.text' ||
       type === 'room.notice' ||
       type === 'room.system' ||
-      type === 'room.event' ||
-      type === 'room.message'
+      type === 'room.event'
     ) {
       const room =
         ((typeof data.room === 'string' && data.room) ||
@@ -2944,6 +2969,7 @@ export class MigBotEngine {
         const isSystemish =
           data.is_system === true ||
           data.system === true ||
+          type !== 'room.text' ||
           !userLower ||
           ['system', 'server', 'notice', 'info', 'room', 'admin', 'kick', 'event', 'announcement'].includes(
             kindLower
@@ -2952,27 +2978,42 @@ export class MigBotEngine {
             userLower
           ) ||
           eventType.startsWith('room.kick') ||
-          eventType !== 'room.text';
+          eventType === 'system' ||
+          eventType === 'notice';
 
         const isVoteEndNotice =
           lowerText.includes('vote cancelled') ||
           lowerText.includes('vote canceled') ||
           lowerText.includes('vote failed') ||
-          lowerText.includes('vote ended');
+          lowerText.includes('vote ended') ||
+          lowerText.includes('vote passed');
+
+        const isVoteNonStartNotice =
+          isVoteEndNotice ||
+          lowerText.includes('has been kicked') ||
+          lowerText.includes('was kicked') ||
+          lowerText.includes('already in progress') ||
+          lowerText.includes('already active') ||
+          lowerText.includes('no active') ||
+          lowerText.includes('no vote') ||
+          lowerText.includes('cannot') ||
+          lowerText.includes('must wait') ||
+          lowerText.includes('cooldown');
 
         if (
           isSystemish &&
-          !isVoteEndNotice &&
-          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote|vote\s+kick)\b/i.test(
+          !isVoteNonStartNotice &&
+          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote)\b/i.test(
             lowerText
           )
         ) {
           const parsedDur = parseKickStateDurationMs(text);
+          const hasExplicitStartVerb = /(?:started|initiated|began|starting)/i.test(lowerText);
           const effectiveDur =
             parsedDur !== null && parsedDur > 0
               ? parsedDur
-              : !this.kickCountdown.active
-                ? Math.max(1500, this.duelConfig.autoListMs || 60_000)
+              : !this.kickCountdown.active && hasExplicitStartVerb
+                ? 60_000
                 : null;
           if (effectiveDur !== null && effectiveDur > 0) {
             let textJeda = oneWayNetMs;
@@ -5189,11 +5230,14 @@ export class MigBotEngine {
         (currentEffectiveRemMs <= 0 && remainingMs > 500));
 
     // Same active vote received across multiple troop sockets or periodic MIG33 updates
+    const isSameVoteByWindow = Math.abs(this.kickCountdown.endsAtMs - newEndsAtMs) < 3500;
+    const isExactUpgradeFromEstimate =
+      !this.kickCountdownHasExplicitMs && hasExplicitRemainingMs && !this.kickCountdown.kickTriggered;
     if (
       !isFreshVoteOverDyingOrTriggered &&
       this.kickCountdown.active &&
       this.kickCountdown.room.toLowerCase() === room.toLowerCase() &&
-      Math.abs(this.kickCountdown.endsAtMs - newEndsAtMs) < 3500
+      (isSameVoteByWindow || isExactUpgradeFromEstimate)
     ) {
       const upgradeFromText = !this.kickCountdownHasExplicitMs && hasExplicitRemainingMs;
       const canRefineDeadline =
