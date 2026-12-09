@@ -40,7 +40,7 @@ interface SettingViewProps {
   onOpenAccessManager?: () => void;
 }
 
-export const SettingView: React.FC<SettingViewProps> = ({
+export const SettingView: React.FC<SettingViewProps> = React.memo(({
   theme,
   themeId,
   onChangeTheme,
@@ -328,7 +328,9 @@ export const SettingView: React.FC<SettingViewProps> = ({
       return (
         <span
           title="Terputus"
-          className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-slate-700 bg-slate-800/70"
+          className={`inline-flex h-5 w-5 items-center justify-center rounded-full border ${
+            theme.isDark ? 'border-slate-700 bg-slate-800/70' : 'border-slate-300 bg-slate-200'
+          }`}
         >
           <span className="h-2 w-2 rounded-full bg-slate-500" />
         </span>
@@ -400,7 +402,11 @@ export const SettingView: React.FC<SettingViewProps> = ({
             <section className={`rounded-2xl border p-4 ${theme.cardBg} ${theme.cardBorder}`}>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-sm font-semibold min-w-0">
-                  <Shield className="h-4 w-4 text-[#D6F943] shrink-0" />
+                  <Shield
+                    className={`h-4 w-4 shrink-0 ${
+                      theme.isDark ? 'text-[#D6F943]' : 'text-emerald-600'
+                    }`}
+                  />
                   <span className="truncate">Kelola Lock Username &amp; Device</span>
                 </div>
                 <button
@@ -417,8 +423,8 @@ export const SettingView: React.FC<SettingViewProps> = ({
 
           {/* Troop Generator & Password All Card */}
           <section className={`rounded-2xl border p-4 space-y-3.5 ${theme.cardBg} ${theme.cardBorder}`}>
-            <div className="grid grid-cols-12 gap-2">
-              <div className="col-span-4">
+            <div className="grid grid-cols-2 sm:grid-cols-12 gap-2">
+              <div className="col-span-1 sm:col-span-4">
                 <label className={`mb-1 block text-[10px] font-semibold tracking-wider uppercase ${theme.textMuted}`}>
                   NAMETROOP AWAL
                 </label>
@@ -430,7 +436,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                   className={`w-full rounded-xl border px-2.5 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
-              <div className="col-span-4">
+              <div className="col-span-1 sm:col-span-4">
                 <label className={`mb-1 block text-[10px] font-semibold tracking-wider uppercase ${theme.textMuted}`}>
                   NAMETROOP AKHIR
                 </label>
@@ -442,7 +448,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                   className={`w-full rounded-xl border px-2.5 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
-              <div className="col-span-2">
+              <div className="col-span-1 sm:col-span-2">
                 <label className={`mb-1 block text-[10px] font-semibold tracking-wider uppercase ${theme.textMuted}`}>
                   AWAL
                 </label>
@@ -453,7 +459,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                   className={`w-full rounded-xl border px-2 py-2 text-center text-xs font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
-              <div className="col-span-2">
+              <div className="col-span-1 sm:col-span-2">
                 <label className={`mb-1 block text-[10px] font-semibold tracking-wider uppercase ${theme.textMuted}`}>
                   AKHIR
                 </label>
@@ -543,9 +549,9 @@ export const SettingView: React.FC<SettingViewProps> = ({
         {/* Right/Bottom: Multi-ID Troop Table + LOGIN ALL / LOGOUT ALL */}
         <div className="space-y-4 lg:col-span-7">
           <section className={`rounded-2xl border overflow-hidden ${theme.cardBg} ${theme.cardBorder}`}>
-            <div className={`grid grid-cols-12 items-center border-b px-4 py-3 text-[10px] font-bold tracking-wider uppercase ${theme.cardBorder} ${theme.textMuted}`}>
+            <div className={`grid grid-cols-12 items-center gap-1.5 sm:gap-2 border-b px-2.5 sm:px-4 py-3 text-[10px] font-bold tracking-wider uppercase ${theme.cardBorder} ${theme.textMuted}`}>
               <div className="col-span-5">USERNAME</div>
-              <div className="col-span-4">PASSWORD / SALDO</div>
+              <div className="col-span-4 truncate">PASS / SALDO</div>
               <div className="col-span-3 flex items-center justify-end gap-1.5">
                 <button
                   type="button"
@@ -553,10 +559,10 @@ export const SettingView: React.FC<SettingViewProps> = ({
                   disabled={!bots.some((b) => b.status === 'ready')}
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[9px] font-bold uppercase disabled:opacity-40 ${theme.darkBtn}`}
                 >
-                  <Activity className="h-3 w-3 text-emerald-400" />
+                  <Activity className={`h-3 w-3 ${theme.isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
                   PING
                 </button>
-                <span>STATUS</span>
+                <span className="hidden sm:inline">STATUS</span>
               </div>
             </div>
 
@@ -571,7 +577,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                 return (
                   <div
                     key={slot.slotIndex}
-                    className="grid grid-cols-12 items-center gap-2 px-3 py-2.5"
+                    className="grid grid-cols-12 items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2.5"
                   >
                     <div className="col-span-5">
                       <input
@@ -579,27 +585,33 @@ export const SettingView: React.FC<SettingViewProps> = ({
                         value={slot.username}
                         onChange={(e) => handleSlotChange(slot.slotIndex, 'username', e.target.value)}
                         placeholder={`Username ${slot.slotIndex}`}
-                        className={`w-full rounded-xl border px-3 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                        className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                       />
                     </div>
-                    <div className="col-span-4 flex items-center gap-2">
+                    <div className="col-span-4 flex items-center gap-1.5 sm:gap-2">
                       <input
                         type="password"
                         value={slot.password}
                         onChange={(e) => handleSlotChange(slot.slotIndex, 'password', e.target.value)}
-                        placeholder={`Password ${slot.slotIndex}`}
-                        className={`min-w-0 flex-1 rounded-xl border px-3 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                        placeholder={`Pass ${slot.slotIndex}`}
+                        className={`min-w-0 flex-1 rounded-xl border px-2 sm:px-3 py-2 text-xs font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                       />
-                      <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-400 tabular-nums">
+                      <span
+                        className={`shrink-0 font-mono text-[11px] font-semibold tabular-nums ${
+                          theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
+                        }`}
+                      >
                         {bot?.wallet ? bot.wallet.balance_cr : '0'}
                       </span>
                     </div>
-                    <div className="col-span-3 flex items-center justify-end gap-1.5">
+                    <div className="col-span-3 flex items-center justify-end gap-1 sm:gap-1.5">
                       {bot?.status === 'ready' && (
                         <button
                           type="button"
                           onClick={() => void handlePingOne(bot.id, bot.username)}
-                          className="font-mono text-[10px] font-semibold text-emerald-400 tabular-nums hover:underline"
+                          className={`font-mono text-[10px] font-semibold tabular-nums hover:underline ${
+                            theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
+                          }`}
                         >
                           {bot.latencyMs !== null ? `${bot.latencyMs}ms` : 'ping'}
                         </button>
@@ -607,7 +619,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
                       {renderStatusDot(bot)}
                     </div>
                     {bot?.lastError && (
-                      <div className="col-span-12 px-1 text-[10px] text-rose-400 font-mono truncate">
+                      <div className={`col-span-12 px-1 text-[10px] font-mono truncate ${theme.isDark ? 'text-rose-400' : 'text-rose-600'}`}>
                         Slot {slot.slotIndex}: {bot.lastError}
                       </div>
                     )}
@@ -655,7 +667,9 @@ export const SettingView: React.FC<SettingViewProps> = ({
               <button
                 type="button"
                 onClick={() => setLoadModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                className={`rounded-lg p-1 ${
+                  theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                }`}
                 aria-label="Tutup"
               >
                 <X className="h-4 w-4" />
@@ -685,7 +699,12 @@ export const SettingView: React.FC<SettingViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteStoredPreset(name)}
-                        className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-1.5 text-rose-300 hover:bg-rose-900/50"
+                        aria-label={`Hapus preset ${name}`}
+                        className={`rounded-lg border p-1.5 ${
+                          theme.isDark
+                            ? 'border-rose-500/40 bg-rose-950/40 text-rose-300 hover:bg-rose-900/50'
+                            : 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                        }`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -710,4 +729,4 @@ export const SettingView: React.FC<SettingViewProps> = ({
       )}
     </div>
   );
-};
+});

@@ -270,21 +270,29 @@ export const LoginGate: React.FC<LoginGateProps> = ({
     deviceStatus === 'approved'
       ? {
           text: boundUsername ? `DISETUJUI (${boundUsername})` : 'DISETUJUI (SEMUA USER)',
-          cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+          cls: theme.isDark
+            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+            : 'bg-emerald-100 text-emerald-800 border-emerald-300',
         }
       : deviceStatus === 'blocked'
         ? {
             text: 'DIBLOKIR',
-            cls: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+            cls: theme.isDark
+              ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+              : 'bg-rose-100 text-rose-800 border-rose-300',
           }
         : deviceStatus === 'pending'
           ? {
               text: 'MENUNGGU PERSETUJUAN',
-              cls: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+              cls: theme.isDark
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                : 'bg-amber-100 text-amber-800 border-amber-300',
             }
           : {
               text: 'BELUM TERDAFTAR',
-              cls: 'bg-slate-500/15 text-slate-300 border-slate-600/50',
+              cls: theme.isDark
+                ? 'bg-slate-500/15 text-slate-300 border-slate-600/50'
+                : 'bg-slate-200 text-slate-700 border-slate-300',
             };
 
   return (
@@ -308,7 +316,11 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-wide">
                 MigSock
               </h1>
-              <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-bold tracking-widest uppercase text-[#D6F943]">
+              <div
+                className={`mt-1 inline-flex items-center gap-1.5 text-[11px] font-bold tracking-widest uppercase ${
+                  theme.isDark ? 'text-[#D6F943]' : 'text-emerald-700'
+                }`}
+              >
                 <ShieldCheck className="h-3.5 w-3.5" />
                 <span>MIGSOCK TEAM AUTH</span>
               </div>
@@ -323,7 +335,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                   Username Mig33
                 </label>
                 <div className="flex items-center gap-2 text-[10px]">
-                  <span className="inline-flex items-center gap-1 text-sky-400">
+                  <span className={`inline-flex items-center gap-1 ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
                     <Lock className="h-3 w-3" />
                     <span>{userList.length} Akun</span>
                   </span>
@@ -331,7 +343,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                     type="button"
                     onClick={() => void refreshDeviceState()}
                     disabled={syncingList}
-                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-sky-400 transition-colors hover:bg-sky-500/15 disabled:opacity-50"
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-sky-500/15 disabled:opacity-50 ${
+                      theme.isDark ? 'text-sky-400' : 'text-sky-700'
+                    }`}
                   >
                     <RefreshCw className={`h-3 w-3 ${syncingList ? 'animate-spin' : ''}`} />
                     <span className="text-[10px] font-semibold">Sync</span>
@@ -440,7 +454,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                           type="button"
                           onClick={() => setComboQuery('')}
                           aria-label="Hapus pencarian"
-                          className="absolute right-2 rounded p-0.5 text-slate-400 hover:text-slate-200"
+                          className={`absolute right-2 rounded p-0.5 ${
+                            theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                          }`}
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -510,7 +526,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                                 </span>
                               </div>
                               {selected && (
-                                <Check className="h-4 w-4 shrink-0 text-[#D6F943] dark:text-[#D6F943]" />
+                                <Check className={`h-4 w-4 shrink-0 ${theme.isDark ? 'text-[#D6F943]' : 'text-sky-600'}`} />
                               )}
                             </button>
                           </li>
@@ -529,7 +545,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                       type="button"
                       onClick={() => void refreshDeviceState()}
                       disabled={syncingList}
-                      className="inline-flex items-center gap-1 font-semibold text-sky-400 hover:underline disabled:opacity-50"
+                      className={`inline-flex items-center gap-1 font-semibold hover:underline disabled:opacity-50 ${
+                        theme.isDark ? 'text-sky-400' : 'text-sky-700'
+                      }`}
                     >
                       <RefreshCw className={`h-2.5 w-2.5 ${syncingList ? 'animate-spin' : ''}`} />
                       <span>Muat ulang</span>
@@ -568,7 +586,9 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                   type="button"
                   tabIndex={-1}
                   onClick={() => setShowPassword((s) => !s)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                  className={`absolute right-3 top-1/2 -translate-y-1/2 rounded-lg p-1 ${
+                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                  }`}
                   aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -582,15 +602,17 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 className={`rounded-2xl border border-sky-500/35 p-3.5 space-y-2 ${theme.inputBg}`}
               >
                 <div className="flex items-center justify-between text-[11px] font-mono">
-                  <span className="flex items-center gap-1.5 text-sky-300 font-semibold">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D6F943]" />
+                  <span className={`flex items-center gap-1.5 font-semibold ${theme.isDark ? 'text-sky-300' : 'text-sky-700'}`}>
+                    <Loader2 className={`h-3.5 w-3.5 animate-spin ${theme.isDark ? 'text-[#D6F943]' : 'text-sky-600'}`} />
                     {stageLabel || 'Initiating...'}
                   </span>
-                  <span className="font-bold text-[#D6F943] tabular-nums">{progress}%</span>
+                  <span className={`font-bold tabular-nums ${theme.isDark ? 'text-[#D6F943]' : 'text-sky-700'}`}>
+                    {progress}%
+                  </span>
                 </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className={`h-2 w-full overflow-hidden rounded-full ${theme.isDark ? 'bg-slate-800' : 'bg-slate-200'}`}>
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-sky-400 to-[#D6F943] transition-all duration-200 ease-out"
+                    className="h-full rounded-full bg-gradient-to-r from-sky-500 to-[#BFE81E] transition-all duration-200 ease-out"
                     style={{ width: `${progress}%` }}
                   />
                 </div>
@@ -601,10 +623,14 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             {errorMessage && (
               <div
                 role="alert"
-                className="space-y-2 rounded-2xl border border-rose-500/50 bg-rose-950/45 px-3.5 py-3 text-xs font-semibold text-rose-200"
+                className={`space-y-2 rounded-2xl border px-3.5 py-3 text-xs font-semibold ${
+                  theme.isDark
+                    ? 'border-rose-500/50 bg-rose-950/45 text-rose-200'
+                    : 'border-rose-300 bg-rose-50 text-rose-800'
+                }`}
               >
                 <div className="flex items-start gap-2.5">
-                  <AlertOctagon className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <AlertOctagon className={`mt-0.5 h-4 w-4 shrink-0 ${theme.isDark ? 'text-rose-400' : 'text-rose-600'}`} />
                   <span className="break-words">{errorMessage}</span>
                 </div>
               </div>
@@ -647,17 +673,17 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <code className="truncate font-mono text-[11px] text-slate-200 select-all">
+                <code className={`truncate font-mono text-[11px] select-all ${theme.textPrimary}`}>
                   {deviceIdentity.deviceId}
                 </code>
                 <button
                   type="button"
                   onClick={() => void handleCopyDeviceId()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/70 px-2 py-1 text-[10px] font-bold uppercase text-slate-300 hover:text-white shrink-0"
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-bold uppercase shrink-0 ${theme.darkBtn}`}
                 >
                   {copiedId ? (
                     <>
-                      <Check className="h-3 w-3 text-emerald-400" />
+                      <Check className={`h-3 w-3 ${theme.isDark ? 'text-emerald-400' : 'text-emerald-600'}`} />
                       <span>Disalin</span>
                     </>
                   ) : (

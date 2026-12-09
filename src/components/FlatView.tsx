@@ -25,7 +25,7 @@ interface FlatViewProps {
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
 
-export const FlatView: React.FC<FlatViewProps> = ({
+export const FlatView: React.FC<FlatViewProps> = React.memo(({
   theme,
   snapshot,
   draft,
@@ -110,7 +110,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 items-start">
         {/* Left: Bank Credentials + FLAT + EVEN OUT */}
         <section className={`rounded-2xl border p-4 space-y-4 lg:col-span-6 ${theme.cardBg} ${theme.cardBorder}`}>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
             <div>
               <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
                 USERNAMEBANK
@@ -120,7 +120,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
                 value={bankUsername}
                 onChange={(e) => updateField('bankUsername', e.target.value)}
                 placeholder="Username bank"
-                className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                className={`w-full rounded-xl border px-3 py-2.5 sm:px-3.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
               />
             </div>
 
@@ -133,7 +133,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
                 value={bankPassword}
                 onChange={(e) => updateField('bankPassword', e.target.value)}
                 placeholder="Password bank"
-                className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                className={`w-full rounded-xl border px-3 py-2.5 sm:px-3.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
               />
             </div>
 
@@ -146,7 +146,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
                 value={bankPin}
                 onChange={(e) => updateField('bankPin', e.target.value)}
                 placeholder="PIN transfer"
-                className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                className={`w-full rounded-xl border px-3 py-2.5 sm:px-3.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
               />
             </div>
 
@@ -160,7 +160,7 @@ export const FlatView: React.FC<FlatViewProps> = ({
                 value={jumlahFlat}
                 onChange={(e) => updateField('jumlahFlat', e.target.value)}
                 placeholder="Contoh: 3"
-                className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                className={`w-full rounded-xl border px-3 py-2.5 sm:px-3.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
               />
             </div>
           </div>
@@ -171,7 +171,11 @@ export const FlatView: React.FC<FlatViewProps> = ({
               SALDO BANK
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="font-mono text-lg font-bold text-emerald-400 tabular-nums">
+              <div
+                className={`font-mono text-lg font-bold tabular-nums ${
+                  theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
+                }`}
+              >
                 {bankBot?.wallet ? bankBot.wallet.label : '0'}
               </div>
               <div className="flex items-center gap-2">
@@ -242,14 +246,18 @@ export const FlatView: React.FC<FlatViewProps> = ({
             {!bankBot ? (
               <span className={theme.textMuted}>Bank belum login.</span>
             ) : bankBot.status === 'ready' ? (
-              <span className="text-emerald-400">
+              <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
                 Bank siap ({bankBot.username}) · Saldo {bankBot.wallet?.label ?? '0 CR'}
                 {bankBot.latencyMs !== null ? ` · Ping ${bankBot.latencyMs}ms` : ''}
               </span>
             ) : bankBot.lastError ? (
-              <span className="text-rose-400">Bank error: {bankBot.lastError}</span>
+              <span className={theme.isDark ? 'text-rose-400' : 'text-rose-600'}>
+                Bank error: {bankBot.lastError}
+              </span>
             ) : (
-              <span className="text-amber-400">Bank status: {bankBot.status}...</span>
+              <span className={theme.isDark ? 'text-amber-400' : 'text-amber-600'}>
+                Bank status: {bankBot.status}...
+              </span>
             )}
           </div>
 
@@ -270,10 +278,16 @@ export const FlatView: React.FC<FlatViewProps> = ({
               Total kirim <strong>{flatRun.totalSent}</strong>
             </div>
             <div className={`rounded-xl border px-3 py-1.5 ${theme.inputBg} ${theme.cardBorder}`}>
-              Berhasil <strong className="text-emerald-400">{flatRun.succeeded}</strong>
+              Berhasil{' '}
+              <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                {flatRun.succeeded}
+              </strong>
             </div>
             <div className={`rounded-xl border px-3 py-1.5 ${theme.inputBg} ${theme.cardBorder}`}>
-              Gagal <strong className="text-rose-400">{flatRun.failed}</strong>
+              Gagal{' '}
+              <strong className={theme.isDark ? 'text-rose-400' : 'text-rose-600'}>
+                {flatRun.failed}
+              </strong>
             </div>
           </div>
 
@@ -303,7 +317,11 @@ export const FlatView: React.FC<FlatViewProps> = ({
                       <div className="col-span-2 flex items-center gap-1.5">
                         <span
                           className={`h-2.5 w-2.5 rounded-full ${
-                            isReady ? 'bg-emerald-400' : 'bg-slate-600'
+                            isReady
+                              ? 'bg-emerald-500'
+                              : theme.isDark
+                                ? 'bg-slate-600'
+                                : 'bg-slate-300'
                           }`}
                         />
                         <span className="text-[11px]">{row.slotIndex ?? '-'}</span>
@@ -314,9 +332,13 @@ export const FlatView: React.FC<FlatViewProps> = ({
                         <span
                           className={
                             row.status === 'success'
-                              ? 'text-emerald-400'
+                              ? theme.isDark
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-emerald-700 font-semibold'
                               : row.status === 'failed'
-                                ? 'text-rose-400'
+                                ? theme.isDark
+                                  ? 'text-rose-400 font-semibold'
+                                  : 'text-rose-600 font-semibold'
                                 : ''
                           }
                         >
@@ -333,4 +355,4 @@ export const FlatView: React.FC<FlatViewProps> = ({
       </div>
     </div>
   );
-};
+});

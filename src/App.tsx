@@ -273,16 +273,21 @@ function MigSockAppInner() {
       });
     }
 
+    let lastAuthCheckAt = Date.now();
     const onFocusOrVis = () => {
-      if (document.visibilityState === 'visible') {
-        void fetchAuthStatus();
-      }
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastAuthCheckAt < 5000) return;
+      lastAuthCheckAt = now;
+      void fetchAuthStatus();
     };
     window.addEventListener('focus', onFocusOrVis);
     document.addEventListener('visibilitychange', onFocusOrVis);
     const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      lastAuthCheckAt = Date.now();
       void fetchAuthStatus();
-    }, 15_000);
+    }, 30_000);
 
     return () => {
       window.removeEventListener('focus', onFocusOrVis);
@@ -334,6 +339,10 @@ function MigSockAppInner() {
     );
   }, []);
 
+  const handleOpenAccessManager = useCallback(() => {
+    setAccessOpen(true);
+  }, []);
+
   const notify = useCallback((type: 'success' | 'error', message: string) => {
     if (type !== 'error') {
       return;
@@ -380,8 +389,8 @@ function MigSockAppInner() {
   if (authChecking) {
     return (
       <div className={`min-h-screen flex items-center justify-center ${theme.pageBg}`}>
-        <div className="flex items-center gap-2.5 text-xs font-mono text-slate-300">
-          <Loader2 className="h-4 w-4 animate-spin text-[#D6F943]" />
+        <div className={`flex items-center gap-2.5 text-xs font-mono ${theme.textMuted}`}>
+          <Loader2 className={`h-4 w-4 animate-spin ${theme.isDark ? 'text-[#D6F943]' : 'text-emerald-600'}`} />
           <span>Checking access lock...</span>
         </div>
       </div>
@@ -410,9 +419,9 @@ function MigSockAppInner() {
     <div className={`min-h-screen transition-colors ${theme.pageBg}`}>
       <div className="mx-auto w-full max-w-[1100px] px-3 py-4 sm:px-6 sm:py-6 space-y-4">
         {/* Top Brand Header Card */}
-        <header className={`flex items-center justify-between gap-4 rounded-2xl border px-4 py-3 ${theme.cardBg} ${theme.cardBorder}`}>
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="flex h-16 w-16 sm:h-20 sm:w-20 shrink-0 items-center justify-center rounded-2xl border border-sky-500/30 bg-[#0A111F] p-1 shadow-inner overflow-hidden">
+        <header className={`flex items-center justify-between gap-2.5 sm:gap-4 rounded-2xl border px-3 py-2.5 sm:px-4 sm:py-3 ${theme.cardBg} ${theme.cardBorder}`}>
+          <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
+            <div className="flex h-14 w-14 sm:h-20 sm:w-20 shrink-0 items-center justify-center rounded-2xl border border-sky-500/30 bg-[#0A111F] p-1 shadow-inner overflow-hidden">
               <img
                 src="/assets/aistudio/logo_e4115f8f.webp"
                 alt="MigSock Logo"
@@ -423,9 +432,17 @@ function MigSockAppInner() {
               <div className="font-display text-xl sm:text-2xl font-extrabold tracking-wide leading-tight truncate">
                 MigSock
               </div>
-              <div className="mt-0.5 flex items-center gap-2 text-[11px] font-bold tracking-widest uppercase text-[#D6F943] dark:text-[#D6F943]">
+              <div
+                className={`mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] sm:text-[11px] font-bold tracking-widest uppercase ${
+                  theme.isDark ? 'text-[#D6F943]' : 'text-emerald-700'
+                }`}
+              >
                 <span>MIGSOCK TEAM · V2</span>
-                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 lowercase">
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] lowercase ${
+                    theme.isDark ? 'bg-sky-500/20 text-sky-300' : 'bg-sky-100 text-sky-800'
+                  }`}
+                >
                   @{authUser}
                 </span>
               </div>
@@ -439,7 +456,7 @@ function MigSockAppInner() {
                 onClick={() => setAccessOpen(true)}
                 className={`inline-flex h-11 items-center gap-1.5 rounded-xl border border-sky-500/35 px-3 text-[11px] font-extrabold uppercase tracking-wider transition-colors ${theme.darkBtn}`}
               >
-                <Shield className="h-4 w-4 text-[#D6F943]" />
+                <Shield className={`h-4 w-4 ${theme.isDark ? 'text-[#D6F943]' : 'text-emerald-700'}`} />
                 <span>LOCK</span>
               </button>
             )}
@@ -494,9 +511,9 @@ function MigSockAppInner() {
           </button>
         </nav>
 
-        {/* Main Active Tab Content */}
+        {/* Main Active Tab Content (kept mounted to preserve drafts & avoid remount lag) */}
         <main>
-          {activeTab === 'setting' && (
+          <div className={activeTab === 'setting' ? '' : 'hidden'}>
             <SettingView
               theme={theme}
               themeId={themeId}
@@ -506,20 +523,20 @@ function MigSockAppInner() {
               bots={snapshot.bots}
               onNotify={notify}
               isOwner={isOwner}
-              onOpenAccessManager={() => setAccessOpen(true)}
+              onOpenAccessManager={handleOpenAccessManager}
             />
-          )}
+          </div>
 
-          {activeTab === 'duel' && (
+          <div className={activeTab === 'duel' ? '' : 'hidden'}>
             <DuelView
               theme={theme}
               snapshot={snapshot}
               snapshotReceivedAtPerf={snapshotReceivedAtPerf}
               onNotify={notify}
             />
-          )}
+          </div>
 
-          {activeTab === 'flat' && (
+          <div className={activeTab === 'flat' ? '' : 'hidden'}>
             <FlatView
               theme={theme}
               snapshot={snapshot}
@@ -527,13 +544,13 @@ function MigSockAppInner() {
               onChangeDraft={setFlatDraft}
               onNotify={notify}
             />
-          )}
+          </div>
         </main>
       </div>
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-[60] max-w-sm">
+        <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-[60] sm:max-w-sm">
           <div
             className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs shadow-2xl ${
               toast.type === 'success'

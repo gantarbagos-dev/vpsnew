@@ -233,6 +233,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     let active = true;
     let ws: WebSocket | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let lastFetchAtPerf = 0;
+    let lastWsSnapshotAtPerf = 0;
     setLoading(true);
 
     const clearHeartbeat = () => {
@@ -242,7 +244,12 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       }
     };
 
-    const fetchState = () => {
+    const fetchState = (force = false) => {
+      const nowPerf = performance.now();
+      if (!force && nowPerf - lastFetchAtPerf < 1500) {
+        return;
+      }
+      lastFetchAtPerf = nowPerf;
       apiRequest<EngineSnapshot>('/api/state', 'GET')
         .then((data) => {
           if (active && data && Array.isArray(data.bots)) {
@@ -264,7 +271,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       }
     };
 
-    fetchState();
+    fetchState(true);
 
     function connectBridge() {
       if (!active || !authToken) return;
@@ -285,7 +292,6 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         socket.send(JSON.stringify({ type: 'auth', token: authToken }));
         setBridgeConnected(true);
         setLoading(false);
-        fetchState();
         pingInterval = setInterval(sendHeartbeatPing, 20000);
       };
 
@@ -298,6 +304,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
             data?: EngineSnapshot;
           };
           if (parsed.type === 'snapshot' && parsed.data) {
+            lastWsSnapshotAtPerf = recvPerf;
             setSnapshotReceivedAtPerf(recvPerf);
             setSnapshot(parsed.data);
           }
@@ -328,28 +335,26 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       };
     }
 
-    const handleVisibility = () => {
-      if (active && document.visibilityState === 'visible') {
+    const onVisibleOrFocused = () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      const wsHealthyRecently =
+        ws?.readyState === WebSocket.OPEN &&
+        performance.now() - lastWsSnapshotAtPerf < 2500;
+      if (!wsHealthyRecently) {
         fetchState();
       }
     };
 
-    const handleFocus = () => {
-      if (active) {
-        fetchState();
-      }
-    };
-
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', onVisibleOrFocused);
+    document.addEventListener('visibilitychange', onVisibleOrFocused);
 
     connectBridge();
 
     return () => {
       active = false;
       snapshotListeners.delete(applySnapshot);
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', onVisibleOrFocused);
+      document.removeEventListener('visibilitychange', onVisibleOrFocused);
       clearHeartbeat();
       try {
         ws?.close();

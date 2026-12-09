@@ -57,7 +57,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ theme, fullW
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
-                  className="rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                  className={`rounded-lg p-1 ${
+                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                  }`}
                   aria-label="Tutup panduan"
                 >
                   <X className="h-4 w-4" />
@@ -65,13 +67,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ theme, fullW
               </div>
               <ol className={`space-y-2 text-xs leading-relaxed list-decimal list-inside ${theme.textMuted}`}>
                 <li>
-                  Buka halaman ini di browser <strong className="text-slate-200">Safari</strong>.
+                  Buka halaman ini di browser <strong className={theme.textPrimary}>Safari</strong>.
                 </li>
                 <li>
-                  Ketuk tombol <strong className="text-slate-200">Share</strong> (ikon kotak dengan panah ke atas).
+                  Ketuk tombol <strong className={theme.textPrimary}>Share</strong> (ikon kotak dengan panah ke atas).
                 </li>
                 <li>
-                  Gulir ke bawah lalu pilih <strong className="text-slate-200">Add to Home Screen</strong>.
+                  Gulir ke bawah lalu pilih <strong className={theme.textPrimary}>Add to Home Screen</strong>.
                 </li>
               </ol>
               <button

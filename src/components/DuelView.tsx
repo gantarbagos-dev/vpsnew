@@ -7,7 +7,6 @@ import {
   ArrowLeft,
   List,
   Timer,
-  History,
   RotateCcw,
   Save,
   FolderOpen,
@@ -36,7 +35,7 @@ interface DuelViewProps {
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
 
-export const DuelView: React.FC<DuelViewProps> = ({
+export const DuelView: React.FC<DuelViewProps> = React.memo(({
   theme,
   snapshot,
   snapshotReceivedAtPerf,
@@ -79,6 +78,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const roomInputRef = useRef<HTMLInputElement | null>(null);
+  const autoListInputRef = useRef<HTMLInputElement | null>(null);
   const localDeadlinePerfRef = useRef<number>(0);
   const syncedCountdownKeyRef = useRef<string>('');
   const resetGuardRef = useRef<{ active: boolean; prevKey: string; requestedAtMs: number }>({
@@ -91,9 +91,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
   const wasCountdownActiveRef = useRef<boolean>(false);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingPatchRef = useRef<Record<string, unknown>>({});
-  const inFlightFieldsRef = useRef<Set<string>>(new Set());
+  const inFlightCountsRef = useRef<Record<string, number>>({});
   const lastLocalEditAtRef = useRef<Record<string, number>>({});
-  const userEditedRoomEmptyRef = useRef<boolean>(false);
+  const lastSyncedServerRoomRef = useRef<string>(duelConfig.arenaRoom.trim());
+  const roomClearedByUserRef = useRef<boolean>(false);
   const listPollTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const focusedFieldRef = useRef<string | null>(null);
   const onNotifyRef = useRef(onNotify);
@@ -150,14 +151,21 @@ export const DuelView: React.FC<DuelViewProps> = ({
 
   function resolveLiveRoom(): string {
     const domVal = (roomInputRef.current?.value ?? roomInput).trim();
-    const resolved = domVal || duelConfig.arenaRoom.trim();
-    if (resolved && resolved !== roomInput.trim()) {
-      setRoomInput(resolved);
+    if (domVal) {
+      localStorage.setItem('migsock_arena_room', domVal);
+      return domVal;
     }
-    if (resolved) {
-      localStorage.setItem('migsock_arena_room', resolved);
+    if (roomClearedByUserRef.current) {
+      return '';
     }
-    return resolved;
+    const serverRoom = duelConfig.arenaRoom.trim();
+    if (serverRoom && serverRoom !== roomInput.trim()) {
+      setRoomInput(serverRoom);
+    }
+    if (serverRoom) {
+      localStorage.setItem('migsock_arena_room', serverRoom);
+    }
+    return serverRoom;
   }
 
   async function patchConfig(partial: Record<string, unknown>) {
@@ -170,7 +178,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
     const keys = Object.keys(merged);
     const now = Date.now();
     for (const k of keys) {
-      inFlightFieldsRef.current.add(k);
+      inFlightCountsRef.current[k] = (inFlightCountsRef.current[k] ?? 0) + 1;
       lastLocalEditAtRef.current[k] = now;
     }
     try {
@@ -179,7 +187,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
       onNotify('error', (err as Error).message);
     } finally {
       for (const k of keys) {
-        inFlightFieldsRef.current.delete(k);
+        inFlightCountsRef.current[k] = Math.max(0, (inFlightCountsRef.current[k] ?? 1) - 1);
       }
     }
   }
@@ -224,7 +232,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
     });
   }
 
-  function schedulePatch(partial: Record<string, unknown>) {
+  function schedulePatch(partial: Record<string, unknown>, debounceMs = 120) {
     pendingPatchRef.current = { ...pendingPatchRef.current, ...partial };
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(() => {
@@ -232,13 +240,14 @@ export const DuelView: React.FC<DuelViewProps> = ({
       const merged = pendingPatchRef.current;
       pendingPatchRef.current = {};
       void patchConfig(merged);
-    }, 80);
+    }, debounceMs);
   }
 
   useEffect(() => {
-    if (!duelConfig.arenaRoom.trim()) {
+    if (!duelConfig.arenaRoom.trim() && !roomClearedByUserRef.current) {
       const savedRoom = (localStorage.getItem('migsock_arena_room') ?? '').trim();
       if (savedRoom) {
+        lastSyncedServerRoomRef.current = savedRoom;
         setRoomInput(savedRoom);
         void apiRequest('/api/duel/config', 'POST', { arenaRoom: savedRoom }).catch(() => {});
       }
@@ -263,19 +272,24 @@ export const DuelView: React.FC<DuelViewProps> = ({
   }, []);
 
   useEffect(() => {
-    const canSyncFromServer = (field: string) => {
+    const canSyncFromServer = (field: string, minAgeMs = 1500) => {
       if (focusedFieldRef.current === field) return false;
       if (field in pendingPatchRef.current) return false;
-      if (inFlightFieldsRef.current.has(field)) return false;
+      if ((inFlightCountsRef.current[field] ?? 0) > 0) return false;
       const editedAt = lastLocalEditAtRef.current[field] ?? 0;
-      return Date.now() - editedAt > 1500;
+      return Date.now() - editedAt > minAgeMs;
     };
 
-    if (canSyncFromServer('arenaRoom')) {
-      const nextRoom = duelConfig.arenaRoom.trim();
-      if (nextRoom) {
-        setRoomInput((prev) => (prev.trim() === nextRoom ? prev : duelConfig.arenaRoom));
-        localStorage.setItem('migsock_arena_room', nextRoom);
+    const nextServerRoom = duelConfig.arenaRoom.trim();
+    if (nextServerRoom !== lastSyncedServerRoomRef.current) {
+      lastSyncedServerRoomRef.current = nextServerRoom;
+      if (
+        nextServerRoom &&
+        !roomClearedByUserRef.current &&
+        canSyncFromServer('arenaRoom', 3000)
+      ) {
+        setRoomInput((prev) => (prev.trim() === nextServerRoom ? prev : duelConfig.arenaRoom));
+        localStorage.setItem('migsock_arena_room', nextServerRoom);
       }
     }
     if (canSyncFromServer('timerKickAllMs')) {
@@ -328,6 +342,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
         setAutoListMs((prev) => (prev === nextVal ? prev : nextVal));
       } else if (kickCountdown.remainingMs === 0 && focusedFieldRef.current !== 'autoListMs') {
         setAutoListMs((prev) => (prev === '0' ? prev : '0'));
+      } else if (focusedFieldRef.current !== 'autoListMs' && duelConfig.autoListMs) {
+        const nextVal = String(duelConfig.autoListMs);
+        setAutoListMs((prev) => (prev === nextVal ? prev : nextVal));
       }
       return;
     }
@@ -369,7 +386,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
     resetGuardTick,
   ]);
 
-  // Smooth ~30fps display-only countdown ticker (execution is triggered strictly by backend timer)
+  // Smooth ~20fps display-only countdown ticker updating DOM input directly (zero React re-renders per tick)
   useEffect(() => {
     if (!kickCountdown.active) {
       return;
@@ -392,11 +409,13 @@ export const DuelView: React.FC<DuelViewProps> = ({
       }
       const rem = Math.max(0, Math.round(localDeadlinePerfRef.current - performance.now()));
       const nextStr = String(rem);
-      setAutoListMs((prev) => (prev === nextStr ? prev : nextStr));
+      if (autoListInputRef.current && autoListInputRef.current.value !== nextStr) {
+        autoListInputRef.current.value = nextStr;
+      }
     };
 
     tick();
-    const intervalId = setInterval(tick, 33);
+    const intervalId = setInterval(tick, 50);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
@@ -414,6 +433,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
     kickCountdown.endsAtMs,
     resetGuardTick,
   ]);
+
+  useEffect(() => {
+    if (!kickCountdown.active && autoListInputRef.current && autoListInputRef.current.value !== autoListMs) {
+      autoListInputRef.current.value = autoListMs;
+    }
+  }, [autoListMs, kickCountdown.active]);
 
   useEffect(() => {
     const info = listTriggerRef.current;
@@ -478,6 +503,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
     wasCountdownActiveRef.current = false;
     syncedCountdownKeyRef.current = '';
     setAutoListMs('60000');
+    if (autoListInputRef.current) {
+      autoListInputRef.current.value = '60000';
+    }
     try {
       await apiRequest('/api/duel/countdown/reset', 'POST');
       onNotify('success', 'Timer countdown direset ke 60000. Menunggu event room.kick.state berikutnya.');
@@ -549,9 +577,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
   }
 
   function currentKickPayload() {
+    const rawAutoList = autoListInputRef.current?.value ?? autoListMs;
     return {
       arenaRoom: resolveLiveRoom(),
-      autoListMs: parseNumOrDefault(autoListMs, 60000, 1500),
+      autoListMs: parseNumOrDefault(rawAutoList, 60000, 1500),
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 100, 0),
       kickLimit: parseNumOrDefault(kickLimit, 49, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
@@ -614,7 +643,8 @@ export const DuelView: React.FC<DuelViewProps> = ({
       const trimmedRoom = data.arenaRoom.trim();
       if (trimmedRoom.length > 0) {
         lastLocalEditAtRef.current.arenaRoom = Date.now();
-        userEditedRoomEmptyRef.current = false;
+        lastSyncedServerRoomRef.current = trimmedRoom;
+        roomClearedByUserRef.current = false;
         setRoomInput(data.arenaRoom);
         localStorage.setItem('migsock_arena_room', trimmedRoom);
         payload.arenaRoom = trimmedRoom;
@@ -710,12 +740,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
         <div className="space-y-4 lg:col-span-6">
           <section className={`rounded-2xl border p-3.5 space-y-3.5 ${theme.cardBg} ${theme.cardBorder}`}>
             {/* Dual Box: USER & TARGET */}
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
               {/* USER Box */}
-              <div className={`flex flex-col rounded-2xl border border-sky-500/30 p-3 ${theme.inputBg}`}>
-                <div className="mb-2.5 flex items-center justify-between">
+              <div className={`flex flex-col rounded-2xl border border-sky-500/30 p-2.5 sm:p-3 ${theme.inputBg}`}>
+                <div className="mb-2.5 flex items-center justify-between gap-1">
                   <div className="flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase">
-                    <Users className="h-3.5 w-3.5 text-sky-400" />
+                    <Users className="h-3.5 w-3.5 text-sky-500 shrink-0" />
                     <span>USER</span>
                   </div>
                   <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-sky-600/80 px-2 font-mono text-[11px] font-bold text-white tabular-nums">
@@ -744,12 +774,20 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           }}
                           className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs font-mono transition-colors ${
                             isSelf
-                              ? 'text-emerald-400/80 cursor-default'
+                              ? theme.isDark
+                                ? 'text-emerald-400/80 cursor-default'
+                                : 'text-emerald-700 font-semibold cursor-default'
                               : isKicked
-                                ? 'bg-rose-950/30 text-rose-300/80'
+                                ? theme.isDark
+                                  ? 'bg-rose-950/30 text-rose-300/80'
+                                  : 'bg-rose-100 text-rose-700'
                                 : alreadyTarget
-                                  ? 'bg-purple-950/30 text-purple-300'
-                                  : 'hover:bg-slate-800/70'
+                                  ? theme.isDark
+                                    ? 'bg-purple-950/30 text-purple-300'
+                                    : 'bg-purple-100 text-purple-800'
+                                  : theme.isDark
+                                    ? 'hover:bg-slate-800/70'
+                                    : 'hover:bg-slate-200/70'
                           }`}
                         >
                           <span className={`truncate ${isKicked ? 'line-through' : ''}`}>{p.username}</span>
@@ -764,20 +802,21 @@ export const DuelView: React.FC<DuelViewProps> = ({
               </div>
 
               {/* TARGET Box */}
-              <div className={`flex flex-col rounded-2xl border border-purple-500/35 p-3 ${theme.inputBg}`}>
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase">
-                    <Crosshair className="h-3.5 w-3.5 text-rose-500" />
-                    <span>TARGET</span>
+              <div className={`flex flex-col rounded-2xl border border-purple-500/35 p-2.5 sm:p-3 ${theme.inputBg}`}>
+                <div className="mb-2.5 flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase min-w-0">
+                    <Crosshair className="h-3.5 w-3.5 text-rose-500 shrink-0" />
+                    <span className="truncate">TARGET</span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-purple-600/85 px-2 font-mono text-[11px] font-bold text-white tabular-nums">
                       {duelConfig.targets.length}
                     </span>
                     <button
                       type="button"
                       onClick={() => void handleClearTargets()}
-                      className={`inline-flex h-6 w-6 items-center justify-center rounded-lg border ${theme.cardBorder} text-slate-400 hover:text-rose-400`}
+                      aria-label="Kosongkan target"
+                      className={`inline-flex h-6 w-6 items-center justify-center rounded-lg border ${theme.cardBorder} text-slate-400 hover:text-rose-500`}
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -797,8 +836,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           key={t}
                           className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs font-mono ${
                             isKicked
-                              ? 'border border-rose-500/30 bg-rose-950/35 text-rose-300/80'
-                              : 'bg-purple-950/25'
+                              ? theme.isDark
+                                ? 'border border-rose-500/30 bg-rose-950/35 text-rose-300/80'
+                                : 'border border-rose-300 bg-rose-100 text-rose-800'
+                              : theme.isDark
+                                ? 'bg-purple-950/25'
+                                : 'bg-purple-100/80 text-purple-950'
                           }`}
                         >
                           <span className={`min-w-0 flex-1 truncate ${isKicked ? 'line-through' : ''}`}>
@@ -808,7 +851,11 @@ export const DuelView: React.FC<DuelViewProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleUnmarkKicked(t)}
-                              className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-rose-300 uppercase hover:bg-rose-500/35"
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wider uppercase ${
+                                theme.isDark
+                                  ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/35'
+                                  : 'bg-rose-200 text-rose-800 hover:bg-rose-300'
+                              }`}
                             >
                               KICKED
                             </button>
@@ -816,7 +863,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleRemoveTarget(t)}
-                            className="shrink-0 text-[11px] text-rose-400 hover:text-rose-300"
+                            className="shrink-0 text-[11px] text-rose-500 hover:text-rose-400"
                             aria-label={`Hapus ${t}`}
                           >
                             ×
@@ -834,63 +881,54 @@ export const DuelView: React.FC<DuelViewProps> = ({
               <label className={`mb-1.5 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
                 ROOM
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                 <input
                   ref={roomInputRef}
                   type="text"
                   value={roomInput}
                   onFocus={() => {
                     focusedFieldRef.current = 'arenaRoom';
-                    userEditedRoomEmptyRef.current = false;
                   }}
                   onChange={(e) => {
                     const next = e.target.value;
                     setRoomInput(next);
                     lastLocalEditAtRef.current.arenaRoom = Date.now();
                     const trimmed = next.trim();
-                    if (trimmed.length > 0) {
-                      userEditedRoomEmptyRef.current = false;
-                      localStorage.setItem('migsock_arena_room', trimmed);
-                      schedulePatch({ arenaRoom: trimmed });
-                    } else {
-                      userEditedRoomEmptyRef.current = true;
-                    }
+                    roomClearedByUserRef.current = trimmed.length === 0;
+                    localStorage.setItem('migsock_arena_room', trimmed);
+                    schedulePatch({ arenaRoom: trimmed }, 220);
                   }}
                   onBlur={() => {
                     focusedFieldRef.current = null;
                     lastLocalEditAtRef.current.arenaRoom = Date.now();
                     const trimmed = (roomInputRef.current?.value ?? roomInput).trim();
-                    if (trimmed.length > 0) {
-                      userEditedRoomEmptyRef.current = false;
-                      localStorage.setItem('migsock_arena_room', trimmed);
-                      void patchConfig({ arenaRoom: trimmed });
-                    } else if (userEditedRoomEmptyRef.current) {
-                      userEditedRoomEmptyRef.current = false;
-                      localStorage.setItem('migsock_arena_room', '');
-                      void patchConfig({ arenaRoom: '' });
-                    }
+                    roomClearedByUserRef.current = trimmed.length === 0;
+                    localStorage.setItem('migsock_arena_room', trimmed);
+                    void patchConfig({ arenaRoom: trimmed });
                   }}
                   placeholder="Nama room"
-                  className={`min-w-0 flex-1 rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`min-w-0 w-full sm:flex-1 rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
-                <button
-                  type="button"
-                  disabled={busyKey === 'enter' || readyBots.length === 0}
-                  onClick={() => void handleEnterAll()}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0 disabled:opacity-40 ${theme.darkBtn}`}
-                >
-                  <ArrowRight className="h-3.5 w-3.5" />
-                  ENTER ALL
-                </button>
-                <button
-                  type="button"
-                  disabled={busyKey === 'leave'}
-                  onClick={() => void handleLeaveAll()}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0 disabled:opacity-40 ${theme.darkBtn}`}
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  LEAVE ALL
-                </button>
+                <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyKey === 'enter' || readyBots.length === 0}
+                    onClick={() => void handleEnterAll()}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0 disabled:opacity-40 ${theme.darkBtn}`}
+                  >
+                    <ArrowRight className="h-3.5 w-3.5" />
+                    ENTER ALL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyKey === 'leave'}
+                    onClick={() => void handleLeaveAll()}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 text-[11px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0 disabled:opacity-40 ${theme.darkBtn}`}
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    LEAVE ALL
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -920,8 +958,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   <Timer className={`h-4 w-4 ${kickCountdown.active ? 'animate-pulse' : ''}`} />
                 </div>
                 <input
+                  ref={autoListInputRef}
                   type="number"
-                  value={autoListMs}
+                  defaultValue={autoListMs}
                   readOnly={kickCountdown.active}
                   onFocus={() => {
                     focusedFieldRef.current = 'autoListMs';
@@ -934,8 +973,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   onBlur={() => {
                     focusedFieldRef.current = null;
                     if (!kickCountdown.active) {
+                      const raw = autoListInputRef.current?.value ?? autoListMs;
                       void patchConfig({
-                        autoListMs: Math.max(1500, Number.parseInt(autoListMs, 10) || 60000),
+                        autoListMs: Math.max(1500, Number.parseInt(raw, 10) || 60000),
                       });
                     }
                   }}
@@ -946,15 +986,15 @@ export const DuelView: React.FC<DuelViewProps> = ({
                   type="button"
                   onClick={() => void handleResetCountdown()}
                   aria-label="Reset timer countdown"
-                  className={`inline-flex h-11 items-center justify-center gap-1.5 rounded-xl px-3.5 shrink-0 ${theme.darkBtn}`}
+                  title="Reset Timer"
+                  className={`inline-flex h-11 w-11 items-center justify-center rounded-xl shrink-0 transition-colors ${theme.darkBtn}`}
                 >
-                  <History className="h-4 w-4" />
                   <RotateCcw className="h-4 w-4" />
                 </button>
               </div>
               {kickCountdown.active && (
                 <div className={`flex flex-wrap items-center justify-between gap-2 px-1 font-mono text-[10px] tabular-nums ${theme.textMuted}`}>
-                  <span className="text-emerald-400">
+                  <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700 font-semibold'}>
                     Timer Server Mig33 ({kickCountdown.serverSynced ? 'Server Sync' : 'RTT Sync'})
                     {Array.isArray(kickCountdown.checkedDelayCheckpoints) &&
                       kickCountdown.checkedDelayCheckpoints.length > 0 && (
@@ -973,29 +1013,42 @@ export const DuelView: React.FC<DuelViewProps> = ({
           <section className={`rounded-2xl border p-3.5 text-xs ${theme.cardBg} ${theme.cardBorder}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
               <span>
-                Socket Ready: <strong className="text-emerald-400">{readyBots.length}</strong>/{bots.length}
+                Socket Ready:{' '}
+                <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                  {readyBots.length}
+                </strong>
+                /{bots.length}
                 {duelRun.totalLoops > 0 && (
                   <>
                     {' '}
                     · Loop:{' '}
-                    <strong className="text-sky-400 tabular-nums">
+                    <strong className={`tabular-nums ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
                       {duelRun.currentLoop}/{duelRun.totalLoops}
                     </strong>
                   </>
                 )}
               </span>
               <span>
-                Votes: <strong className="text-rose-400">{duelStats.totalVotesSent}</strong> · Sukses:{' '}
-                <strong className="text-emerald-400">{duelStats.jobsSucceeded}</strong> · Gagal:{' '}
-                <strong className="text-amber-400">{duelStats.jobsFailed}</strong>
+                Votes:{' '}
+                <strong className={theme.isDark ? 'text-rose-400' : 'text-rose-600'}>
+                  {duelStats.totalVotesSent}
+                </strong>{' '}
+                · Sukses:{' '}
+                <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                  {duelStats.jobsSucceeded}
+                </strong>{' '}
+                · Gagal:{' '}
+                <strong className={theme.isDark ? 'text-amber-400' : 'text-amber-600'}>
+                  {duelStats.jobsFailed}
+                </strong>
               </span>
             </div>
             {roomEvents.length > 0 && (
               <div className={`mt-2.5 max-h-28 space-y-1 overflow-y-auto border-t pt-2 font-mono text-[11px] ${theme.cardBorder} ${theme.textMuted}`}>
                 {roomEvents.slice(0, 6).map((ev) => (
                   <div key={ev.id} className="truncate">
-                    <span className="text-slate-300">{ev.username}</span>{' '}
-                    <span className="opacity-70">{ev.eventType}</span> {ev.text}
+                    <span className={`font-semibold ${theme.textPrimary}`}>{ev.username}</span>{' '}
+                    <span className="opacity-75">{ev.eventType}</span> {ev.text}
                   </div>
                 ))}
               </div>
@@ -1269,7 +1322,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
               <button
                 type="button"
                 onClick={() => setLoadModalOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                className={`rounded-lg p-1 ${
+                  theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                }`}
                 aria-label="Tutup"
               >
                 <X className="h-4 w-4" />
@@ -1299,7 +1354,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteStoredSet(name)}
-                        className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-1.5 text-rose-300 hover:bg-rose-900/50"
+                        aria-label={`Hapus preset ${name}`}
+                        className={`rounded-lg border p-1.5 ${
+                          theme.isDark
+                            ? 'border-rose-500/40 bg-rose-950/40 text-rose-300 hover:bg-rose-900/50'
+                            : 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                        }`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1386,7 +1446,9 @@ export const DuelView: React.FC<DuelViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setAnalysOpen(false)}
-                  className="rounded-lg p-1 text-slate-400 hover:text-slate-200"
+                  className={`rounded-lg p-1 ${
+                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                  }`}
                   aria-label="Tutup"
                 >
                   <X className="h-4 w-4" />
@@ -1406,10 +1468,16 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         <span
                           className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-xs font-bold uppercase ${
                             rec?.outcome === 'win'
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              ? theme.isDark
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
                               : rec?.outcome === 'loss'
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                                : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                ? theme.isDark
+                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  : 'bg-rose-100 text-rose-800 border border-rose-300'
+                                : theme.isDark
+                                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                  : 'bg-sky-100 text-sky-800 border border-sky-300'
                           }`}
                         >
                           {rec?.outcome === 'win' ? (
@@ -1422,7 +1490,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           {rec?.headline ?? 'RINGKASAN DUEL'}
                         </span>
                         <span className={`font-mono text-[11px] ${theme.textMuted}`}>
-                          Room: <strong className="text-slate-200">{report.room || '-'}</strong>
+                          Room: <strong className={theme.textPrimary}>{report.room || '-'}</strong>
                         </span>
                       </div>
 
@@ -1431,8 +1499,13 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>VOTES / SUKSES / GAGAL</div>
                           <div className="font-bold">
                             {report.totalVotesSent} /{' '}
-                            <span className="text-emerald-400">{report.jobsSucceeded}</span> /{' '}
-                            <span className="text-amber-400">{report.jobsFailed}</span>
+                            <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                              {report.jobsSucceeded}
+                            </span>{' '}
+                            /{' '}
+                            <span className={theme.isDark ? 'text-amber-400' : 'text-amber-600'}>
+                              {report.jobsFailed}
+                            </span>
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
@@ -1449,7 +1522,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LOOP DIGUNAKAN</div>
-                          <div className="font-bold text-sky-400">
+                          <div className={`font-bold ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
                             {loopsUsedDisplay} / {loopsTotalDisplay} loop
                           </div>
                         </div>
@@ -1458,7 +1531,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 font-mono text-[11px] tabular-nums">
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT GUARD</div>
-                          <div className="font-bold text-sky-400">
+                          <div className={`font-bold ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
                             {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 520}ms
                           </div>
                         </div>
@@ -1470,14 +1543,22 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA NON-PAUSE</div>
-                          <div className="font-bold text-emerald-400">
+                          <div className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                             {rec?.sustainableDelaySocketMs ?? '-'} ms
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT PAUSE / JITTER</div>
                           <div className="font-bold">
-                            <span className={(rec?.rateLimitWaitsCount ?? 0) > 0 ? 'text-amber-400' : ''}>
+                            <span
+                              className={
+                                (rec?.rateLimitWaitsCount ?? 0) > 0
+                                  ? theme.isDark
+                                    ? 'text-amber-400'
+                                    : 'text-amber-600'
+                                  : ''
+                              }
+                            >
                               {rec?.rateLimitWaitsCount ?? 0}x ({rec?.rateLimitTotalWaitMs ?? 0}ms)
                             </span>
                             {' · '}
@@ -1486,7 +1567,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA KICK #1</div>
                           <div className="font-bold">
@@ -1497,7 +1578,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA ANTAR MUSUH</div>
-                          <div className="font-bold text-emerald-400">
+                          <div className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                             {rec?.avgEnemyKickIntervalMs !== null && rec?.avgEnemyKickIntervalMs !== undefined
                               ? `${rec.avgEnemyKickIntervalMs} ms`
                               : '-'}
@@ -1505,7 +1586,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>JEDA ANTAR SQUAD</div>
-                          <div className="font-bold text-amber-400">
+                          <div className={`font-bold ${theme.isDark ? 'text-amber-400' : 'text-amber-600'}`}>
                             {rec?.avgSquadKickIntervalMs !== null && rec?.avgSquadKickIntervalMs !== undefined
                               ? `${rec.avgSquadKickIntervalMs} ms`
                               : '-'}
@@ -1519,11 +1600,21 @@ export const DuelView: React.FC<DuelViewProps> = ({
                       <div className={`rounded-xl border border-emerald-500/35 p-3.5 space-y-3 ${theme.inputBg}`}>
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
-                            <span className="text-xs font-bold tracking-wider uppercase text-emerald-400">
+                            <span
+                              className={`text-xs font-bold tracking-wider uppercase ${
+                                theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
+                              }`}
+                            >
                               REKOMENDASI SETTING DUEL
                             </span>
                             <div className={`font-mono text-[10px] ${theme.textMuted}`}>
-                              Est. Loop 1: <strong className="text-emerald-400">{rec.estimatedLoop1Ms ?? '-'} ms</strong> · Laju Guard: <strong className="text-slate-200">~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Drift: <strong className="text-slate-200">{rec.countdownDriftMs} ms</strong>
+                              Est. Loop 1:{' '}
+                              <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                {rec.estimatedLoop1Ms ?? '-'} ms
+                              </strong>{' '}
+                              · Laju Guard:{' '}
+                              <strong className={theme.textPrimary}>~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Drift:{' '}
+                              <strong className={theme.textPrimary}>{rec.countdownDriftMs} ms</strong>
                             </div>
                           </div>
                           <button
@@ -1535,7 +1626,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono tabular-nums">
                           <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                             <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
                               TIMER KICKALL
@@ -1544,7 +1635,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                               <span className="opacity-60 line-through">
                                 {report.usedConfig.timerKickAllMs}ms
                               </span>
-                              <span className="font-bold text-emerald-400">
+                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                                 {rec.timerKickAllMs}ms
                               </span>
                             </div>
@@ -1557,7 +1648,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                               <span className="opacity-60 line-through">
                                 {report.usedConfig.delaySocketMs}ms
                               </span>
-                              <span className="font-bold text-emerald-400">
+                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                                 {rec.delaySocketMs}ms
                               </span>
                             </div>
@@ -1570,7 +1661,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                               <span className="opacity-60 line-through">
                                 {report.usedConfig.delayTargetMs}ms
                               </span>
-                              <span className="font-bold text-emerald-400">
+                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                                 {rec.delayTargetMs}ms
                               </span>
                             </div>
@@ -1592,8 +1683,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
                       {/* Squad Kicked */}
                       <div className={`rounded-xl border border-amber-500/35 p-3 space-y-2 ${theme.inputBg}`}>
                         <div className="flex items-center justify-between text-xs font-bold uppercase">
-                          <span className="text-amber-400">SQUAD KITA KICKED</span>
-                          <span className="font-mono tabular-nums text-amber-300">
+                          <span className={theme.isDark ? 'text-amber-400' : 'text-amber-700'}>
+                            SQUAD KITA KICKED
+                          </span>
+                          <span className={`font-mono tabular-nums ${theme.isDark ? 'text-amber-300' : 'text-amber-700'}`}>
                             {report.squadKicked.length}/{report.squadTotal}
                           </span>
                         </div>
@@ -1609,7 +1702,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                 className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
                               >
                                 <div className="min-w-0">
-                                  <div className="truncate font-bold text-amber-300">
+                                  <div className={`truncate font-bold ${theme.isDark ? 'text-amber-300' : 'text-amber-700'}`}>
                                     {ev.username}
                                   </div>
                                   <div className={`text-[10px] ${theme.textMuted}`}>
@@ -1617,7 +1710,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                   </div>
                                 </div>
                                 <div className="shrink-0 text-right tabular-nums">
-                                  <div className="text-[11px] font-bold text-amber-400">
+                                  <div className={`text-[11px] font-bold ${theme.isDark ? 'text-amber-400' : 'text-amber-700'}`}>
                                     {formatOffset(getZeroAnchoredDelta(ev))}
                                   </div>
                                   <div className={`text-[9px] ${theme.textMuted}`}>
@@ -1633,8 +1726,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
                       {/* Enemy Kicked */}
                       <div className={`rounded-xl border border-emerald-500/35 p-3 space-y-2 ${theme.inputBg}`}>
                         <div className="flex items-center justify-between text-xs font-bold uppercase">
-                          <span className="text-emerald-400">MUSUH KICKED</span>
-                          <span className="font-mono tabular-nums text-emerald-300">
+                          <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                            MUSUH KICKED
+                          </span>
+                          <span className={`font-mono tabular-nums ${theme.isDark ? 'text-emerald-300' : 'text-emerald-700'}`}>
                             {report.enemyKicked.length}/{report.enemyTotal}
                           </span>
                         </div>
@@ -1650,7 +1745,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                 className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
                               >
                                 <div className="min-w-0">
-                                  <div className="truncate font-bold text-emerald-300">
+                                  <div className={`truncate font-bold ${theme.isDark ? 'text-emerald-300' : 'text-emerald-700'}`}>
                                     {ev.username}
                                   </div>
                                   <div className={`text-[10px] ${theme.textMuted}`}>
@@ -1658,7 +1753,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                   </div>
                                 </div>
                                 <div className="shrink-0 text-right tabular-nums">
-                                  <div className="text-[11px] font-bold text-emerald-400">
+                                  <div className={`text-[11px] font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
                                     {formatOffset(getZeroAnchoredDelta(ev))}
                                   </div>
                                   <div className={`text-[9px] ${theme.textMuted}`}>
@@ -1699,7 +1794,7 @@ export const DuelView: React.FC<DuelViewProps> = ({
                             return (
                               <div
                                 key={ev.id}
-                                className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ${theme.cardBg}`}
+                                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 ${theme.cardBg}`}
                               >
                                 <div className="flex min-w-0 items-center gap-2">
                                   <span className={`w-5 shrink-0 text-[10px] ${theme.textMuted}`}>
@@ -1708,8 +1803,12 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                   <span
                                     className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
                                       ev.side === 'enemy'
-                                        ? 'bg-emerald-500/20 text-emerald-300'
-                                        : 'bg-amber-500/20 text-amber-300'
+                                        ? theme.isDark
+                                          ? 'bg-emerald-500/20 text-emerald-300'
+                                          : 'bg-emerald-100 text-emerald-800'
+                                        : theme.isDark
+                                          ? 'bg-amber-500/20 text-amber-300'
+                                          : 'bg-amber-100 text-amber-800'
                                     }`}
                                   >
                                     {ev.side === 'enemy' ? 'MUSUH' : 'SQUAD'}
@@ -1727,7 +1826,13 @@ export const DuelView: React.FC<DuelViewProps> = ({
                                   </span>{' '}
                                   <span
                                     className={`font-bold ${
-                                      ev.side === 'enemy' ? 'text-emerald-400' : 'text-amber-400'
+                                      ev.side === 'enemy'
+                                        ? theme.isDark
+                                          ? 'text-emerald-400'
+                                          : 'text-emerald-700'
+                                        : theme.isDark
+                                          ? 'text-amber-400'
+                                          : 'text-amber-700'
                                     }`}
                                   >
                                     ({formatOffset(getZeroAnchoredDelta(ev))})
@@ -1748,4 +1853,4 @@ export const DuelView: React.FC<DuelViewProps> = ({
       })()}
     </div>
   );
-};
+});

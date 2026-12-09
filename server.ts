@@ -640,8 +640,11 @@ class AuthManager {
       }
 
       if (session) {
-        session.expiresAt = Date.now() + AUTH_SESSION_TTL_MS;
-        this.saveSessions();
+        const nowMs = Date.now();
+        if (session.expiresAt - nowMs < AUTH_SESSION_TTL_MS - 300_000) {
+          session.expiresAt = nowMs + AUTH_SESSION_TTL_MS;
+          this.saveSessions();
+        }
       }
     }
 
@@ -1082,6 +1085,15 @@ async function startServer(): Promise<void> {
     next();
   });
   app.use(express.json());
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+      if (req.path.startsWith('/api')) {
+        res.status(400).json({ ok: false, error: 'Payload JSON tidak valid.' });
+        return;
+      }
+    }
+    next(err);
+  });
 
   const authManager = new AuthManager();
   const engines = new Map<string, MigBotEngine>();
@@ -1485,21 +1497,33 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/duel/stop', (req, res) => {
-    const reqEngine = getReqEngine(req);
-    reqEngine.stopKickAll();
-    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+    try {
+      const reqEngine = getReqEngine(req);
+      reqEngine.stopKickAll();
+      res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/duel/config', (req, res) => {
-    const reqEngine = getReqEngine(req);
-    const updated = reqEngine.updateDuelConfig(req.body as Partial<DuelKickSettings>);
-    res.json({ ok: true, duelConfig: updated, snapshot: reqEngine.getSnapshot() });
+    try {
+      const reqEngine = getReqEngine(req);
+      const updated = reqEngine.updateDuelConfig((req.body ?? {}) as Partial<DuelKickSettings>);
+      res.json({ ok: true, duelConfig: updated, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/duel/countdown/reset', (req, res) => {
-    const reqEngine = getReqEngine(req);
-    reqEngine.resetKickCountdown();
-    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+    try {
+      const reqEngine = getReqEngine(req);
+      reqEngine.resetKickCountdown();
+      res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/duel/countdown/trigger', (req, res) => {
@@ -1614,6 +1638,10 @@ async function startServer(): Promise<void> {
   app.post('/api/stats/reset', (req, res) => {
     getReqEngine(req).resetStats();
     res.json({ ok: true });
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'Endpoint API tidak ditemukan.' });
   });
 
   const server = http.createServer(app);

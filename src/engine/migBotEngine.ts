@@ -1712,6 +1712,7 @@ export class MigBotEngine {
         this.activeDuelSession.rateLimitRejections += 1;
       }
       this.addLog('system', bot, 'ws.error', { message: bot.lastError });
+      this.failPendingFlatForSender(bot.id, bot.lastError);
       this.scheduleBroadcast();
     });
 
@@ -1746,6 +1747,7 @@ export class MigBotEngine {
         code,
         reason: reason || (bot.manualDisconnect ? 'manual_disconnect' : 'closed'),
       });
+      this.failPendingFlatForSender(bot.id, reason || 'Koneksi terputus saat transfer');
       this.scheduleBroadcast();
     });
   }
@@ -1775,6 +1777,7 @@ export class MigBotEngine {
     this.cleanupSocket(bot, silent);
     bot.status = 'disconnected';
     bot.joinedRooms.clear();
+    this.failPendingFlatForSender(bot.id, 'Koneksi diputus');
     if (!silent) {
       this.scheduleBroadcast();
     }
@@ -3218,6 +3221,12 @@ export class MigBotEngine {
     }
   }
 
+  private failPendingFlatForSender(senderBotId: string, errorMsg: string): void {
+    while (this.pendingFlatResults.some((p) => p.senderBotId === senderBotId)) {
+      this.resolvePendingFlatResult(senderBotId, false, errorMsg);
+    }
+  }
+
   private pollJobStatus(botId: string, jobId: string, attempt: number): void {
     const delayMs = attempt === 1 ? 900 : 1800;
     const timer = setTimeout(() => {
@@ -3718,68 +3727,127 @@ export class MigBotEngine {
         : () => Date.now();
     const deadline = perfNow() + targetMs;
 
-    // For short / fractional delays (< 15 ms), avoid browser 4ms setTimeout clamping or Math.ceil padding
-    // by using MessageChannel / setImmediate micro-hops checked against performance.now().
+    const isNodeRuntime =
+      typeof process !== 'undefined' &&
+      typeof process.versions === 'object' &&
+      Boolean(process.versions?.node);
+
+    // On Node.js, setTimeout has ~1ms precision without browser 4ms clamping, so avoid spinning CPU.
+    if (isNodeRuntime && targetMs >= 1) {
+      return new Promise((resolve) => {
+        let done = false;
+        let cancelBgTimer: (() => void) | null = null;
+        const cleanup = () => {
+          if (done) return;
+          done = true;
+          if (cancelBgTimer) {
+            cancelBgTimer();
+            cancelBgTimer = null;
+          }
+          this.activeKickSleepCleanups.delete(cleanup);
+          resolve();
+        };
+        this.activeKickSleepCleanups.add(cleanup);
+        cancelBgTimer = scheduleBgSafeTimeout(cleanup, Math.round(targetMs));
+      });
+    }
+
+    // For short / fractional delays (< 15 ms) in browsers, sleep most of the wait via Worker timer
+    // and only micro-hop the final <= 3 ms so we never pin the UI thread at 100% CPU.
     if (targetMs < 15) {
       return new Promise((resolve) => {
         let done = false;
+        let cancelPreSleep: (() => void) | null = null;
+        let ch: MessageChannel | null = null;
         const finish = () => {
           if (done) return;
           done = true;
-          this.activeKickSleepCleanups.delete(finish);
-          resolve();
-        };
-        this.activeKickSleepCleanups.add(finish);
-
-        const g = globalThis as unknown as {
-          setImmediate?: (cb: () => void) => void;
-          MessageChannel?: typeof MessageChannel;
-        };
-
-        if (typeof g.setImmediate === 'function') {
-          const step = () => {
-            if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
-              finish();
-            } else {
-              g.setImmediate!(step);
-            }
-          };
-          g.setImmediate!(step);
-          return;
-        }
-
-        if (typeof g.MessageChannel === 'function') {
-          const ch = new g.MessageChannel!();
-          const closeAndFinish = () => {
+          if (cancelPreSleep) {
+            cancelPreSleep();
+            cancelPreSleep = null;
+          }
+          if (ch) {
             try {
               ch.port1.close();
               ch.port2.close();
             } catch {
               // ignore
             }
-            this.activeKickSleepCleanups.delete(closeAndFinish);
-            finish();
-          };
+            ch = null;
+          }
           this.activeKickSleepCleanups.delete(finish);
-          this.activeKickSleepCleanups.add(closeAndFinish);
-          ch.port1.onmessage = () => {
-            if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
-              closeAndFinish();
-            } else {
-              ch.port2.postMessage(null);
-            }
-          };
-          ch.port2.postMessage(null);
-          return;
-        }
-
-        const timer = setTimeout(finish, targetMs);
-        const timerCleanup = () => {
-          clearTimeout(timer);
-          finish();
+          resolve();
         };
-        this.activeKickSleepCleanups.delete(finish);
-        this.activeKickSleepCleanups.add(timerCleanup);
+        this.activeKickSleepCleanups.add(finish);
+
+        const startMicroHops = () => {
+          if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
+            finish();
+            return;
+          }
+          const g = globalThis as unknown as {
+            setImmediate?: (cb: () => void) => void;
+            MessageChannel?: typeof MessageChannel;
+          };
+
+          if (typeof g.setImmediate === 'function') {
+            let hops = 0;
+            const step = () => {
+              hops += 1;
+              if (
+                done ||
+                this.cancelKickRun ||
+                runToken !== this.kickRunToken ||
+                perfNow() >= deadline ||
+                hops >= 64
+              ) {
+                finish();
+              } else {
+                g.setImmediate!(step);
+              }
+            };
+            g.setImmediate!(step);
+            return;
+          }
+
+          if (typeof g.MessageChannel === 'function') {
+            ch = new g.MessageChannel!();
+            let hops = 0;
+            ch.port1.onmessage = () => {
+              hops += 1;
+              const rem = deadline - perfNow();
+              if (
+                done ||
+                this.cancelKickRun ||
+                runToken !== this.kickRunToken ||
+                rem <= 0 ||
+                hops >= 128
+              ) {
+                finish();
+              } else if (rem > 4) {
+                cancelPreSleep = scheduleBgSafeTimeout(() => {
+                  cancelPreSleep = null;
+                  if (!done) ch?.port2.postMessage(null);
+                }, Math.floor(rem - 2));
+              } else {
+                ch!.port2.postMessage(null);
+              }
+            };
+            ch.port2.postMessage(null);
+            return;
+          }
+
+          cancelPreSleep = scheduleBgSafeTimeout(finish, Math.max(1, Math.ceil(deadline - perfNow())));
+        };
+
+        if (targetMs >= 5) {
+          cancelPreSleep = scheduleBgSafeTimeout(() => {
+            cancelPreSleep = null;
+            startMicroHops();
+          }, Math.floor(targetMs - 3));
+        } else {
+          startMicroHops();
+        }
       });
     }
 
@@ -3840,6 +3908,7 @@ export class MigBotEngine {
     this.activeKickSleepCleanups.clear();
     this.clearAllJobPollTimers();
     this.pendingKickMeta.clear();
+    this.finalizeActiveDuelSession();
     this.flushDeferredBurstWork(false);
     if (broadcast) {
       this.broadcastNow();
@@ -4394,7 +4463,15 @@ export class MigBotEngine {
     this.scheduleBroadcast();
 
     for (const item of toSend) {
-      if (!this.bankBot || this.bankBot.status !== 'ready') break;
+      if (!this.bankBot || this.bankBot.status !== 'ready') {
+        const remainingRow = this.flatRun.rows.find((r) => r.botId === item.botId);
+        if (remainingRow && remainingRow.status === 'pending') {
+          remainingRow.status = 'failed';
+          remainingRow.note = 'Koneksi bank terputus';
+          this.flatRun.failed += 1;
+        }
+        continue;
+      }
       const rowRef = this.flatRun.rows.find((r) => r.botId === item.botId);
       if (rowRef) rowRef.status = 'sending';
       this.flatRun.totalSent += 1;
@@ -4416,6 +4493,12 @@ export class MigBotEngine {
       this.scheduleBroadcast();
       await sleep(160); // stay comfortably below 10 transfers / 1s
     }
+
+    this.flatRun.progress = this.flatRun.succeeded + this.flatRun.failed;
+    if (this.flatRun.progress >= this.flatRun.total && this.pendingFlatResults.length === 0) {
+      this.flatRun.running = false;
+    }
+    this.scheduleBroadcast();
 
     setTimeout(() => this.fetchAllBalances(), 1200);
   }
@@ -4521,72 +4604,131 @@ export class MigBotEngine {
   }
 
   public updateDuelConfig(partial: Partial<DuelKickSettings>): DuelKickSettings {
+    let changed = false;
+    let autoListChanged = false;
     if (typeof partial.arenaRoom === 'string') {
-      this.duelConfig.arenaRoom = partial.arenaRoom.trim();
+      const nextRoom = partial.arenaRoom.trim();
+      if (this.duelConfig.arenaRoom !== nextRoom) {
+        this.duelConfig.arenaRoom = nextRoom;
+        changed = true;
+      }
     }
     if (typeof partial.autoListMs === 'number' && Number.isFinite(partial.autoListMs)) {
-      this.duelConfig.autoListMs = Math.max(1500, Math.min(300_000, partial.autoListMs));
+      const nextMs = Math.max(1500, Math.min(300_000, partial.autoListMs));
+      if (this.duelConfig.autoListMs !== nextMs) {
+        this.duelConfig.autoListMs = nextMs;
+        changed = true;
+        autoListChanged = true;
+      }
     }
     if (typeof partial.autoListEnabled === 'boolean') {
-      this.duelConfig.autoListEnabled = partial.autoListEnabled;
+      if (this.duelConfig.autoListEnabled !== partial.autoListEnabled) {
+        this.duelConfig.autoListEnabled = partial.autoListEnabled;
+        changed = true;
+        autoListChanged = true;
+      }
     }
+    let timerKickChanged = false;
     if (typeof partial.timerKickAllMs === 'number' && Number.isFinite(partial.timerKickAllMs)) {
-      this.duelConfig.timerKickAllMs = Math.max(0, Math.min(60_000, partial.timerKickAllMs));
+      const nextTimer = Math.max(0, Math.min(60_000, partial.timerKickAllMs));
+      if (this.duelConfig.timerKickAllMs !== nextTimer) {
+        this.duelConfig.timerKickAllMs = nextTimer;
+        changed = true;
+        timerKickChanged = true;
+      }
     }
     if (typeof partial.kickLimit === 'number' && Number.isFinite(partial.kickLimit)) {
-      this.duelConfig.kickLimit = Math.max(
-        1,
-        Math.min(KICK_RATE_LIMIT_MAX, Math.floor(partial.kickLimit))
-      );
+      const nextLimit = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, Math.floor(partial.kickLimit)));
+      if (this.duelConfig.kickLimit !== nextLimit) {
+        this.duelConfig.kickLimit = nextLimit;
+        changed = true;
+      }
     }
     if (typeof partial.delaySocketMs === 'number' && Number.isFinite(partial.delaySocketMs)) {
-      this.duelConfig.delaySocketMs = Math.max(0, Math.min(10_000, Math.round(partial.delaySocketMs * 1000) / 1000));
+      const nextDelay = Math.max(0, Math.min(10_000, Math.round(partial.delaySocketMs * 1000) / 1000));
+      if (this.duelConfig.delaySocketMs !== nextDelay) {
+        this.duelConfig.delaySocketMs = nextDelay;
+        changed = true;
+      }
     }
     if (typeof partial.delayTargetMs === 'number' && Number.isFinite(partial.delayTargetMs)) {
-      this.duelConfig.delayTargetMs = Math.max(0, Math.min(10_000, Math.round(partial.delayTargetMs * 1000) / 1000));
+      const nextDelay = Math.max(0, Math.min(10_000, Math.round(partial.delayTargetMs * 1000) / 1000));
+      if (this.duelConfig.delayTargetMs !== nextDelay) {
+        this.duelConfig.delayTargetMs = nextDelay;
+        changed = true;
+      }
     }
     if (typeof partial.loopCount === 'number' && Number.isFinite(partial.loopCount)) {
-      this.duelConfig.loopCount = Math.max(1, Math.min(1000, Math.floor(partial.loopCount)));
+      const nextLoops = Math.max(1, Math.min(1000, Math.floor(partial.loopCount)));
+      if (this.duelConfig.loopCount !== nextLoops) {
+        this.duelConfig.loopCount = nextLoops;
+        changed = true;
+      }
     }
     if (
       partial.targetOrder === 'ascending' ||
       partial.targetOrder === 'descending' ||
       partial.targetOrder === 'random'
     ) {
-      this.duelConfig.targetOrder = partial.targetOrder;
+      if (this.duelConfig.targetOrder !== partial.targetOrder) {
+        this.duelConfig.targetOrder = partial.targetOrder;
+        changed = true;
+      }
     }
     if (typeof partial.autoRejoin === 'boolean') {
-      this.duelConfig.autoRejoin = false;
+      if (this.duelConfig.autoRejoin !== false) {
+        this.duelConfig.autoRejoin = false;
+        changed = true;
+      }
       for (const b of this.bots.values()) {
         b.autoRejoin = false;
       }
     }
     if (Array.isArray(partial.targets)) {
-      this.duelConfig.targets = Array.from(
+      const nextTargets = Array.from(
         new Set(partial.targets.map((s) => s.trim()).filter(Boolean))
       ).slice(0, 10);
+      const sameTargets =
+        nextTargets.length === this.duelConfig.targets.length &&
+        nextTargets.every((t, idx) => t === this.duelConfig.targets[idx]);
+      if (!sameTargets) {
+        this.duelConfig.targets = nextTargets;
+        changed = true;
+      }
       const validLower = new Set(this.duelConfig.targets.map((t) => t.toLowerCase()));
       for (const key of Array.from(this.kickedTargets.keys())) {
         if (!validLower.has(key)) {
           this.kickedTargets.delete(key);
+          changed = true;
         }
       }
     }
     if (Array.isArray(partial.whitelist)) {
-      this.duelConfig.whitelist = Array.from(
+      const nextWhitelist = Array.from(
         new Set(partial.whitelist.map((s) => s.trim()).filter(Boolean))
       );
+      const sameWl =
+        nextWhitelist.length === this.duelConfig.whitelist.length &&
+        nextWhitelist.every((w, idx) => w === this.duelConfig.whitelist[idx]);
+      if (!sameWl) {
+        this.duelConfig.whitelist = nextWhitelist;
+        changed = true;
+      }
     }
 
-    this.syncAutoListTimer();
+    if (autoListChanged) {
+      this.syncAutoListTimer();
+    }
     if (
-      typeof partial.timerKickAllMs === 'number' &&
+      timerKickChanged &&
       this.kickCountdown.active &&
       !this.kickCountdown.kickTriggered
     ) {
       this.rescheduleCountdownTimers();
     }
-    this.scheduleBroadcast();
+    if (changed) {
+      this.scheduleBroadcast();
+    }
     return this.duelConfig;
   }
 
@@ -5022,9 +5164,16 @@ export class MigBotEngine {
 
     const token = ++this.countdownKickToken;
 
-    // Background-safe Worker timer wakes up ~16ms early, then precision loop fires on exact ms
-    if (waitMs > 18) {
-      const coarseDelay = Math.max(1, Math.floor(waitMs - 16));
+    const isNodeRuntime =
+      typeof process !== 'undefined' &&
+      typeof process.versions === 'object' &&
+      Boolean(process.versions?.node);
+    const coarseThreshold = isNodeRuntime ? 4 : 6;
+    const coarseLead = isNodeRuntime ? 2 : 3;
+
+    // Wake up just a couple milliseconds early, then precision-check without saturating CPU.
+    if (waitMs > coarseThreshold) {
+      const coarseDelay = Math.max(1, Math.floor(waitMs - coarseLead));
       this.countdownKickCleanup = scheduleBgSafeTimeout(() => {
         this.countdownKickCleanup = null;
         if (token !== this.countdownKickToken) return;
@@ -5039,6 +5188,7 @@ export class MigBotEngine {
     };
 
     if (typeof g.setImmediate === 'function') {
+      let hops = 0;
       const step = () => {
         if (
           token !== this.countdownKickToken ||
@@ -5051,8 +5201,18 @@ export class MigBotEngine {
         const curLeadMs = this.getSquadRttPreFireLeadMs();
         const curAnchorAtPerfMs = this.countdownEndsAtPerfMs - threshold;
         const curEarliestAtPerfMs = curAnchorAtPerfMs - curLeadMs;
-        if (getPerfNow() >= curEarliestAtPerfMs) {
+        const rem = curEarliestAtPerfMs - getPerfNow();
+        if (rem <= 0) {
           this.triggerCountdownKickAll(curAnchorAtPerfMs);
+          return;
+        }
+        hops += 1;
+        if (rem > coarseThreshold || hops >= 64) {
+          this.countdownKickCleanup = scheduleBgSafeTimeout(() => {
+            this.countdownKickCleanup = null;
+            if (token !== this.countdownKickToken) return;
+            this.scheduleCountdownKickCheck();
+          }, Math.max(1, Math.floor(rem - coarseLead)));
           return;
         }
         g.setImmediate!(step);
@@ -5063,6 +5223,7 @@ export class MigBotEngine {
 
     if (typeof g.MessageChannel === 'function') {
       const ch = new g.MessageChannel!();
+      let hops = 0;
       const closeChannel = () => {
         try {
           ch.port1.close();
@@ -5084,9 +5245,20 @@ export class MigBotEngine {
         const curLeadMs = this.getSquadRttPreFireLeadMs();
         const curAnchorAtPerfMs = this.countdownEndsAtPerfMs - threshold;
         const curEarliestAtPerfMs = curAnchorAtPerfMs - curLeadMs;
-        if (getPerfNow() >= curEarliestAtPerfMs) {
+        const rem = curEarliestAtPerfMs - getPerfNow();
+        if (rem <= 0) {
           closeChannel();
           this.triggerCountdownKickAll(curAnchorAtPerfMs);
+          return;
+        }
+        hops += 1;
+        if (rem > coarseThreshold || hops >= 128) {
+          closeChannel();
+          this.countdownKickCleanup = scheduleBgSafeTimeout(() => {
+            this.countdownKickCleanup = null;
+            if (token !== this.countdownKickToken) return;
+            this.scheduleCountdownKickCheck();
+          }, Math.max(1, Math.floor(rem - coarseLead)));
           return;
         }
         ch.port2.postMessage(null);

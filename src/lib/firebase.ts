@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -64,7 +64,11 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+let connectionTested = false;
+
 async function testConnection(): Promise<void> {
+  if (connectionTested) return;
+  connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -75,5 +79,13 @@ async function testConnection(): Promise<void> {
 }
 
 if (typeof window !== 'undefined') {
-  void testConnection();
+  onAuthStateChanged(auth, (user) => {
+    if (
+      user &&
+      user.emailVerified &&
+      user.email?.toLowerCase() === FIREBASE_ADMIN_EMAIL.toLowerCase()
+    ) {
+      void testConnection();
+    }
+  });
 }

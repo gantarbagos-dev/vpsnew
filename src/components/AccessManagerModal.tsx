@@ -373,26 +373,35 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
       <div
         className={`flex max-h-[92vh] w-full max-w-lg flex-col rounded-2xl border shadow-2xl overflow-hidden ${theme.cardBg} ${theme.cardBorder}`}
       >
-        <div className={`flex shrink-0 items-center justify-between border-b px-5 py-4 ${theme.cardBorder}`}>
-          <div className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-[#D6F943]" />
-            <h2 className="text-sm font-extrabold tracking-wider uppercase">
+        <div className={`flex shrink-0 items-center justify-between border-b px-4 sm:px-5 py-3.5 sm:py-4 ${theme.cardBorder}`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <Shield className={`h-4 w-4 shrink-0 ${theme.isDark ? 'text-[#D6F943]' : 'text-emerald-700'}`} />
+            <h2 className="truncate text-xs sm:text-sm font-extrabold tracking-wider uppercase">
               Kelola Lock Akses &amp; Perangkat (gan)
             </h2>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => void loadAllData()}
               disabled={loading}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              aria-label="Muat ulang daftar izin"
+              className={`rounded-lg p-1.5 ${
+                theme.isDark
+                  ? 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+              }`}
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              className={`rounded-lg p-1.5 ${
+                theme.isDark
+                  ? 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+              }`}
               aria-label="Tutup kontrol akses"
             >
               <X className="h-5 w-5" />
@@ -402,16 +411,40 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
           {/* Direct Server Lock Admin Banner (No Google / AI Studio Login Required) */}
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/25 p-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+          <div
+            className={`rounded-xl border p-3 space-y-2 ${
+              theme.isDark
+                ? 'border-emerald-500/35 bg-emerald-950/25'
+                : 'border-emerald-300 bg-emerald-50'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className={`flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider ${
+                  theme.isDark ? 'text-emerald-300' : 'text-emerald-800'
+                }`}
+              >
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    theme.isDark ? 'text-emerald-400' : 'text-emerald-600'
+                  }`}
+                />
                 <span>Lock Server Aktif (Admin @{OWNER_MIG_USER})</span>
               </div>
-              <span className="text-[10px] font-mono text-emerald-300/80">Langsung via VPS</span>
+              <span
+                className={`text-[10px] font-mono ${
+                  theme.isDark ? 'text-emerald-300/80' : 'text-emerald-700'
+                }`}
+              >
+                Langsung via VPS
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/20 pt-2">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 border-t pt-2 ${
+                theme.isDark ? 'border-emerald-500/20' : 'border-emerald-200'
+              }`}
+            >
               <button
                 type="button"
                 disabled={anyUserActionBusy}
@@ -443,21 +476,21 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('users')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[11px] font-extrabold uppercase tracking-wider transition-all ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-all ${
                 activeTab === 'users' ? theme.limeBtn : theme.tabInactive
               }`}
             >
-              <Users className="h-3.5 w-3.5" />
+              <Users className="h-3.5 w-3.5 shrink-0" />
               <span>USERNAME LOCK ({effectiveUsernames.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('devices')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[11px] font-extrabold uppercase tracking-wider transition-all ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-all ${
                 activeTab === 'devices' ? theme.limeBtn : theme.tabInactive
               }`}
             >
-              <Smartphone className="h-3.5 w-3.5" />
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
               <span>
                 DEVICE LOCK ({devices.length}
                 {pendingDevicesCount > 0 ? ` · ${pendingDevicesCount} BARU` : ''})
@@ -499,7 +532,7 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                   {busyKey === 'apply-default-list' ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
-                    <RefreshCw className="h-3 w-3 text-[#D6F943]" />
+                    <RefreshCw className={`h-3 w-3 ${theme.isDark ? 'text-[#D6F943]' : 'text-emerald-600'}`} />
                   )}
                   <span>Sync Default (7)</span>
                 </button>
@@ -507,7 +540,7 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
 
               <div className="max-h-[45vh] overflow-y-auto space-y-2 pr-0.5">
                 {loading ? (
-                  <div className="flex items-center justify-center py-8 text-xs text-slate-400 gap-2">
+                  <div className={`flex items-center justify-center py-8 text-xs gap-2 ${theme.textMuted}`}>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span>Memuat daftar izin...</span>
                   </div>
@@ -518,26 +551,42 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                     return (
                       <div
                         key={row.username}
-                        className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 ${theme.inputBg} ${theme.cardBorder}`}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 ${theme.inputBg} ${theme.cardBorder}`}
                       >
                         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                           <span className="truncate font-mono text-sm font-bold">{row.username}</span>
                           {isOwnerRow && (
-                            <span className="rounded-md bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-sky-300 shrink-0">
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
+                                theme.isDark
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
                               ADMIN
                             </span>
                           )}
                           <span
                             className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
                               row.enabled
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-rose-500/20 text-rose-300'
+                                ? theme.isDark
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-emerald-100 text-emerald-800'
+                                : theme.isDark
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-rose-100 text-rose-800'
                             }`}
                           >
                             {row.enabled ? 'AKTIF' : 'BLOKIR'}
                           </span>
                           {bypass && (
-                            <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300 shrink-0">
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0 ${
+                                theme.isDark
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
                               BEBAS HP
                             </span>
                           )}
@@ -573,9 +622,10 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                                 type="button"
                                 disabled={anyUserActionBusy}
                                 onClick={() => void handleRemoveUser(row.username)}
+                                aria-label={`Hapus ${row.username}`}
                                 className={`inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-45 ${theme.darkBtn}`}
                               >
-                                <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
                               </button>
                             </>
                           )}
@@ -649,11 +699,21 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                               <span className="font-mono text-xs font-bold break-all">
                                 {dev.deviceId}
                               </span>
-                              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-sky-300">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                  theme.isDark ? 'bg-sky-500/20 text-sky-300' : 'bg-sky-100 text-sky-800'
+                                }`}
+                              >
                                 {dev.platform === 'android-apk' ? 'APK' : 'WEB'}
                               </span>
                               {isSelf && (
-                                <span className="rounded bg-[#D6F943]/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#D6F943]">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                    theme.isDark
+                                      ? 'bg-[#D6F943]/20 text-[#D6F943]'
+                                      : 'bg-lime-200 text-lime-900'
+                                  }`}
+                                >
                                   INI HP ANDA
                                 </span>
                               )}
@@ -662,7 +722,7 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                               {dev.label} · Minta akses:{' '}
                               <strong className="font-mono">@{dev.requestedUsername}</strong>
                               {dev.boundUsername && !effectiveUsernames.includes(dev.boundUsername) && (
-                                <span className="ml-1.5 text-rose-400 font-semibold">
+                                <span className={`ml-1.5 font-semibold ${theme.isDark ? 'text-rose-400' : 'text-rose-600'}`}>
                                   (user @{dev.boundUsername} terhapus)
                                 </span>
                               )}
@@ -672,10 +732,16 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                           <span
                             className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
                               dev.status === 'approved'
-                                ? 'bg-emerald-500/20 text-emerald-300'
+                                ? theme.isDark
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-emerald-100 text-emerald-800'
                                 : dev.status === 'blocked'
-                                  ? 'bg-rose-500/20 text-rose-300'
-                                  : 'bg-amber-500/20 text-amber-300'
+                                  ? theme.isDark
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : 'bg-rose-100 text-rose-800'
+                                  : theme.isDark
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-amber-100 text-amber-800'
                             }`}
                           >
                             {dev.status === 'approved'

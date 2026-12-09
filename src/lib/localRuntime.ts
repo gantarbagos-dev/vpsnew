@@ -6,12 +6,15 @@ import {
 import type {
   AllowedAuthUser,
   AuthStatusResponse,
+  DeviceLockStatus,
   DuelKickSettings,
   EngineSnapshot,
+  ManagedDeviceLockRow,
   ManagedUserAccessRow,
 } from '../types';
 import {
   enforcePostLoginDeviceLock,
+  fetchCloudLockDevice,
   fetchGlobalLockConfig,
   verifyPreLoginLocks,
 } from './lockService';
@@ -28,8 +31,10 @@ const DEFAULT_ALLOWED_AUTH_USERS: readonly string[] = [
 ];
 const OWNER_AUTH_USER = 'gan';
 const USERNAME_PATTERN = /^[a-z0-9._-]{2,32}$/;
+const DEVICE_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
 const LOGIN_REJECT_MESSAGE = 'Akses login ditolak, silahkan hubungi gantar';
 const ALLOWLIST_STORAGE_KEY = 'migsock_local_allowlist_v1';
+const DEVICES_STORAGE_KEY = 'migsock_local_devices_v1';
 const SESSIONS_STORAGE_KEY = 'migsock_local_sessions_v1';
 const AUTH_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
@@ -190,17 +195,23 @@ function randomToken(): string {
 interface PersistedAllowlistStore {
   users: string[];
   blocked: string[];
+  bypassDevice?: string[];
+  deviceLockEnabled?: boolean;
 }
 
 class LocalAuthManager {
   private allowedUsers: string[] = [...DEFAULT_ALLOWED_AUTH_USERS];
   private blockedUsers = new Set<string>();
-  private sessions = new Map<string, { user: AllowedAuthUser; expiresAt: number }>();
+  private bypassDeviceUsers = new Set<string>();
+  private deviceLockEnabled = true;
+  private devices = new Map<string, ManagedDeviceLockRow>();
+  private sessions = new Map<string, { user: AllowedAuthUser; expiresAt: number; deviceId?: string }>();
   private fails = 0;
   private blockedUntil = 0;
 
   constructor() {
     this.loadAllowlist();
+    this.loadDevices();
     this.loadSessions();
   }
 
@@ -219,10 +230,14 @@ class LocalAuthManager {
           typeof (item as { user?: unknown }).user === 'string' &&
           typeof (item as { expiresAt?: unknown }).expiresAt === 'number'
         ) {
-          const entry = item as { token: string; user: string; expiresAt: number };
+          const entry = item as { token: string; user: string; expiresAt: number; deviceId?: unknown };
           const normUser = entry.user.trim().toLowerCase();
+          const devId =
+            typeof entry.deviceId === 'string' && DEVICE_ID_PATTERN.test(entry.deviceId.trim().toLowerCase())
+              ? entry.deviceId.trim().toLowerCase()
+              : undefined;
           if (entry.token.length >= 16 && USERNAME_PATTERN.test(normUser) && entry.expiresAt > now) {
-            this.sessions.set(entry.token, { user: normUser, expiresAt: entry.expiresAt });
+            this.sessions.set(entry.token, { user: normUser, expiresAt: entry.expiresAt, deviceId: devId });
           }
         }
       }
@@ -234,10 +249,15 @@ class LocalAuthManager {
   private saveSessions(): void {
     try {
       const now = Date.now();
-      const rows: Array<{ token: string; user: AllowedAuthUser; expiresAt: number }> = [];
+      const rows: Array<{ token: string; user: AllowedAuthUser; expiresAt: number; deviceId?: string }> = [];
       for (const [token, s] of this.sessions.entries()) {
         if (s.expiresAt > now) {
-          rows.push({ token, user: s.user, expiresAt: s.expiresAt });
+          rows.push({
+            token,
+            user: s.user,
+            expiresAt: s.expiresAt,
+            ...(s.deviceId ? { deviceId: s.deviceId } : {}),
+          });
         }
       }
       if (rows.length > 0) {
@@ -282,9 +302,24 @@ class LocalAuthManager {
           }
         }
       }
+      if (Array.isArray(parsed.bypassDevice)) {
+        for (const u of parsed.bypassDevice) {
+          if (typeof u === 'string') {
+            const norm = u.trim().toLowerCase();
+            if (this.allowedUsers.includes(norm)) {
+              this.bypassDeviceUsers.add(norm);
+            }
+          }
+        }
+      }
+      if (typeof parsed.deviceLockEnabled === 'boolean') {
+        this.deviceLockEnabled = parsed.deviceLockEnabled;
+      }
     } catch {
       this.allowedUsers = [...DEFAULT_ALLOWED_AUTH_USERS];
       this.blockedUsers.clear();
+      this.bypassDeviceUsers.clear();
+      this.deviceLockEnabled = true;
     }
   }
 
@@ -293,11 +328,84 @@ class LocalAuthManager {
       const payload: PersistedAllowlistStore = {
         users: [...this.allowedUsers],
         blocked: Array.from(this.blockedUsers),
+        bypassDevice: Array.from(this.bypassDeviceUsers),
+        deviceLockEnabled: this.deviceLockEnabled,
       };
       window.localStorage.setItem(ALLOWLIST_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // ignore storage errors
     }
+  }
+
+  private loadDevices(): void {
+    try {
+      const raw = window.localStorage.getItem(DEVICES_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Partial<ManagedDeviceLockRow>;
+        const devId = typeof rec.deviceId === 'string' ? rec.deviceId.trim().toLowerCase() : '';
+        if (!DEVICE_ID_PATTERN.test(devId)) continue;
+        this.devices.set(devId, {
+          deviceId: devId,
+          label: typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim().slice(0, 120) : 'Device',
+          platform: rec.platform === 'android-apk' ? 'android-apk' : 'web',
+          requestedUsername:
+            typeof rec.requestedUsername === 'string' ? rec.requestedUsername.trim().toLowerCase() : OWNER_AUTH_USER,
+          boundUsername:
+            typeof rec.boundUsername === 'string' ? rec.boundUsername.trim().toLowerCase() : '',
+          status:
+            rec.status === 'approved' || rec.status === 'blocked' || rec.status === 'pending'
+              ? rec.status
+              : 'pending',
+          updatedAtMs: typeof rec.updatedAtMs === 'number' ? rec.updatedAtMs : Date.now(),
+        });
+      }
+    } catch {
+      this.devices.clear();
+    }
+  }
+
+  private saveDevices(): void {
+    try {
+      const rows = Array.from(this.devices.values());
+      if (rows.length > 0) {
+        window.localStorage.setItem(DEVICES_STORAGE_KEY, JSON.stringify(rows));
+      } else {
+        window.localStorage.removeItem(DEVICES_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private revokeUserSessions(username: string): void {
+    const clean = username.trim().toLowerCase();
+    let changed = false;
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.user === clean) {
+        this.sessions.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) this.saveSessions();
+  }
+
+  private revokeDeviceSessions(deviceId: string, exceptBoundUsername?: string): void {
+    const cleanDev = deviceId.trim().toLowerCase();
+    let changed = false;
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.user === OWNER_AUTH_USER) continue;
+      if (s.deviceId && s.deviceId === cleanDev) {
+        if (!exceptBoundUsername || s.user !== exceptBoundUsername) {
+          this.sessions.delete(k);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.saveSessions();
   }
 
   private verifyMig33Login(username: string, password: string): Promise<boolean> {
@@ -368,7 +476,7 @@ class LocalAuthManager {
     });
   }
 
-  public verifyToken(token: string | null | undefined): { user: AllowedAuthUser; expiresAt: number } | null {
+  public verifyToken(token: string | null | undefined): { user: AllowedAuthUser; expiresAt: number; deviceId?: string } | null {
     if (!token) return null;
     const s = this.sessions.get(token);
     if (!s) return null;
@@ -380,7 +488,7 @@ class LocalAuthManager {
     return s;
   }
 
-  public async getStatusAsync(token: string | null): Promise<AuthStatusResponse> {
+  public async getStatusAsync(token: string | null, deviceIdQuery?: string | null): Promise<AuthStatusResponse> {
     let session = this.verifyToken(token);
     const cloud = await fetchGlobalLockConfig(true);
     const effectiveUsers = cloud.initialized ? cloud.allowedUsers : [...this.allowedUsers];
@@ -389,30 +497,74 @@ class LocalAuthManager {
       this.saveAllowlist();
     }
 
+    const identity = getClientDeviceIdentity();
+    const checkDevId =
+      typeof deviceIdQuery === 'string' && DEVICE_ID_PATTERN.test(deviceIdQuery.trim().toLowerCase())
+        ? deviceIdQuery.trim().toLowerCase()
+        : session?.deviceId || identity.deviceId;
+
+    let devStatus: DeviceLockStatus | 'unregistered' = 'unregistered';
+    let devBoundUsername = '';
+    if (checkDevId && DEVICE_ID_PATTERN.test(checkDevId)) {
+      if (cloud.initialized) {
+        const cloudDev = await fetchCloudLockDevice(checkDevId);
+        if (cloudDev) {
+          devStatus = cloudDev.status;
+          devBoundUsername = cloudDev.boundUsername;
+        }
+      } else {
+        const localDev = this.devices.get(checkDevId);
+        if (localDev) {
+          devStatus = localDev.status;
+          devBoundUsername = localDev.boundUsername;
+        }
+      }
+    }
+
     let lockReason: string | null = null;
     if (session && token) {
       if (cloud.initialized) {
-        const identity = getClientDeviceIdentity();
-        const lockCheck = await verifyPreLoginLocks(session.user, identity);
+        const lockCheck = await verifyPreLoginLocks(session.user, {
+          ...identity,
+          deviceId: checkDevId,
+        });
         if (!lockCheck.allowed) {
           lockReason = lockCheck.reason || LOGIN_REJECT_MESSAGE;
           this.sessions.delete(token);
           this.saveSessions();
           session = null;
         }
-      } else if (
-        session.user !== OWNER_AUTH_USER &&
-        (!this.allowedUsers.includes(session.user) || this.blockedUsers.has(session.user))
-      ) {
-        lockReason = `Username "${session.user}" dikunci atau tidak diizinkan oleh owner (gan).`;
-        this.sessions.delete(token);
-        this.saveSessions();
-        session = null;
+      } else if (session.user !== OWNER_AUTH_USER) {
+        if (!this.allowedUsers.includes(session.user) || this.blockedUsers.has(session.user)) {
+          lockReason = `Username "${session.user}" dikunci atau tidak diizinkan oleh owner (gan).`;
+          this.sessions.delete(token);
+          this.saveSessions();
+          session = null;
+        } else if (this.deviceLockEnabled && !this.bypassDeviceUsers.has(session.user)) {
+          const checkDev = checkDevId ? this.devices.get(checkDevId) : undefined;
+          if (!checkDev || checkDev.status !== 'approved') {
+            lockReason =
+              checkDev?.status === 'blocked'
+                ? `Perangkat "${checkDevId}" diblokir oleh owner (gan).`
+                : `Perangkat "${checkDevId}" masih menunggu persetujuan owner (gan).`;
+            this.sessions.delete(token);
+            this.saveSessions();
+            session = null;
+          } else if (checkDev.boundUsername && checkDev.boundUsername !== session.user) {
+            lockReason = `Perangkat "${checkDevId}" dikunci khusus untuk username "${checkDev.boundUsername}".`;
+            this.sessions.delete(token);
+            this.saveSessions();
+            session = null;
+          }
+        }
       }
 
       if (session) {
-        session.expiresAt = Date.now() + AUTH_SESSION_TTL_MS;
-        this.saveSessions();
+        const nowMs = Date.now();
+        if (session.expiresAt - nowMs < AUTH_SESSION_TTL_MS - 300_000) {
+          session.expiresAt = nowMs + AUTH_SESSION_TTL_MS;
+          this.saveSessions();
+        }
       }
     }
 
@@ -422,8 +574,10 @@ class LocalAuthManager {
       user: session ? session.user : null,
       isOwner: session?.user === OWNER_AUTH_USER,
       allowedUsers: effectiveUsers,
-      deviceLockEnabled: cloud.deviceLockEnabled,
+      deviceLockEnabled: cloud.initialized ? cloud.deviceLockEnabled : this.deviceLockEnabled,
       cloudLockInitialized: cloud.initialized,
+      deviceStatus: devStatus,
+      deviceBoundUsername: devBoundUsername,
       lockReason,
     };
   }
@@ -436,6 +590,7 @@ class LocalAuthManager {
       user: session ? session.user : null,
       isOwner: session?.user === OWNER_AUTH_USER,
       allowedUsers: [...this.allowedUsers],
+      deviceLockEnabled: this.deviceLockEnabled,
     };
   }
 
@@ -473,15 +628,42 @@ class LocalAuthManager {
       throw new Error(preCheck.reason || LOGIN_REJECT_MESSAGE);
     }
 
+    const isOwnerLogin = username === OWNER_AUTH_USER;
     if (!preCheck.cloudInitialized) {
       if (
-        !this.allowedUsers.includes(username) ||
-        this.blockedUsers.has(username) ||
+        (!isOwnerLogin && (!this.allowedUsers.includes(username) || this.blockedUsers.has(username))) ||
         passwordRaw.length === 0
       ) {
         this.fails += 1;
         if (this.fails >= 5) this.blockedUntil = Date.now() + 60_000;
-        throw new Error(LOGIN_REJECT_MESSAGE);
+        throw new Error(
+          !isOwnerLogin && passwordRaw.length > 0
+            ? `Username "${username}" dikunci atau tidak diizinkan oleh owner (gan).`
+            : LOGIN_REJECT_MESSAGE
+        );
+      }
+
+      if (!isOwnerLogin && this.deviceLockEnabled && !this.bypassDeviceUsers.has(username)) {
+        if (!DEVICE_ID_PATTERN.test(identity.deviceId)) {
+          this.fails += 1;
+          throw new Error('ID Perangkat tidak valid atau tidak terbaca.');
+        }
+        const existingDev = this.devices.get(identity.deviceId);
+        if (existingDev) {
+          if (existingDev.status === 'blocked') {
+            this.fails += 1;
+            throw new Error(`Perangkat "${identity.deviceId}" diblokir oleh owner (gan).`);
+          }
+          if (existingDev.status === 'pending') {
+            throw new Error(`Perangkat "${identity.deviceId}" masih menunggu persetujuan owner (gan).`);
+          }
+          if (existingDev.boundUsername && existingDev.boundUsername !== username) {
+            this.fails += 1;
+            throw new Error(
+              `Perangkat "${identity.deviceId}" dikunci khusus untuk username "${existingDev.boundUsername}".`
+            );
+          }
+        }
       }
     } else if (passwordRaw.length === 0) {
       this.fails += 1;
@@ -501,15 +683,64 @@ class LocalAuthManager {
       throw new Error(postCheck.reason || LOGIN_REJECT_MESSAGE);
     }
 
+    if (!preCheck.cloudInitialized && DEVICE_ID_PATTERN.test(identity.deviceId)) {
+      if (isOwnerLogin) {
+        const existingOwnerDev = this.devices.get(identity.deviceId);
+        if (!existingOwnerDev || existingOwnerDev.status !== 'approved') {
+          this.devices.set(identity.deviceId, {
+            deviceId: identity.deviceId,
+            label: identity.label,
+            platform: identity.platform,
+            requestedUsername: OWNER_AUTH_USER,
+            boundUsername: existingOwnerDev?.boundUsername || OWNER_AUTH_USER,
+            status: 'approved',
+            updatedAtMs: Date.now(),
+          });
+          this.saveDevices();
+        }
+      } else if (this.deviceLockEnabled && !this.bypassDeviceUsers.has(username)) {
+        let devDoc = this.devices.get(identity.deviceId);
+        if (!devDoc) {
+          devDoc = {
+            deviceId: identity.deviceId,
+            label: identity.label,
+            platform: identity.platform,
+            requestedUsername: username,
+            boundUsername: '',
+            status: 'pending',
+            updatedAtMs: Date.now(),
+          };
+          this.devices.set(identity.deviceId, devDoc);
+          this.saveDevices();
+          throw new Error(
+            `Perangkat baru menunggu persetujuan owner (gan). Minta gan menyetujui ID ini di menu LOCK: ${identity.deviceId}`
+          );
+        }
+        if (devDoc.status !== 'approved') {
+          throw new Error(
+            devDoc.status === 'blocked'
+              ? `Perangkat "${identity.deviceId}" telah diblokir oleh owner (gan).`
+              : `Perangkat "${identity.deviceId}" masih menunggu persetujuan owner (gan).`
+          );
+        }
+        if (devDoc.boundUsername && devDoc.boundUsername !== username) {
+          throw new Error(
+            `Perangkat "${identity.deviceId}" dikunci khusus untuk username "${devDoc.boundUsername}".`
+          );
+        }
+      }
+    }
+
     this.fails = 0;
     this.blockedUntil = 0;
     const token = randomToken();
     this.sessions.set(token, {
       user: username,
       expiresAt: Date.now() + AUTH_SESSION_TTL_MS,
+      ...(DEVICE_ID_PATTERN.test(identity.deviceId) ? { deviceId: identity.deviceId } : {}),
     });
     this.saveSessions();
-    return { ok: true, token, user: username, isOwner: username === OWNER_AUTH_USER };
+    return { ok: true, token, user: username, isOwner: isOwnerLogin };
   }
 
   public logout(token: string | null): void {
@@ -517,6 +748,16 @@ class LocalAuthManager {
       this.sessions.delete(token);
       this.saveSessions();
     }
+  }
+
+  public getDeviceLockEnabled(): boolean {
+    return this.deviceLockEnabled;
+  }
+
+  public setDeviceLockEnabled(enabled: boolean): boolean {
+    this.deviceLockEnabled = enabled;
+    this.saveAllowlist();
+    return this.deviceLockEnabled;
   }
 
   public listManagedUsers(): ManagedUserAccessRow[] {
@@ -530,9 +771,118 @@ class LocalAuthManager {
         username,
         isOwner: username === OWNER_AUTH_USER,
         enabled: username === OWNER_AUTH_USER ? true : !this.blockedUsers.has(username),
+        bypassDeviceLock: this.bypassDeviceUsers.has(username),
         activeSessions,
       };
     });
+  }
+
+  public listManagedDevices(): ManagedDeviceLockRow[] {
+    const rank: Record<DeviceLockStatus, number> = { pending: 0, approved: 1, blocked: 2 };
+    return Array.from(this.devices.values()).sort(
+      (a, b) => rank[a.status] - rank[b.status] || b.updatedAtMs - a.updatedAtMs
+    );
+  }
+
+  public approveOrAddDevice(params: {
+    deviceId?: unknown;
+    label?: unknown;
+    platform?: unknown;
+    boundUsername?: unknown;
+  }): ManagedDeviceLockRow[] {
+    if (typeof params.deviceId !== 'string') {
+      throw new Error('ID Perangkat wajib diisi.');
+    }
+    const devId = params.deviceId.trim().toLowerCase();
+    if (!DEVICE_ID_PATTERN.test(devId)) {
+      throw new Error('Format Device ID tidak valid (8-64 karakter huruf kecil, angka, _ atau -).');
+    }
+    const bound =
+      typeof params.boundUsername === 'string' ? params.boundUsername.trim().toLowerCase() : '';
+    if (bound && !USERNAME_PATTERN.test(bound)) {
+      throw new Error('Format username tujuan lock tidak valid.');
+    }
+    const existing = this.devices.get(devId);
+    const label =
+      typeof params.label === 'string' && params.label.trim()
+        ? params.label.trim().slice(0, 120)
+        : existing?.label || (devId.startsWith('apk-') ? 'Android APK' : 'Web Device');
+    const platform: 'android-apk' | 'web' =
+      params.platform === 'android-apk'
+        ? 'android-apk'
+        : params.platform === 'web'
+          ? 'web'
+          : existing?.platform || (devId.startsWith('apk-') ? 'android-apk' : 'web');
+
+    this.devices.set(devId, {
+      deviceId: devId,
+      label,
+      platform,
+      requestedUsername: existing?.requestedUsername || bound || OWNER_AUTH_USER,
+      boundUsername: bound,
+      status: 'approved',
+      updatedAtMs: Date.now(),
+    });
+    this.saveDevices();
+    if (bound) {
+      this.revokeDeviceSessions(devId, bound);
+    }
+    return this.listManagedDevices();
+  }
+
+  public updateDeviceStatus(params: {
+    deviceId?: unknown;
+    status?: unknown;
+    boundUsername?: unknown;
+  }): ManagedDeviceLockRow[] {
+    if (typeof params.deviceId !== 'string') {
+      throw new Error('ID Perangkat tidak valid.');
+    }
+    const devId = params.deviceId.trim().toLowerCase();
+    const existing = this.devices.get(devId);
+    if (!existing) {
+      throw new Error('Perangkat tidak ditemukan.');
+    }
+    const nextStatus: DeviceLockStatus =
+      params.status === 'approved' || params.status === 'blocked' || params.status === 'pending'
+        ? params.status
+        : existing.status;
+    const bound =
+      typeof params.boundUsername === 'string'
+        ? params.boundUsername.trim().toLowerCase()
+        : existing.boundUsername;
+    if (bound && !USERNAME_PATTERN.test(bound)) {
+      throw new Error('Format username tujuan lock tidak valid.');
+    }
+
+    this.devices.set(devId, {
+      ...existing,
+      status: nextStatus,
+      boundUsername: bound,
+      updatedAtMs: Date.now(),
+    });
+    this.saveDevices();
+
+    if (nextStatus !== 'approved') {
+      this.revokeDeviceSessions(devId);
+    } else if (bound) {
+      this.revokeDeviceSessions(devId, bound);
+    }
+    return this.listManagedDevices();
+  }
+
+  public deleteDevice(deviceIdRaw: unknown): ManagedDeviceLockRow[] {
+    if (typeof deviceIdRaw !== 'string') {
+      throw new Error('ID Perangkat tidak valid.');
+    }
+    const devId = deviceIdRaw.trim().toLowerCase();
+    if (!this.devices.has(devId)) {
+      throw new Error('Perangkat tidak ditemukan.');
+    }
+    this.devices.delete(devId);
+    this.saveDevices();
+    this.revokeDeviceSessions(devId);
+    return this.listManagedDevices();
   }
 
   public addManagedUser(usernameRaw: unknown): ManagedUserAccessRow[] {
@@ -557,35 +907,48 @@ class LocalAuthManager {
     if (!this.allowedUsers.includes(uname)) throw new Error('Username tidak ditemukan di daftar lock.');
     this.allowedUsers = this.allowedUsers.filter((u) => u !== uname);
     this.blockedUsers.delete(uname);
-    let revoked = false;
-    for (const [k, s] of this.sessions.entries()) {
-      if (s.user === uname) {
-        this.sessions.delete(k);
-        revoked = true;
+    this.bypassDeviceUsers.delete(uname);
+    this.revokeUserSessions(uname);
+
+    let devChanged = false;
+    for (const [devId, dev] of this.devices.entries()) {
+      if (dev.boundUsername === uname || (!dev.boundUsername && dev.requestedUsername === uname)) {
+        this.devices.delete(devId);
+        this.revokeDeviceSessions(devId);
+        devChanged = true;
       }
     }
-    if (revoked) this.saveSessions();
+    if (devChanged) this.saveDevices();
+
     this.saveAllowlist();
     return this.listManagedUsers();
   }
 
-  public updateManagedUser(usernameRaw: unknown, enabledRaw: unknown): ManagedUserAccessRow[] {
-    if (typeof usernameRaw !== 'string') throw new Error('Username tidak valid.');
-    const uname = usernameRaw.trim().toLowerCase();
+  public updateManagedUser(params: {
+    username?: unknown;
+    enabled?: unknown;
+    bypassDeviceLock?: unknown;
+  }): ManagedUserAccessRow[] {
+    if (typeof params.username !== 'string') throw new Error('Username tidak valid.');
+    const uname = params.username.trim().toLowerCase();
     if (!this.allowedUsers.includes(uname)) throw new Error('Username tidak termasuk daftar yang diizinkan.');
-    if (uname === OWNER_AUTH_USER) throw new Error('Akun owner (gan) tidak dapat diblokir.');
-    if (enabledRaw === true) {
-      this.blockedUsers.delete(uname);
-    } else {
-      this.blockedUsers.add(uname);
-      let revoked = false;
-      for (const [k, s] of this.sessions.entries()) {
-        if (s.user === uname) {
-          this.sessions.delete(k);
-          revoked = true;
-        }
+    if (typeof params.enabled === 'boolean') {
+      if (uname === OWNER_AUTH_USER && !params.enabled) {
+        throw new Error('Akun owner (gan) tidak dapat diblokir.');
       }
-      if (revoked) this.saveSessions();
+      if (params.enabled) {
+        this.blockedUsers.delete(uname);
+      } else {
+        this.blockedUsers.add(uname);
+        this.revokeUserSessions(uname);
+      }
+    }
+    if (typeof params.bypassDeviceLock === 'boolean') {
+      if (params.bypassDeviceLock) {
+        this.bypassDeviceUsers.add(uname);
+      } else {
+        this.bypassDeviceUsers.delete(uname);
+      }
     }
     this.saveAllowlist();
     return this.listManagedUsers();
@@ -609,19 +972,13 @@ class LocalAuthManager {
     }
 
     const nextSet = new Set(cleanUsers);
-    let revoked = false;
     for (const prevUser of this.allowedUsers) {
       if (!nextSet.has(prevUser) && prevUser !== OWNER_AUTH_USER) {
         this.blockedUsers.delete(prevUser);
-        for (const [k, s] of this.sessions.entries()) {
-          if (s.user === prevUser) {
-            this.sessions.delete(k);
-            revoked = true;
-          }
-        }
+        this.bypassDeviceUsers.delete(prevUser);
+        this.revokeUserSessions(prevUser);
       }
     }
-    if (revoked) this.saveSessions();
 
     this.allowedUsers = cleanUsers;
     this.saveAllowlist();
@@ -657,13 +1014,16 @@ export async function localApiRequest<T = unknown>(
   const engine = getLocalEngine();
   const rec = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
 
-  if (url === '/api/health' && method === 'GET') {
+  const parsedUrl = new URL(url, 'http://localhost');
+  const pathname = parsedUrl.pathname;
+
+  if (pathname === '/api/health' && method === 'GET') {
     return { ok: true, mode: 'apk-localhost' } as T;
   }
-  if (url.startsWith('/api/auth/status') && method === 'GET') {
-    return (await auth.getStatusAsync(authToken)) as T;
+  if (pathname === '/api/auth/status' && method === 'GET') {
+    return (await auth.getStatusAsync(authToken, parsedUrl.searchParams.get('deviceId'))) as T;
   }
-  if (url === '/api/auth/login' && method === 'POST') {
+  if (pathname === '/api/auth/login' && method === 'POST') {
     return (await auth.login(rec.username, rec.password, {
       deviceId: typeof rec.deviceId === 'string' ? rec.deviceId : undefined,
       label: typeof rec.deviceLabel === 'string' ? rec.deviceLabel : undefined,
@@ -671,7 +1031,7 @@ export async function localApiRequest<T = unknown>(
         rec.platform === 'android-apk' || rec.platform === 'web' ? rec.platform : undefined,
     })) as T;
   }
-  if (url === '/api/auth/logout' && method === 'POST') {
+  if (pathname === '/api/auth/logout' && method === 'POST') {
     engine.disconnectAll();
     engine.logoutBank();
     auth.logout(authToken);
@@ -684,34 +1044,85 @@ export async function localApiRequest<T = unknown>(
     throw new Error(LOGIN_REJECT_MESSAGE);
   }
 
-  if (url === '/api/auth/users' && method === 'GET') {
+  if (pathname === '/api/auth/users' && method === 'GET') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat mengakses menu ini.');
     }
-    return { ok: true, users: auth.listManagedUsers() } as T;
+    return {
+      ok: true,
+      users: auth.listManagedUsers(),
+      devices: auth.listManagedDevices(),
+      deviceLockEnabled: auth.getDeviceLockEnabled(),
+    } as T;
   }
-  if (url === '/api/auth/users/add' && method === 'POST') {
+  if (pathname === '/api/auth/lock-settings' && method === 'POST') {
+    if (session.user !== OWNER_AUTH_USER) {
+      throw new Error('Hanya owner (gan) yang dapat mengubah pengaturan lock.');
+    }
+    const enabled = rec.deviceLockEnabled !== false;
+    return { ok: true, deviceLockEnabled: auth.setDeviceLockEnabled(enabled) } as T;
+  }
+  if (pathname === '/api/auth/devices/approve' && method === 'POST') {
+    if (session.user !== OWNER_AUTH_USER) {
+      throw new Error('Hanya owner (gan) yang dapat menyetujui perangkat.');
+    }
+    const devices = auth.approveOrAddDevice({
+      deviceId: rec.deviceId,
+      label: rec.label,
+      platform: rec.platform,
+      boundUsername: rec.boundUsername,
+    });
+    return { ok: true, devices } as T;
+  }
+  if (pathname === '/api/auth/devices/status' && method === 'POST') {
+    if (session.user !== OWNER_AUTH_USER) {
+      throw new Error('Hanya owner (gan) yang dapat mengubah status perangkat.');
+    }
+    const devices = auth.updateDeviceStatus({
+      deviceId: rec.deviceId,
+      status: rec.status,
+      boundUsername: rec.boundUsername,
+    });
+    return { ok: true, devices } as T;
+  }
+  if (pathname === '/api/auth/devices/delete' && method === 'POST') {
+    if (session.user !== OWNER_AUTH_USER) {
+      throw new Error('Hanya owner (gan) yang dapat menghapus perangkat.');
+    }
+    const devices = auth.deleteDevice(rec.deviceId);
+    return { ok: true, devices } as T;
+  }
+  if (pathname === '/api/auth/users/add' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya admin/owner (gan) yang dapat menambahkan username.');
     }
     const users = auth.addManagedUser(rec.username);
     return { ok: true, users, allowedUsers: users.map((u) => u.username) } as T;
   }
-  if (url === '/api/auth/users/remove' && method === 'POST') {
+  if (pathname === '/api/auth/users/remove' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya admin/owner (gan) yang dapat menghapus username.');
     }
     const users = auth.removeManagedUser(rec.username);
-    return { ok: true, users, allowedUsers: users.map((u) => u.username) } as T;
+    return {
+      ok: true,
+      users,
+      devices: auth.listManagedDevices(),
+      allowedUsers: users.map((u) => u.username),
+    } as T;
   }
-  if (url === '/api/auth/users/update' && method === 'POST') {
+  if (pathname === '/api/auth/users/update' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat mengubah akses.');
     }
-    const users = auth.updateManagedUser(rec.username, rec.enabled);
+    const users = auth.updateManagedUser({
+      username: rec.username,
+      enabled: rec.enabled,
+      bypassDeviceLock: rec.bypassDeviceLock,
+    });
     return { ok: true, users } as T;
   }
-  if (url === '/api/auth/users/sync' && method === 'POST') {
+  if (pathname === '/api/auth/users/sync' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat menyinkronkan akses.');
     }
