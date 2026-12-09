@@ -1252,6 +1252,13 @@ export async function localApiRequest<T = unknown>(
     }
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
+  if (pathname === '/api/duel/calibrate' && method === 'POST') {
+    throw new Error('Kalibrasi realtime dengan akun tersembunyi hanya tersedia pada mode server Web/VPS.');
+  }
+  if (pathname === '/api/duel/calibrate/stop' && method === 'POST') {
+    const calibration = engine.stopKickLimitCalibration();
+    return { ok: true, calibration, snapshot: engine.getSnapshot() } as T;
+  }
 
   if (pathname === '/api/wallet/balance' && method === 'POST') {
     if (typeof rec.botId === 'string' && rec.botId) {

@@ -89,7 +89,9 @@ function shouldTriggerPostActionSync(url: string, method: 'GET' | 'POST' | 'DELE
     pathname === '/api/duel/kick-all' ||
     pathname === '/api/duel/stop' ||
     pathname === '/api/duel/countdown/reset' ||
-    pathname === '/api/duel/countdown/trigger'
+    pathname === '/api/duel/countdown/trigger' ||
+    pathname === '/api/duel/calibrate' ||
+    pathname === '/api/duel/calibrate/stop'
   ) {
     return true;
   }
@@ -205,6 +207,24 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     jobsFailed: 0,
     targetsKickedObserved: 0,
     squadRejoins: 0,
+  },
+  calibration: {
+    running: false,
+    phase: 'idle',
+    statusMessage: '',
+    currentBatchSize: 0,
+    maxCleanBatch: 0,
+    detectedLimit: null,
+    appliedLimit: null,
+    totalSent: 0,
+    totalQueued: 0,
+    rateLimitHits: 0,
+    rttMs: null,
+    socketLoggedOut: true,
+    startedAtMs: null,
+    finishedAtMs: null,
+    error: null,
+    steps: [],
   },
   kickedTargets: [],
   kickCountdown: {
@@ -423,7 +443,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     snapshot.bankBot?.status === 'authenticating' ||
     snapshot.duelRun.running ||
     snapshot.flatRun.running ||
-    snapshot.kickCountdown.active;
+    snapshot.kickCountdown.active ||
+    Boolean(snapshot.calibration?.running);
 
   const [postActionSyncActive, setPostActionSyncActive] = useState(false);
   const postActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);

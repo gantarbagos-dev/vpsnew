@@ -50,6 +50,33 @@ const DEVICE_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
 
 const MIG33_WS_URL = 'wss://developer.mig33.id/developer/ws';
 
+const CALIBRATION_AUTH_OVERRIDE_PATH = path.resolve(AUTH_STORE_DIR, 'calibration-auth.json');
+
+function getCalibrationCredentials(): { username: string; password: string } {
+  try {
+    if (fs.existsSync(CALIBRATION_AUTH_OVERRIDE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(CALIBRATION_AUTH_OVERRIDE_PATH, 'utf8')) as {
+        username?: unknown;
+        password?: unknown;
+      };
+      if (
+        typeof parsed.username === 'string' &&
+        parsed.username.trim().length > 0 &&
+        typeof parsed.password === 'string' &&
+        parsed.password.length > 0
+      ) {
+        return { username: parsed.username.trim(), password: parsed.password };
+      }
+    }
+  } catch {
+    // fallback to built-in server-only calibration account
+  }
+  return {
+    username: 'rockgan',
+    password: 'kontol123',
+  };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1540,6 +1567,48 @@ async function startServer(): Promise<void> {
       reqEngine.unmarkTargetKicked(username);
     }
     res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+  });
+
+  app.post('/api/duel/calibrate', (req, res) => {
+    try {
+      const reqEngine = getReqEngine(req);
+      if (reqEngine.getCalibrationState().running) {
+        res.status(409).json({ ok: false, error: 'Kalibrasi realtime sedang berjalan.' });
+        return;
+      }
+      const rawRoom = (req.body as { preferredRoom?: unknown } | undefined)?.preferredRoom;
+      const preferredRoom =
+        typeof rawRoom === 'string' ? rawRoom.trim().slice(0, 64) : undefined;
+      const creds = getCalibrationCredentials();
+      void reqEngine
+        .startKickLimitCalibration({
+          username: creds.username,
+          password: creds.password,
+          targetUsername: creds.username,
+          preferredRoom,
+        })
+        .catch(() => {
+          // error state already recorded and broadcast inside engine calibrationState
+        });
+      res.json({
+        ok: true,
+        started: true,
+        calibration: reqEngine.getCalibrationState(),
+        snapshot: reqEngine.getSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/duel/calibrate/stop', (req, res) => {
+    try {
+      const reqEngine = getReqEngine(req);
+      const calibration = reqEngine.stopKickLimitCalibration();
+      res.json({ ok: true, calibration, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/rooms/message', (req, res) => {

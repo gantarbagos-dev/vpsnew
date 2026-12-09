@@ -17,10 +17,15 @@ import {
   CheckCircle2,
   ShieldAlert,
   Clock,
+  FlaskConical,
+  ShieldCheck,
+  Gauge,
+  Loader2,
 } from 'lucide-react';
 import type { EngineSnapshot, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
 import { apiRequest, refreshEngineSnapshot } from '../lib/api';
+import { isApkLocalMode } from '../lib/localRuntime';
 import {
   deleteStoredPreset,
   exportPresetFile,
@@ -33,6 +38,111 @@ interface DuelViewProps {
   snapshot: EngineSnapshot;
   snapshotReceivedAtPerf: number;
   onNotify: (type: 'success' | 'error', message: string) => void;
+}
+
+interface SandboxCalcResult {
+  delaySocketMs: number;
+  delayTargetMs: number;
+  kickLimit: number;
+  targetCount: number;
+  readySockets: number;
+  avgIntervalMs: number;
+  waveDurationMs: number;
+  loopDurationMs: number;
+  continuousIn500ms: number;
+  serverIn500ms: number;
+  sendKickPer500ms: number;
+  exactRatePer500ms: number;
+  squadTotalPer500ms: number;
+  isDanger: boolean;
+  diffFromLimit: number;
+  minSafeDelayMs: number;
+  recommendedSafeDelayMs: number;
+  serverRoundingNote: string | null;
+}
+
+function simulate500msWindowMaxKicks(sockMs: number, waveMs: number): number {
+  if (sockMs <= 0 && waveMs <= 0) return 9999;
+  let maxKicks = 0;
+  for (let startPhase = 0; startPhase < 10; startPhase++) {
+    let t = 0;
+    let kicks = 0;
+    while (t < 500 && kicks < 2000) {
+      kicks += 1;
+      const isWaveEnd = (startPhase + kicks) % 10 === 0;
+      const stepDelay = isWaveEnd ? waveMs : sockMs;
+      t += stepDelay;
+    }
+    if (kicks > maxKicks) maxKicks = kicks;
+  }
+  return maxKicks;
+}
+
+function computeSandboxKickRate(params: {
+  delaySocketMs: number;
+  delayTargetMs: number;
+  kickLimit: number;
+  targetCount: number;
+  readySockets: number;
+  localApkMode: boolean;
+}): SandboxCalcResult {
+  const sock = Math.max(0, Number.isFinite(params.delaySocketMs) ? params.delaySocketMs : 0);
+  const wave = Math.max(0, Number.isFinite(params.delayTargetMs) ? params.delayTargetMs : 0);
+  const limit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(params.kickLimit) ? params.kickLimit : 49)));
+  const targets = Math.max(1, Math.floor(Number.isFinite(params.targetCount) ? params.targetCount : 10));
+  const sockets = Math.max(0, params.readySockets);
+
+  const continuousIn500ms = simulate500msWindowMaxKicks(sock, wave);
+  const serverSock = sock >= 1 ? Math.round(sock) : sock;
+  const serverWave = wave >= 1 ? Math.round(wave) : wave;
+  const serverIn500ms = simulate500msWindowMaxKicks(serverSock, serverWave);
+
+  const sendKickPer500ms = params.localApkMode
+    ? continuousIn500ms
+    : Math.max(continuousIn500ms, serverIn500ms);
+
+  const avgIntervalMs = Math.round(((9 * sock + wave) / 10) * 100) / 100;
+  const exactRatePer500ms =
+    avgIntervalMs > 0 ? Math.round((500 / avgIntervalMs) * 10) / 10 : 9999;
+
+  const waveDurationMs = Math.round((9 * sock + wave) * 10) / 10;
+  const loopDurationMs = Math.round(
+    (Math.max(0, targets - 1) * sock + (targets >= 10 ? wave : 0)) * 10
+  ) / 10;
+
+  const isDanger = sendKickPer500ms > limit || exactRatePer500ms > limit;
+  const diffFromLimit = Math.round((sendKickPer500ms - limit) * 10) / 10;
+  const squadTotalPer500ms =
+    sockets > 0 && sendKickPer500ms < 9999 ? sendKickPer500ms * sockets : 0;
+
+  const minSafeDelayMs = Math.ceil((500 / limit) * 10) / 10;
+  const recommendedSafeDelayMs = Math.ceil((525 / limit) * 10) / 10;
+
+  let serverRoundingNote: string | null = null;
+  if (!params.localApkMode && serverIn500ms > continuousIn500ms && serverIn500ms > limit) {
+    serverRoundingNote = `Timer server membulatkan delay (${sock}ms → ${serverSock}ms, ${wave}ms → ${serverWave}ms) sehingga laju aktual menjadi ${serverIn500ms} sendkick/500ms.`;
+  }
+
+  return {
+    delaySocketMs: sock,
+    delayTargetMs: wave,
+    kickLimit: limit,
+    targetCount: targets,
+    readySockets: sockets,
+    avgIntervalMs,
+    waveDurationMs,
+    loopDurationMs,
+    continuousIn500ms,
+    serverIn500ms,
+    sendKickPer500ms,
+    exactRatePer500ms,
+    squadTotalPer500ms,
+    isDanger,
+    diffFromLimit,
+    minSafeDelayMs,
+    recommendedSafeDelayMs,
+    serverRoundingNote,
+  };
 }
 
 export const DuelView: React.FC<DuelViewProps> = React.memo(({
@@ -73,6 +183,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [analysOpen, setAnalysOpen] = useState(false);
+  const [sandboxOpen, setSandboxOpen] = useState(false);
+  const [kalibrasiOpen, setKalibrasiOpen] = useState(false);
+  const [sandboxSockInput, setSandboxSockInput] = useState('');
+  const [sandboxTargetInput, setSandboxTargetInput] = useState('');
+  const [sandboxLimitInput, setSandboxLimitInput] = useState('');
+  const [sandboxResult, setSandboxResult] = useState<SandboxCalcResult | null>(null);
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets'))
   );
@@ -325,6 +441,26 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.loopCount,
     duelConfig.targetOrder,
   ]);
+
+  const lastAppliedCalibrationFinishRef = useRef<number | null>(null);
+  useEffect(() => {
+    const cal = snapshot.calibration;
+    if (
+      cal &&
+      cal.phase === 'completed' &&
+      cal.appliedLimit !== null &&
+      cal.finishedAtMs !== null &&
+      cal.finishedAtMs !== lastAppliedCalibrationFinishRef.current
+    ) {
+      lastAppliedCalibrationFinishRef.current = cal.finishedAtMs;
+      const clamped = Math.min(200, Math.max(1, cal.appliedLimit));
+      setKickLimit(String(clamped));
+      onNotifyRef.current(
+        'success',
+        `Kalibrasi selesai: KICK LIMIT disetel ke ${clamped}/500ms & WebSocket uji telah logout.`
+      );
+    }
+  }, [snapshot.calibration]);
 
   // Keep localDeadlinePerfRef synchronized with exact server remainingMs & snapshot receipt timestamp
   useEffect(() => {
@@ -1277,13 +1413,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
               </div>
             </div>
 
-            {/* Bottom Execution Bar: KICK ALL + ANALYS */}
-            <div className="grid grid-cols-12 gap-2.5 pt-1">
+            {/* Bottom Execution Bar: KICK ALL + ANALYS + SANDBOX + KALIBRASI */}
+            <div className="grid grid-cols-12 gap-2 pt-1">
               <button
                 type="button"
                 disabled={busyKey === 'kickall' || busyKey === 'stop'}
                 onClick={() => void handleKickAllOrStop()}
-                className={`col-span-8 flex items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-50 ${theme.coralBtn}`}
+                className={`col-span-12 flex items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-50 ${theme.coralBtn}`}
               >
                 {duelRun.running ? (
                   <>
@@ -1300,10 +1436,48 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => setAnalysOpen(true)}
-                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
+                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3 text-[11px] font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
               >
-                <BarChart3 className="h-4 w-4 text-sky-400" />
-                ANALYS
+                <BarChart3 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <span>ANALYS</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const sVal = parseDecimalOrDefault(delaySocketMs, 10, 0);
+                  const tVal = parseDecimalOrDefault(delayTargetMs, 10, 0);
+                  const lVal = parseNumOrDefault(kickLimit, 49, 1, 200);
+                  setSandboxSockInput(String(sVal));
+                  setSandboxTargetInput(String(tVal));
+                  setSandboxLimitInput(String(lVal));
+                  setSandboxResult(
+                    computeSandboxKickRate({
+                      delaySocketMs: sVal,
+                      delayTargetMs: tVal,
+                      kickLimit: lVal,
+                      targetCount: duelConfig.targets.length || 10,
+                      readySockets: readyBots.length,
+                      localApkMode: isApkLocalMode(),
+                    })
+                  );
+                  setSandboxOpen(true);
+                }}
+                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3 text-[11px] font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
+              >
+                <FlaskConical className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>SANDBOX</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setKalibrasiOpen(true)}
+                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3 text-[11px] font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
+              >
+                {snapshot.calibration?.running ? (
+                  <Loader2 className="h-3.5 w-3.5 text-emerald-400 animate-spin shrink-0" />
+                ) : (
+                  <Gauge className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                )}
+                <span>KALIBRASI</span>
               </button>
             </div>
           </section>
@@ -1532,7 +1706,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT GUARD</div>
                           <div className={`font-bold ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
-                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 520}ms
+                            {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} / {rec?.effectiveWindowMs ?? 500}ms
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
@@ -1612,8 +1786,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                               <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
                                 {rec.estimatedLoop1Ms ?? '-'} ms
                               </strong>{' '}
-                              · Laju Guard:{' '}
-                              <strong className={theme.textPrimary}>~{rec.estKicksPer500ms ?? '-'} / 500ms</strong> · Drift:{' '}
+                              · Laju Aman:{' '}
+                              <strong className={theme.textPrimary}>
+                                ~{rec.estKicksPer500ms ?? '-'} / {rec.kickLimitUsed ?? report.usedConfig.kickLimit} per 500ms
+                              </strong> · Drift:{' '}
                               <strong className={theme.textPrimary}>{rec.countdownDriftMs} ms</strong>
                             </div>
                           </div>
@@ -1846,6 +2022,520 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     </div>
                   </>
                 )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {sandboxOpen && sandboxResult && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-sm">
+          <div
+            className={`flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
+          >
+            <div className={`flex items-center justify-between border-b px-4 py-3 ${theme.cardBorder}`}>
+              <div className="flex items-center gap-2">
+                <FlaskConical className="h-4 w-4 text-amber-400" />
+                <h3 className="font-display text-sm font-bold uppercase tracking-wider">
+                  SANDBOX SIMULASI SENDKICK
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSandboxOpen(false)}
+                className={`rounded-lg p-1 ${
+                  theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                }`}
+                aria-label="Tutup Sandbox"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-4">
+              {/* SAFE / DANGER Status Banner */}
+              <div
+                className={`rounded-xl border p-4 space-y-2.5 ${
+                  sandboxResult.isDanger
+                    ? theme.isDark
+                      ? 'border-rose-500/45 bg-rose-950/35'
+                      : 'border-rose-300 bg-rose-50'
+                    : theme.isDark
+                      ? 'border-emerald-500/45 bg-emerald-950/30'
+                      : 'border-emerald-300 bg-emerald-50'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs font-extrabold uppercase tracking-wider ${
+                      sandboxResult.isDanger
+                        ? theme.isDark
+                          ? 'border-rose-500/50 bg-rose-500/20 text-rose-300'
+                          : 'border-rose-300 bg-rose-100 text-rose-800'
+                        : theme.isDark
+                          ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                          : 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {sandboxResult.isDanger ? (
+                      <ShieldAlert className="h-4 w-4" />
+                    ) : (
+                      <ShieldCheck className="h-4 w-4" />
+                    )}
+                    {sandboxResult.isDanger ? 'DANGER (MELEBIHI LIMIT)' : 'SAFE (AMAN)'}
+                  </span>
+                  <span className={`font-mono text-xs font-bold tabular-nums ${theme.textMuted}`}>
+                    Limit: {sandboxResult.kickLimit} / 500ms
+                  </span>
+                </div>
+
+                <div className="flex items-baseline justify-between gap-3 pt-1">
+                  <div>
+                    <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
+                      ESTIMASI SENDKICK PER SOCKET
+                    </div>
+                    <div
+                      className={`font-mono text-2xl font-extrabold tabular-nums ${
+                        sandboxResult.isDanger
+                          ? theme.isDark
+                            ? 'text-rose-400'
+                            : 'text-rose-700'
+                          : theme.isDark
+                            ? 'text-emerald-400'
+                            : 'text-emerald-700'
+                      }`}
+                    >
+                      {sandboxResult.sendKickPer500ms >= 9999
+                        ? '∞'
+                        : sandboxResult.sendKickPer500ms}{' '}
+                      <span className="text-sm font-bold">sendkick / 500ms</span>
+                    </div>
+                  </div>
+                  <div className="text-right font-mono text-xs tabular-nums">
+                    <div className={theme.textMuted}>Laju Rata-rata</div>
+                    <div className="font-bold">
+                      {sandboxResult.exactRatePer500ms >= 9999
+                        ? '∞'
+                        : `${sandboxResult.exactRatePer500ms} / 500ms`}
+                    </div>
+                  </div>
+                </div>
+
+                <p
+                  className={`text-xs leading-relaxed ${
+                    sandboxResult.isDanger
+                      ? theme.isDark
+                        ? 'text-rose-200/90'
+                        : 'text-rose-800'
+                      : theme.isDark
+                        ? 'text-emerald-200/90'
+                        : 'text-emerald-800'
+                  }`}
+                >
+                  {sandboxResult.isDanger
+                    ? `Melebihi limit ${sandboxResult.kickLimit}/500ms (+${Math.max(1, sandboxResult.diffFromLimit)} sendkick). Risiko tinggi skuad terkena suspen! Naikkan DELAY SOCKET & DELAY TARGET minimal ${sandboxResult.recommendedSafeDelayMs}ms.`
+                    : `Sama atau di bawah limit ${sandboxResult.kickLimit}/500ms (margin aman ${Math.max(0, sandboxResult.kickLimit - sandboxResult.sendKickPer500ms)} sendkick). Aman dijalankan tanpa risiko melebihi limit.`}
+                </p>
+
+                {sandboxResult.serverRoundingNote && (
+                  <p className={`font-mono text-[11px] ${theme.isDark ? 'text-amber-300' : 'text-amber-700'}`}>
+                    Catatan: {sandboxResult.serverRoundingNote}
+                  </p>
+                )}
+              </div>
+
+              {/* Detail Metrics */}
+              <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
+                <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>RATA-RATA JEDA / KICK</div>
+                  <div className="font-bold">{sandboxResult.avgIntervalMs} ms</div>
+                </div>
+                <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>DURASI 1 WAVE (10 KICK)</div>
+                  <div className="font-bold">{sandboxResult.waveDurationMs} ms</div>
+                </div>
+                <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>
+                    TOTAL SKUAD ({sandboxResult.readySockets} SOCKET)
+                  </div>
+                  <div className="font-bold">
+                    {sandboxResult.readySockets > 0
+                      ? sandboxResult.sendKickPer500ms >= 9999
+                        ? '∞ / 500ms'
+                        : `${sandboxResult.squadTotalPer500ms} sendkick / 500ms`
+                      : 'Belum ada socket ready'}
+                  </div>
+                </div>
+                <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                  <div className={`text-[9px] uppercase ${theme.textMuted}`}>
+                    BATAS MIN / REKOMENDASI AMAN
+                  </div>
+                  <div className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                    {sandboxResult.minSafeDelayMs}ms / {sandboxResult.recommendedSafeDelayMs}ms
+                  </div>
+                </div>
+              </div>
+
+              {/* Sandbox Input Controls */}
+              <div className={`rounded-xl border p-3.5 space-y-3 ${theme.inputBg} ${theme.cardBorder}`}>
+                <div className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
+                  UJI PARAMETER DELAY &amp; LIMIT
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      DELAY SOCKET (MS)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={sandboxSockInput}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                        const firstDot = raw.indexOf('.');
+                        const cleaned =
+                          firstDot >= 0
+                            ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                            : raw;
+                        setSandboxSockInput(cleaned);
+                      }}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      DELAY TARGET (MS)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={sandboxTargetInput}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                        const firstDot = raw.indexOf('.');
+                        const cleaned =
+                          firstDot >= 0
+                            ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                            : raw;
+                        setSandboxTargetInput(cleaned);
+                      }}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      KICK LIMIT
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={sandboxLimitInput}
+                      onChange={(e) => setSandboxLimitInput(e.target.value)}
+                      className={`w-full rounded-lg border px-2.5 py-2 text-xs font-mono tabular-nums focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sVal = parseDecimalOrDefault(sandboxSockInput, 0, 0);
+                      const tVal = parseDecimalOrDefault(sandboxTargetInput, 0, 0);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      setSandboxSockInput(String(sVal));
+                      setSandboxTargetInput(String(tVal));
+                      setSandboxLimitInput(String(lVal));
+                      setSandboxResult(
+                        computeSandboxKickRate({
+                          delaySocketMs: sVal,
+                          delayTargetMs: tVal,
+                          kickLimit: lVal,
+                          targetCount: duelConfig.targets.length || 10,
+                          readySockets: readyBots.length,
+                          localApkMode: isApkLocalMode(),
+                        })
+                      );
+                    }}
+                    className={`rounded-xl py-2.5 text-xs font-bold uppercase tracking-wide ${theme.limeBtn}`}
+                  >
+                    HITUNG SANDBOX
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const sVal = parseDecimalOrDefault(sandboxSockInput, 10, 0);
+                      const tVal = parseDecimalOrDefault(sandboxTargetInput, 10, 0);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      setDelaySocketMs(String(sVal));
+                      setDelayTargetMs(String(tVal));
+                      setKickLimit(String(lVal));
+                      setSandboxResult(
+                        computeSandboxKickRate({
+                          delaySocketMs: sVal,
+                          delayTargetMs: tVal,
+                          kickLimit: lVal,
+                          targetCount: duelConfig.targets.length || 10,
+                          readySockets: readyBots.length,
+                          localApkMode: isApkLocalMode(),
+                        })
+                      );
+                      await patchConfig({
+                        delaySocketMs: sVal,
+                        delayTargetMs: tVal,
+                        kickLimit: lVal,
+                      });
+                      setSandboxOpen(false);
+                    }}
+                    className={`rounded-xl py-2.5 text-xs font-bold uppercase tracking-wide ${theme.emeraldBtn}`}
+                  >
+                    TERAPKAN SETTING
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {kalibrasiOpen && (() => {
+        const cal = snapshot.calibration;
+        const phaseLabels: Record<string, string> = {
+          idle: 'SIAP UJI',
+          connecting: 'MEMBUKA WEBSOCKET',
+          authenticating: 'AUTENTIKASI TERSEMBUNYI',
+          joining_room: 'MASUK ROOM UJI',
+          probing: 'PENGUJIAN LIMIT',
+          completed: 'SELESAI & DITERAPKAN',
+          cancelled: 'DIBATALKAN',
+          error: 'GAGAL',
+        };
+        const phaseLabel = phaseLabels[cal.phase] || cal.phase.toUpperCase();
+
+        const startCalibration = async () => {
+          await runBusy('kalibrasi', async () => {
+            await apiRequest('/api/duel/calibrate', 'POST', {
+              preferredRoom: resolveLiveRoom(),
+            });
+            onNotify('success', 'Kalibrasi realtime dimulai pada 1 WebSocket terpisah.');
+          });
+        };
+
+        const stopCalibration = async () => {
+          await runBusy('kalibrasi-stop', async () => {
+            await apiRequest('/api/duel/calibrate/stop', 'POST');
+            onNotify('success', 'Kalibrasi dihentikan & WebSocket uji telah logout.');
+          });
+        };
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-sm">
+            <div
+              className={`flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
+            >
+              <div className={`flex items-center justify-between border-b px-4 py-3 ${theme.cardBorder}`}>
+                <div className="flex items-center gap-2">
+                  <Gauge className="h-4 w-4 text-emerald-400" />
+                  <h3 className="font-display text-sm font-bold uppercase tracking-wider">
+                    KALIBRASI LIMIT REALTIME
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setKalibrasiOpen(false)}
+                  className={`rounded-lg p-1 ${
+                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                  aria-label="Tutup Kalibrasi"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-4 overflow-y-auto p-4">
+                {/* Status Banner */}
+                <div
+                  className={`rounded-xl border p-4 space-y-2.5 ${
+                    cal.phase === 'error'
+                      ? theme.isDark
+                        ? 'border-rose-500/45 bg-rose-950/35'
+                        : 'border-rose-300 bg-rose-50'
+                      : cal.phase === 'completed'
+                        ? theme.isDark
+                          ? 'border-emerald-500/45 bg-emerald-950/30'
+                          : 'border-emerald-300 bg-emerald-50'
+                        : theme.isDark
+                          ? 'border-sky-500/35 bg-slate-900/60'
+                          : 'border-sky-300 bg-sky-50/70'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-bold uppercase tracking-wider ${
+                        cal.phase === 'error'
+                          ? theme.isDark
+                            ? 'border-rose-500/50 bg-rose-500/20 text-rose-300'
+                            : 'border-rose-300 bg-rose-100 text-rose-800'
+                          : cal.phase === 'completed'
+                            ? theme.isDark
+                              ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                              : 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                            : theme.isDark
+                              ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                              : 'border-sky-300 bg-sky-100 text-sky-800'
+                      }`}
+                    >
+                      {cal.running ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : cal.phase === 'completed' ? (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      ) : cal.phase === 'error' ? (
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                      ) : (
+                        <Gauge className="h-3.5 w-3.5" />
+                      )}
+                      {phaseLabel}
+                    </span>
+                    <span className={`font-mono text-[11px] font-semibold ${theme.textMuted}`}>
+                      WebSocket Uji: {cal.socketLoggedOut ? 'LOGOUT' : 'TERHUBUNG'}
+                    </span>
+                  </div>
+
+                  <p className={`text-xs leading-relaxed ${theme.textPrimary}`}>
+                    {cal.statusMessage ||
+                      'Membuka 1 WebSocket terpisah dengan akun uji tersembunyi, mengirim sendkick/500ms bertahap sampai batas limit server terdeteksi, menerapkan hasil ke KICK LIMIT, lalu logout otomatis.'}
+                  </p>
+
+                  {cal.error && (
+                    <p
+                      className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] ${
+                        theme.isDark
+                          ? 'border-rose-500/40 bg-rose-950/50 text-rose-300'
+                          : 'border-rose-300 bg-rose-100 text-rose-800'
+                      }`}
+                    >
+                      {cal.error}
+                    </p>
+                  )}
+                </div>
+
+                {/* Live Calibration Metrics */}
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
+                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT TERDETEKSI</div>
+                    <div className={`text-sm font-extrabold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                      {cal.detectedLimit !== null ? `${cal.detectedLimit} / 500ms` : '-'}
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>TAHAP / MAX AMAN</div>
+                    <div className="text-sm font-bold">
+                      {cal.currentBatchSize || '-'} / {cal.maxCleanBatch || '-'}
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>KIRIM / ANTRE / LIMIT</div>
+                    <div className="font-bold">
+                      {cal.totalSent} / {cal.totalQueued} /{' '}
+                      <span className={cal.rateLimitHits > 0 ? 'text-amber-400' : ''}>
+                        {cal.rateLimitHits}
+                      </span>
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>RTT &amp; KICK LIMIT</div>
+                    <div className="font-bold">
+                      {cal.rttMs !== null ? `${cal.rttMs} ms` : '-'} ·{' '}
+                      <span className={theme.isDark ? 'text-sky-400' : 'text-sky-700'}>
+                        {cal.appliedLimit ?? duelConfig.kickLimit}/500ms
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Step History */}
+                <div className={`rounded-xl border p-3 space-y-2 ${theme.inputBg} ${theme.cardBorder}`}>
+                  <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider">
+                    <span>RIWAYAT UJI BERTAHAP (500MS)</span>
+                    <span className={`font-mono ${theme.textMuted}`}>{cal.steps.length} tahap</span>
+                  </div>
+                  {cal.steps.length === 0 ? (
+                    <p className={`py-4 text-center font-mono text-[11px] ${theme.textMuted}`}>
+                      Tekan MULAI KALIBRASI untuk mengukur limit realtime dari server.
+                    </p>
+                  ) : (
+                    <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px] tabular-nums">
+                      {cal.steps.map((st) => (
+                        <div
+                          key={st.step}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`text-[10px] ${theme.textMuted}`}>#{st.step}</span>
+                            <span className="font-bold">{st.batchSize} kick/500ms</span>
+                            <span className={`text-[10px] ${theme.textMuted}`}>
+                              ({st.queued}/{st.sent} antre · {st.durationMs}ms)
+                            </span>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                              st.status === 'passed'
+                                ? theme.isDark
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-emerald-100 text-emerald-800'
+                                : st.status === 'limit_hit'
+                                  ? theme.isDark
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-amber-100 text-amber-800'
+                                  : theme.isDark
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : 'bg-rose-100 text-rose-800'
+                            }`}
+                          >
+                            {st.status === 'passed'
+                              ? 'LOLOS'
+                              : st.status === 'limit_hit'
+                                ? 'LIMIT HIT'
+                                : 'STOP'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Action Controls */}
+                <div className="flex items-center gap-2">
+                  {cal.running ? (
+                    <button
+                      type="button"
+                      disabled={busyKey === 'kalibrasi-stop'}
+                      onClick={() => void stopCalibration()}
+                      className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold uppercase tracking-wider disabled:opacity-50 ${theme.coralBtn}`}
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                      HENTIKAN &amp; LOGOUT
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busyKey === 'kalibrasi' || duelRun.running}
+                      onClick={() => void startCalibration()}
+                      className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold uppercase tracking-wider disabled:opacity-50 ${theme.emeraldBtn}`}
+                    >
+                      <Gauge className="h-4 w-4" />
+                      {cal.steps.length > 0 ? 'ULANGI KALIBRASI' : 'MULAI KALIBRASI'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setKalibrasiOpen(false)}
+                    className={`rounded-xl px-4 py-3 text-xs font-bold uppercase tracking-wider ${theme.darkBtn}`}
+                  >
+                    TUTUP
+                  </button>
+                </div>
               </div>
             </div>
           </div>

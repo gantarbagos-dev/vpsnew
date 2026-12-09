@@ -2,6 +2,8 @@ import type {
   BotConnectionStatus,
   BotPublicState,
   BotRole,
+  CalibrationState,
+  CalibrationStepResult,
   DuelAnalysisRecommendation,
   DuelAnalysisReport,
   DuelKickSettings,
@@ -508,6 +510,29 @@ export class MigBotEngine {
   private clients = new Set<EngineSocket>();
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private calibrationState: CalibrationState = {
+    running: false,
+    phase: 'idle',
+    statusMessage: '',
+    currentBatchSize: 0,
+    maxCleanBatch: 0,
+    detectedLimit: null,
+    appliedLimit: null,
+    totalSent: 0,
+    totalQueued: 0,
+    rateLimitHits: 0,
+    rttMs: null,
+    socketLoggedOut: false,
+    startedAtMs: null,
+    finishedAtMs: null,
+    error: null,
+    steps: [],
+  };
+  private calibrationSocket: EngineSocket | null = null;
+  private calibrationRunToken = 0;
+  private calibrationCancelled = false;
+  private calibrationActiveCleanups = new Set<() => void>();
+
   private activeDuelSession: {
     sessionId: string;
     room: string;
@@ -751,6 +776,7 @@ export class MigBotEngine {
       },
       duelRun: { ...this.duelRun },
       duelStats: { ...this.duelStats },
+      calibration: this.getCalibrationState(),
       kickedTargets: Array.from(this.kickedTargets.values()),
       kickCountdown: {
         ...this.kickCountdown,
@@ -1095,7 +1121,15 @@ export class MigBotEngine {
     jobsFailed: number
   ): DuelAnalysisRecommendation {
     const { minRttMs, avgRttMs, maxRttMs, rttJitterMs } = this.getLiveBotRttMetrics();
-    const oneWayMs = (avgRttMs ?? 40) / 2;
+    const minRtt = minRttMs ?? avgRttMs ?? 40;
+    const avgRtt = avgRttMs ?? minRtt;
+    const maxRtt = maxRttMs ?? avgRtt;
+    const minOneWayMs = minRtt / 2;
+    const avgOneWayMs = avgRtt / 2;
+    const maxOneWayMs = maxRtt / 2;
+    const oneWaySpreadMs = Math.max(0, maxOneWayMs - minOneWayMs);
+    const uncompensatedSpreadMs = Math.max(0, oneWaySpreadMs - MAX_RTT_PREFIRE_SPREAD_MS);
+
     const countdownDriftMs = Math.max(0, Math.round(session.countdownAccumulatedDelayMs));
     const kickLimitUsed = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, session.usedConfig.kickLimit || KICK_RATE_LIMIT_DEFAULT));
     const readySockets = Math.max(1, session.squadTotal);
@@ -1184,23 +1218,30 @@ export class MigBotEngine {
     const totalJobs = jobsSucceeded + jobsFailed;
     const failRatio = totalJobs > 0 ? jobsFailed / totalJobs : 0;
 
-    // Live effective window based on current ready bots RTT (no stale login spikes)
-    const liveEffectiveWindowMs = this.getSessionEffectiveWindowMs();
-    const effectiveWindowMs = Math.max(KICK_RATE_LIMIT_WINDOW_MS, liveEffectiveWindowMs);
-
+    const effectiveWindowMs = KICK_RATE_LIMIT_WINDOW_MS;
     const firstBurstVotes = kickLimitUsed * readySockets;
     const firstBurstLoops = this.roundTenths(kickLimitUsed / enemyTargets);
-    // Rotasi paralel: tiap socket menembak independen secara bersamaan, jeda berkelanjutan = 500ms / kickLimit
-    const sustainableDelaySocketMs = this.roundTenths(
-      Math.max(0.5, effectiveWindowMs / kickLimitUsed)
-    );
+
+    // Batas matematis minimum per kick agar TIDAK PERNAH melebihi kickLimit / 500ms
+    const strictFloorMs = this.ceilTenths(Math.max(0.5, effectiveWindowMs / kickLimitUsed));
+    const sustainableDelaySocketMs = strictFloorMs;
 
     const rateLimitWaitsCount = session.rateLimitWaitsCount;
     const rateLimitTotalWaitMs = Math.round(session.rateLimitTotalWaitMs);
     const rateLimitRejections = session.rateLimitRejections;
+    const liveJitter = rttJitterMs ?? Math.max(0, Math.round(maxRtt - minRtt));
 
-    let recSock = sustainableDelaySocketMs;
-    let recTarget = this.roundTenths(Math.max(0.8, Math.min(15, sustainableDelaySocketMs * 1.1)));
+    // Tambahan margin anti-kompresi jaringan (jitter + timer) agar server tidak menerima > kickLimit/500ms
+    const jitterPadMs = Math.min(90, Math.max(25, Math.round(liveJitter * 0.5 + 25)));
+    const safeFastSockMs = this.ceilTenths(
+      Math.max(strictFloorMs, (effectiveWindowMs + jitterPadMs) / kickLimitUsed)
+    );
+    const safeBalancedSockMs = this.ceilTenths(
+      Math.max(safeFastSockMs, (effectiveWindowMs + jitterPadMs + 15) / kickLimitUsed)
+    );
+
+    let recSock = safeBalancedSockMs;
+    let recTarget = this.ceilTenths(Math.max(safeBalancedSockMs, safeBalancedSockMs * 1.05));
     let recTimer = currTimer;
     const reasons: string[] = [];
 
@@ -1213,54 +1254,56 @@ export class MigBotEngine {
           avgEnemyKickIntervalMs !== null &&
           avgSquadKickIntervalMs < avgEnemyKickIntervalMs;
 
-    // 1. Strong DELAY SOCKET recommendation pushing close to kickLimit / 500ms in Parallel Rotation
-    const nearLimitSock = this.roundTenths(Math.max(0.5, sustainableDelaySocketMs * 0.96));
-    const aggressiveSock = this.roundTenths(Math.max(0.4, sustainableDelaySocketMs * 0.9));
-
+    // 1. DELAY SOCKET aman <= kickLimit / 500ms (anti-suspend)
     if (rateLimitRejections > 0 || failRatio >= 0.25) {
-      recSock = this.ceilTenths(
-        Math.max(sustainableDelaySocketMs * 1.15, Math.min(30, currSock > 0 ? currSock * 1.2 : sustainableDelaySocketMs * 1.2))
+      const backoffBase = Math.max(
+        safeBalancedSockMs * 1.15,
+        currSock >= safeFastSockMs ? currSock * 1.15 : safeBalancedSockMs * 1.2
       );
+      recSock = this.ceilTenths(Math.min(45, Math.max(safeFastSockMs, backoffBase)));
       reasons.push(
-        `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${totalLoopsConfigured} loop; set DELAY SOCKET ${recSock} ms agar rotasi paralel tetap aman.`
+        `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${totalLoopsConfigured} loop; naikkan DELAY SOCKET ke ${recSock} ms agar di bawah batas ${kickLimitUsed}/500ms dan bebas suspend.`
       );
     } else if (outcome === 'loss' || enemyStruckFirst || enemyPaceFaster) {
-      recSock = aggressiveSock;
+      recSock = safeFastSockMs;
       reasons.push(
-        `Mode rotasi paralel (${loopsExecuted}/${totalLoopsConfigured} loop, ${totalVotesSent} vote, ${enemyTargets} target): dorong DELAY SOCKET ke ${recSock} ms agar tiap socket menempel penuh limit ${kickLimitUsed}/${effectiveWindowMs}ms.`
+        `Mode rotasi paralel cepat-aman (${loopsExecuted}/${totalLoopsConfigured} loop, ${enemyTargets} target): set DELAY SOCKET ${recSock} ms agar maksimal tanpa melewati limit ${kickLimitUsed}/500ms.`
       );
     } else if (rateLimitWaitsCount > 0) {
-      recSock = nearLimitSock;
+      recSock = safeBalancedSockMs;
       reasons.push(
-        `Mode rotasi paralel (${loopsExecuted}/${totalLoopsConfigured} loop · ${rateLimitWaitsCount}x limit pause): set DELAY SOCKET ${recSock} ms agar mendekati ${kickLimitUsed}/500ms tanpa jeda panjang.`
+        `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): set DELAY SOCKET ${recSock} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/500ms tanpa jeda panjang.`
       );
     } else if (outcome === 'win') {
       recSock =
-        currSock > 0
-          ? this.roundTenths(Math.min(sustainableDelaySocketMs, Math.max(aggressiveSock, currSock)))
-          : nearLimitSock;
+        currSock >= safeFastSockMs
+          ? this.roundTenths(Math.min(Math.max(safeBalancedSockMs * 1.1, safeFastSockMs), currSock))
+          : safeBalancedSockMs;
       reasons.push(
-        `Skuad menang di ${loopsExecuted}/${totalLoopsConfigured} loop; pertahankan DELAY SOCKET ${recSock} ms (rotasi paralel mendekati ${kickLimitUsed}/500ms).`
+        `Skuad menang di ${loopsExecuted}/${totalLoopsConfigured} loop; jaga DELAY SOCKET ${recSock} ms (aman di bawah limit ${kickLimitUsed}/500ms).`
       );
     } else {
-      recSock = nearLimitSock;
+      recSock = safeBalancedSockMs;
       reasons.push(
-        `Optimasi rotasi paralel ${enemyTargets} target (${loopsExecuted}/${totalLoopsConfigured} loop · ${readySockets} socket): set DELAY SOCKET ${recSock} ms.`
+        `Optimasi rotasi paralel ${enemyTargets} target (${readySockets} socket): set DELAY SOCKET ${recSock} ms agar tetap di bawah limit ${kickLimitUsed}/500ms.`
       );
     }
 
-    // 2. Tight DELAY TARGET (MS) after every wave of 10 targets per socket
+    // 2. DELAY TARGET wajib >= DELAY SOCKET dan >= strictFloorMs agar tidak pernah melebihi limit kick/500ms
     if (rateLimitRejections > 0 || failRatio >= 0.25) {
-      recTarget = this.ceilTenths(Math.min(35, Math.max(2.0, recSock * 1.3)));
+      recTarget = this.ceilTenths(Math.min(50, Math.max(recSock * 1.2, currTarget >= recSock ? currTarget * 1.1 : recSock * 1.2)));
     } else if (outcome === 'loss' || enemyStruckFirst || enemyPaceFaster) {
-      recTarget = this.roundTenths(Math.max(0.5, Math.min(recSock * 1.05, 12)));
+      recTarget = this.ceilTenths(Math.max(recSock, recSock * 1.04));
     } else {
-      recTarget = this.roundTenths(Math.max(0.8, Math.min(recSock * 1.1, 14)));
+      recTarget = this.ceilTenths(Math.max(recSock, recSock * 1.08));
     }
+
+    // Hard guard invariant: kedua delay tidak boleh lebih cepat dari batas kickLimit / 500ms
+    recSock = Math.max(strictFloorMs, recSock);
+    recTarget = Math.max(strictFloorMs, recSock, recTarget);
 
     const perSockIntervalMs = Math.max(0.4, 0.9 * recSock + 0.1 * recTarget);
-    const guardCappedPer500ms = kickLimitUsed * (KICK_RATE_LIMIT_WINDOW_MS / effectiveWindowMs);
-    const estKicksPer500ms = this.roundTenths(Math.min(guardCappedPer500ms, 500 / perSockIntervalMs));
+    const estKicksPer500ms = this.roundTenths(effectiveWindowMs / perSockIntervalMs);
 
     const estimatedLoop1Ms = this.roundTenths(
       Math.max(
@@ -1270,38 +1313,39 @@ export class MigBotEngine {
       )
     );
 
-    // 3. Real-time network + kick-gap TIMER KICKALL (MS) to beat the enemy
-    const liveJitter = rttJitterMs ?? 2;
-    const liveMaxSpreadFromAvg =
-      maxRttMs !== null && avgRttMs !== null ? Math.max(0, maxRttMs - avgRttMs) : 1;
-    const jitterMargin = Math.min(20, Math.max(2, Math.round(liveJitter * 0.5 + liveMaxSpreadFromAvg * 0.4)));
-    const driftComp = Math.min(40, Math.round(countdownDriftMs * 0.25));
-    const sweepLead = Math.min(60, Math.round(estimatedLoop1Ms * 0.45));
-    const idealBaseTimer = Math.round(oneWayMs + jitterMargin + driftComp + sweepLead);
+    // 3. Kalibrasi TIMER KICKALL (MS) langsung dari kondisi Ping & RTT aktual squad
+    const effectiveOneWayMs =
+      0.6 * minOneWayMs + 0.4 * avgOneWayMs + Math.min(25, uncompensatedSpreadMs * 0.5);
+    const jitterMargin = Math.min(30, Math.max(2, Math.round(liveJitter * 0.35)));
+    const driftComp = Math.min(30, Math.round(countdownDriftMs * 0.2));
+    const sweepLead = enemyTargets > 1 ? Math.min(50, Math.round(estimatedLoop1Ms * 0.28)) : 0;
+    const idealBaseTimer = Math.round(effectiveOneWayMs + jitterMargin + driftComp + sweepLead);
 
+    const minRttFloorTimer = Math.max(8, Math.round(minOneWayMs + Math.max(2, jitterMargin * 0.5)));
     const maxSafePreZeroCap = Math.min(
       450,
-      Math.max(70, Math.round(oneWayMs + jitterMargin + estimatedLoop1Ms * 1.15))
+      Math.max(
+        minRttFloorTimer + 45,
+        Math.round(avgOneWayMs + jitterMargin + driftComp + uncompensatedSpreadMs + estimatedLoop1Ms * 0.9)
+      )
     );
 
     if (enemyStruckFirst && firstSquadOffset !== null && failRatio < 0.35) {
       const deficitMs =
         firstEnemyOffset !== null
-          ? Math.max(10, firstEnemyOffset - firstSquadOffset)
-          : Math.max(20, Math.abs(firstSquadOffset));
-      const boost = Math.max(15, Math.round(deficitMs * 0.75 + oneWayMs + jitterMargin));
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(idealBaseTimer, currTimer + boost));
+          ? Math.max(8, firstEnemyOffset - firstSquadOffset)
+          : Math.max(15, Math.abs(firstSquadOffset));
+      const boost = Math.max(10, Math.round(deficitMs * 0.65 + jitterMargin));
+      const baseAnchor = currTimer > maxSafePreZeroCap ? idealBaseTimer : Math.max(idealBaseTimer, currTimer);
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, baseAnchor + boost));
       reasons.push(
-        `Jeda lawan unggul ${deficitMs} ms di kick #1 (ping ${avgRttMs ?? '-'} ms, jitter ${liveJitter} ms); majukan TIMER KICKALL ke ${recTimer} ms (est. ${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
+        `Lawan unggul ${deficitMs} ms di kick #1; sesuaikan TIMER KICKALL ke ${recTimer} ms berdasar ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
       );
     } else if (failRatio >= 0.45 && firstSquadOffset === null && enemyCount === 0) {
-      const pulledBack = Math.max(
-        Math.round(oneWayMs + jitterMargin),
-        currTimer - Math.max(20, Math.round((currTimer - oneWayMs) * 0.5))
-      );
-      recTimer = Math.min(maxSafePreZeroCap, pulledBack);
+      const pulledBack = Math.round(avgOneWayMs + jitterMargin + driftComp);
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, pulledBack));
       reasons.push(
-        `${Math.round(failRatio * 100)}% vote gagal sebelum 0ms; mundurkan TIMER KICKALL ke ${recTimer} ms.`
+        `${Math.round(failRatio * 100)}% vote gagal sebelum 0ms; selaraskan TIMER KICKALL ke ${recTimer} ms mengikuti one-way RTT ~${this.roundTenths(avgOneWayMs)} ms (ping avg ${avgRtt} ms, jitter ${liveJitter} ms).`
       );
     } else if (outcome === 'loss' || enemyPaceFaster) {
       const intervalDeficit =
@@ -1309,25 +1353,25 @@ export class MigBotEngine {
           ? Math.round((avgEnemyKickIntervalMs - avgSquadKickIntervalMs) * 0.25)
           : 0;
       const paceDeficit = avgEnemyVsSquadLeadMs !== null && avgEnemyVsSquadLeadMs < 0 ? Math.round(Math.abs(avgEnemyVsSquadLeadMs) * 0.25) : 0;
-      const boost = Math.max(20, Math.round(oneWayMs + jitterMargin + estimatedLoop1Ms * 0.35 + Math.max(intervalDeficit, paceDeficit)));
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(idealBaseTimer, currTimer + boost));
+      const boost = Math.max(12, Math.round(jitterMargin + sweepLead * 0.4 + Math.max(intervalDeficit, paceDeficit)));
+      const baseAnchor = currTimer > maxSafePreZeroCap ? idealBaseTimer : Math.max(idealBaseTimer, currTimer);
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, baseAnchor + boost));
       reasons.push(
-        `Lawan unggul ritme kill (jeda squad ${avgSquadKickIntervalMs ?? '-'} ms vs lawan ${avgEnemyKickIntervalMs ?? '-'} ms · ping ${avgRttMs ?? '-'} ms); majukan TIMER KICKALL ke ${recTimer} ms.`
+        `Lawan unggul ritme (jeda squad ${avgSquadKickIntervalMs ?? '-'} ms vs lawan ${avgEnemyKickIntervalMs ?? '-'} ms); set TIMER KICKALL ${recTimer} ms berdasar ping ${minRtt}/${avgRtt}/${maxRtt} ms (jitter ${liveJitter} ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
       );
     } else if (outcome === 'win') {
-      if (firstEnemyOffset !== null && firstEnemyOffset > 60) {
-        const shift = Math.min(35, Math.round((firstEnemyOffset - 30) * 0.4));
-        recTimer = Math.min(maxSafePreZeroCap, Math.round(currTimer * 0.55 + (currTimer + shift) * 0.45));
-      } else {
-        recTimer = Math.min(maxSafePreZeroCap, Math.round(currTimer * 0.7 + idealBaseTimer * 0.3));
-      }
+      const calibrated =
+        currTimer > 0 && currTimer <= maxSafePreZeroCap
+          ? Math.round(idealBaseTimer * 0.6 + currTimer * 0.4)
+          : idealBaseTimer;
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, calibrated));
       reasons.push(
-        `Jeda unggul skuad (ping ${avgRttMs ?? '-'} ms, jitter ${liveJitter} ms, Loop 1 ~${estimatedLoop1Ms} ms); kalibrasi TIMER KICKALL ke ${recTimer} ms (~${estKicksPer500ms}/500ms).`
+        `Kalibrasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms): set TIMER KICKALL ${recTimer} ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     } else {
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(15, idealBaseTimer));
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, idealBaseTimer));
       reasons.push(
-        `Kalkulasi realtime ping ${avgRttMs ?? '-'} ms (jitter ${liveJitter} ms, Loop 1 ~${estimatedLoop1Ms} ms): set TIMER KICKALL ${recTimer} ms (~${estKicksPer500ms}/500ms).`
+        `Kalkulasi kondisi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms): set TIMER KICKALL ${recTimer} ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     }
 
@@ -1811,6 +1855,7 @@ export class MigBotEngine {
   public disconnectAll(): void {
     this.finalizeActiveDuelSession();
     this.stopKickAll(false);
+    this.stopKickLimitCalibration(false);
     this.clearKickCountdownTimers();
     this.clearParticipantsFetchState();
     this.countdownEndsAtPerfMs = 0;
@@ -5442,11 +5487,689 @@ export class MigBotEngine {
     this.scheduleBroadcast();
   }
 
+  public getCalibrationState(): CalibrationState {
+    return {
+      ...this.calibrationState,
+      steps: this.calibrationState.steps.map((s) => ({ ...s })),
+    };
+  }
+
+  private closeCalibrationSocket(roomToLeave?: string): void {
+    const ws = this.calibrationSocket;
+    this.calibrationSocket = null;
+    if (ws) {
+      try {
+        ws.removeAllListeners?.();
+        if (ws.readyState === SOCKET_OPEN) {
+          if (roomToLeave) {
+            try {
+              ws.send(JSON.stringify({ type: 'room.leave', room: roomToLeave }));
+            } catch {
+              // ignore
+            }
+          }
+          ws.close(1000, 'calibration_logout');
+          setTimeout(() => {
+            try {
+              if (ws.readyState !== SOCKET_CLOSED) {
+                ws.terminate ? ws.terminate() : ws.close();
+              }
+            } catch {
+              // ignore
+            }
+          }, 150);
+        } else {
+          ws.terminate ? ws.terminate() : ws.close();
+        }
+      } catch {
+        try {
+          ws.terminate ? ws.terminate() : ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.calibrationState.socketLoggedOut = true;
+  }
+
+  private calibrationSleep(ms: number, runToken: number): Promise<void> {
+    if (this.calibrationCancelled || runToken !== this.calibrationRunToken || ms <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      let cancelTimer: (() => void) | null = null;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        if (cancelTimer) {
+          cancelTimer();
+          cancelTimer = null;
+        }
+        this.calibrationActiveCleanups.delete(cleanup);
+        resolve();
+      };
+      this.calibrationActiveCleanups.add(cleanup);
+      cancelTimer = scheduleBgSafeTimeout(cleanup, Math.max(1, Math.round(ms)));
+    });
+  }
+
+  public stopKickLimitCalibration(broadcast = true): CalibrationState {
+    this.calibrationRunToken += 1;
+    this.calibrationCancelled = true;
+    for (const cleanup of Array.from(this.calibrationActiveCleanups)) {
+      cleanup();
+    }
+    this.calibrationActiveCleanups.clear();
+    this.closeCalibrationSocket();
+
+    if (this.calibrationState.running) {
+      this.calibrationState.running = false;
+      this.calibrationState.phase = 'cancelled';
+      this.calibrationState.statusMessage =
+        'Kalibrasi dihentikan oleh operator · WebSocket kalibrasi telah logout otomatis.';
+      this.calibrationState.finishedAtMs = Date.now();
+    } else {
+      this.calibrationState.socketLoggedOut = true;
+    }
+
+    if (broadcast) {
+      this.broadcastNow();
+    }
+    return this.getCalibrationState();
+  }
+
+  public async startKickLimitCalibration(params: {
+    username: string;
+    password: string;
+    targetUsername: string;
+    preferredRoom?: string;
+  }): Promise<CalibrationState> {
+    if (this.calibrationState.running) {
+      throw new Error('Kalibrasi realtime sedang berjalan.');
+    }
+
+    const cleanUsername = params.username.trim();
+    const cleanTarget = params.targetUsername.trim() || cleanUsername;
+    if (!cleanUsername || !params.password) {
+      throw new Error('Kredensial kalibrasi tidak tersedia.');
+    }
+
+    const runToken = ++this.calibrationRunToken;
+    this.calibrationCancelled = false;
+    this.closeCalibrationSocket();
+
+    const startedAtMs = Date.now();
+    this.calibrationState = {
+      running: true,
+      phase: 'connecting',
+      statusMessage: 'Membuka 1 WebSocket kalibrasi terpisah...',
+      currentBatchSize: 0,
+      maxCleanBatch: 0,
+      detectedLimit: null,
+      appliedLimit: null,
+      totalSent: 0,
+      totalQueued: 0,
+      rateLimitHits: 0,
+      rttMs: null,
+      socketLoggedOut: false,
+      startedAtMs,
+      finishedAtMs: null,
+      error: null,
+      steps: [],
+    };
+    this.broadcastNow();
+
+    let activeRoom = '';
+    const ws = this.socketFactory(MIG33_WS_URL);
+    this.calibrationSocket = ws;
+
+    const rateLimitRegex =
+      /(?:rate|limit|too_many|too many|throttle|cooldown|suspend|flood|ban|429|exceed)/i;
+
+    let sessionReadyResolver: (() => void) | null = null;
+    let sessionReadyRejecter: ((err: Error) => void) | null = null;
+    let pingResolver: ((rtt: number) => void) | null = null;
+    let pingSentPerf = 0;
+
+    let pendingJoinResolver: ((ok: boolean, errMsg?: string) => void) | null = null;
+
+    // Step-level response counters
+    let stepQueued = 0;
+    let stepRateLimited = 0;
+    let stepOtherError = 0;
+    let stepLastError = '';
+    let stepClosed = false;
+    let stepNotify: (() => void) | null = null;
+    let wsClosedOverall = false;
+
+    const isCancelledOrStale = () =>
+      this.calibrationCancelled || runToken !== this.calibrationRunToken;
+
+    ws.on('message', (rawData) => {
+      if (isCancelledOrStale()) return;
+      const recvPerf = getPerfNow();
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = typeof msg.type === 'string' ? msg.type : '';
+      const data = (msg.data && typeof msg.data === 'object' ? msg.data : {}) as Record<
+        string,
+        unknown
+      >;
+
+      if (type === 'auth.required') {
+        this.calibrationState.phase = 'authenticating';
+        this.calibrationState.statusMessage = 'Autentikasi WebSocket kalibrasi...';
+        this.broadcastNow();
+        if (ws.readyState === SOCKET_OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'developer.login',
+              username: cleanUsername,
+              password: params.password,
+            })
+          );
+        }
+        return;
+      }
+
+      if (type === 'session.ready') {
+        sessionReadyResolver?.();
+        sessionReadyResolver = null;
+        sessionReadyRejecter = null;
+        return;
+      }
+
+      if (type === 'pong') {
+        if (pingSentPerf > 0) {
+          const measured = Math.max(1, Math.round(recvPerf - pingSentPerf));
+          this.calibrationState.rttMs = measured;
+          pingResolver?.(measured);
+          pingResolver = null;
+        }
+        return;
+      }
+
+      if (type === 'session.replaced') {
+        wsClosedOverall = true;
+        stepClosed = true;
+        stepRateLimited += 1;
+        this.calibrationState.rateLimitHits += 1;
+        sessionReadyRejecter?.(new Error('Sesi kalibrasi digantikan koneksi lain.'));
+        sessionReadyResolver = null;
+        sessionReadyRejecter = null;
+        pendingJoinResolver?.(false, 'session.replaced');
+        pendingJoinResolver = null;
+        stepNotify?.();
+        return;
+      }
+
+      if (type === 'room.join.result' || type === 'room.subscribed') {
+        pendingJoinResolver?.(true);
+        pendingJoinResolver = null;
+        return;
+      }
+
+      if (type === 'room.kick.queued') {
+        stepQueued += 1;
+        this.calibrationState.totalQueued += 1;
+        stepNotify?.();
+        return;
+      }
+
+      if (type === 'job.status.result' || type === 'job.get.result') {
+        const jobObj = (data.job && typeof data.job === 'object' ? data.job : data) as Record<
+          string,
+          unknown
+        >;
+        const statusRaw =
+          (typeof jobObj.status === 'string' && jobObj.status) ||
+          (typeof data.status === 'string' && data.status) ||
+          '';
+        if (['failed', 'error', 'rejected', 'denied'].includes(statusRaw.toLowerCase())) {
+          const errText =
+            (typeof jobObj.error === 'string' && jobObj.error) ||
+            (typeof data.error === 'string' && data.error) ||
+            statusRaw;
+          if (rateLimitRegex.test(errText)) {
+            stepRateLimited += 1;
+            this.calibrationState.rateLimitHits += 1;
+            stepLastError = errText;
+            stepNotify?.();
+          }
+        }
+        return;
+      }
+
+      if (type === 'error') {
+        const errCode = typeof data.error === 'string' ? data.error : 'error';
+        const errMsg = typeof data.message === 'string' ? data.message : errCode;
+        const combined = `${errCode}: ${errMsg}`;
+
+        if (sessionReadyRejecter) {
+          sessionReadyRejecter(
+            new Error(
+              errCode === 'developer_login_failed'
+                ? 'Autentikasi akun kalibrasi ditolak oleh server.'
+                : `Koneksi kalibrasi gagal (${errCode}).`
+            )
+          );
+          sessionReadyResolver = null;
+          sessionReadyRejecter = null;
+          return;
+        }
+
+        if (pendingJoinResolver) {
+          pendingJoinResolver(false, combined);
+          pendingJoinResolver = null;
+          return;
+        }
+
+        if (rateLimitRegex.test(combined)) {
+          stepRateLimited += 1;
+          this.calibrationState.rateLimitHits += 1;
+          stepLastError = combined;
+        } else {
+          stepOtherError += 1;
+          stepLastError = combined;
+        }
+        stepNotify?.();
+      }
+    });
+
+    ws.on('error', (err) => {
+      if (isCancelledOrStale()) return;
+      wsClosedOverall = true;
+      stepClosed = true;
+      if (sessionReadyRejecter) {
+        sessionReadyRejecter(new Error(err.message || 'Gagal membuka WebSocket kalibrasi.'));
+        sessionReadyResolver = null;
+        sessionReadyRejecter = null;
+      }
+      if (pendingJoinResolver) {
+        pendingJoinResolver(false, err.message || 'ws_error');
+        pendingJoinResolver = null;
+      }
+      stepNotify?.();
+    });
+
+    ws.on('close', () => {
+      if (isCancelledOrStale()) return;
+      wsClosedOverall = true;
+      stepClosed = true;
+      if (sessionReadyRejecter) {
+        sessionReadyRejecter(new Error('WebSocket kalibrasi terputus sebelum siap.'));
+        sessionReadyResolver = null;
+        sessionReadyRejecter = null;
+      }
+      if (pendingJoinResolver) {
+        pendingJoinResolver(false, 'ws_closed');
+        pendingJoinResolver = null;
+      }
+      stepNotify?.();
+    });
+
+    const tryJoinRoom = async (roomName: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!roomName || isCancelledOrStale() || ws.readyState !== SOCKET_OPEN) {
+        return { ok: false, error: 'Socket tidak terbuka' };
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (ok: boolean, error?: string) => {
+          if (settled) return;
+          settled = true;
+          cancelWait();
+          pendingJoinResolver = null;
+          resolve({ ok, error });
+        };
+        pendingJoinResolver = finish;
+        const cancelWait = scheduleBgSafeTimeout(() => finish(false, 'timeout'), 3500);
+        try {
+          ws.send(JSON.stringify({ type: 'room.join', room: roomName }));
+        } catch (err) {
+          finish(false, (err as Error).message);
+        }
+      });
+    };
+
+    try {
+      // 1. Wait for session.ready
+      await new Promise<void>((resolve, reject) => {
+        sessionReadyResolver = resolve;
+        sessionReadyRejecter = reject;
+        const cancelAuthTimeout = scheduleBgSafeTimeout(() => {
+          if (sessionReadyRejecter) {
+            sessionReadyRejecter(new Error('Timeout autentikasi WebSocket kalibrasi (10s).'));
+            sessionReadyResolver = null;
+            sessionReadyRejecter = null;
+          }
+        }, 10_000);
+        const origResolve = resolve;
+        const origReject = reject;
+        sessionReadyResolver = () => {
+          cancelAuthTimeout();
+          origResolve();
+        };
+        sessionReadyRejecter = (err: Error) => {
+          cancelAuthTimeout();
+          origReject(err);
+        };
+      });
+
+      if (isCancelledOrStale()) {
+        return this.getCalibrationState();
+      }
+
+      // 2. Measure live RTT via ping -> pong
+      if (ws.readyState === SOCKET_OPEN) {
+        await new Promise<void>((resolve) => {
+          const cancelPingTimeout = scheduleBgSafeTimeout(() => {
+            pingResolver = null;
+            resolve();
+          }, 1800);
+          pingResolver = () => {
+            cancelPingTimeout();
+            resolve();
+          };
+          pingSentPerf = getPerfNow();
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            cancelPingTimeout();
+            pingResolver = null;
+            resolve();
+          }
+        });
+      }
+
+      if (isCancelledOrStale()) {
+        return this.getCalibrationState();
+      }
+
+      // 3. Join room for calibration (prefer isolated room first to keep probe invisible)
+      this.calibrationState.phase = 'joining_room';
+      this.calibrationState.statusMessage = 'Menyiapkan room uji kalibrasi...';
+      this.broadcastNow();
+
+      const candidateRooms: string[] = [];
+      const isolatedRoom = `calib_${crypto.randomUUID().slice(0, 4)}`;
+      candidateRooms.push(isolatedRoom);
+      const prefRoom = params.preferredRoom?.trim() || this.duelConfig.arenaRoom.trim();
+      if (prefRoom && !candidateRooms.some((r) => r.toLowerCase() === prefRoom.toLowerCase())) {
+        candidateRooms.push(prefRoom);
+      }
+      if (!candidateRooms.some((r) => r.toLowerCase() === 'lobby')) {
+        candidateRooms.push('lobby');
+      }
+
+      let joined = false;
+      for (const candidate of candidateRooms) {
+        if (isCancelledOrStale() || wsClosedOverall || ws.readyState !== SOCKET_OPEN) break;
+        const res = await tryJoinRoom(candidate);
+        if (res.ok) {
+          activeRoom = candidate;
+          joined = true;
+          break;
+        }
+      }
+
+      if (!joined) {
+        if (isCancelledOrStale()) return this.getCalibrationState();
+        throw new Error('Gagal masuk room uji untuk kalibrasi sendkick.');
+      }
+
+      // 4. Stepped 500ms burst calibration toward hidden target
+      this.calibrationState.phase = 'probing';
+      this.calibrationState.statusMessage = 'Menguji batas limit realtime sendkick/500ms...';
+      this.broadcastNow();
+
+      const batchSchedule = [10, 20, 30, 40, 45, 50, 55, 62, 70, 80, 95, 115, 140, 170, 200];
+      const kickFrameJson = JSON.stringify({
+        type: 'room.kick',
+        room: activeRoom,
+        target_username: cleanTarget,
+      });
+
+      let maxCleanBatch = 0;
+      let resolvedLimit: number | null = null;
+      let nonLimitFailures = 0;
+      let lastNonLimitError = '';
+
+      for (let i = 0; i < batchSchedule.length; i++) {
+        if (isCancelledOrStale() || wsClosedOverall || ws.readyState !== SOCKET_OPEN) {
+          break;
+        }
+
+        const batchSize = batchSchedule[i];
+        this.calibrationState.currentBatchSize = batchSize;
+        this.calibrationState.statusMessage = `Tahap #${i + 1}: menguji ${batchSize} sendkick / 500ms...`;
+        this.broadcastNow();
+
+        stepQueued = 0;
+        stepRateLimited = 0;
+        stepOtherError = 0;
+        stepLastError = '';
+        stepClosed = false;
+        let stepSent = 0;
+
+        const batchStartPerf = getPerfNow();
+        // Spread frames gently (~1ms each, capped <= 180ms total) so all fit inside one 500ms window
+        // while allowing inbound rate-limit / disconnect frames to interrupt mid-burst.
+        const spacingMs = batchSize <= 60 ? 1 : 0.5;
+
+        for (let k = 0; k < batchSize; k++) {
+          if (
+            isCancelledOrStale() ||
+            wsClosedOverall ||
+            stepClosed ||
+            stepRateLimited > 0 ||
+            ws.readyState !== SOCKET_OPEN
+          ) {
+            break;
+          }
+          try {
+            ws.send(kickFrameJson);
+            stepSent += 1;
+            this.calibrationState.totalSent += 1;
+          } catch {
+            stepClosed = true;
+            wsClosedOverall = true;
+            break;
+          }
+          if (k + 1 < batchSize) {
+            if (spacingMs >= 1) {
+              await this.calibrationSleep(1, runToken);
+            } else if (k % 2 === 1) {
+              await this.calibrationSleep(1, runToken);
+            }
+          }
+        }
+
+        // Wait for queued/error acknowledgments of this burst
+        const rttEstimate = this.calibrationState.rttMs ?? 80;
+        const maxAckWaitMs = Math.max(850, rttEstimate * 4 + 350);
+        const ackDeadlinePerf = getPerfNow() + maxAckWaitMs;
+
+        while (
+          !isCancelledOrStale() &&
+          !stepClosed &&
+          stepRateLimited === 0 &&
+          stepQueued + stepRateLimited + stepOtherError < stepSent
+        ) {
+          const rem = ackDeadlinePerf - getPerfNow();
+          if (rem <= 0) break;
+          await new Promise<void>((resolve) => {
+            const cancelWait = scheduleBgSafeTimeout(() => {
+              stepNotify = null;
+              resolve();
+            }, Math.min(rem, 120));
+            stepNotify = () => {
+              cancelWait();
+              stepNotify = null;
+              resolve();
+            };
+          });
+        }
+
+        // If rate limit or close triggered, pause briefly so any in-flight queued frames arrive
+        if ((stepRateLimited > 0 || stepClosed) && !isCancelledOrStale()) {
+          await this.calibrationSleep(220, runToken);
+        }
+
+        const stepDurationMs = Math.max(1, Math.round(getPerfNow() - batchStartPerf));
+        const hitLimit = stepRateLimited > 0 || stepClosed || wsClosedOverall;
+
+        if (hitLimit) {
+          // If the very first small batch hit rate limit with 0 queued and socket is still open,
+          // wait for the 500ms window to reset and probe a tiny 5-kick batch before deciding.
+          if (i === 0 && maxCleanBatch === 0 && stepQueued === 0 && !wsClosedOverall && ws.readyState === SOCKET_OPEN) {
+            await this.calibrationSleep(700, runToken);
+            if (!isCancelledOrStale() && ws.readyState === SOCKET_OPEN) {
+              stepQueued = 0;
+              stepRateLimited = 0;
+              stepOtherError = 0;
+              stepClosed = false;
+              let probeSent = 0;
+              for (let p = 0; p < 5; p++) {
+                if (stepRateLimited > 0 || ws.readyState !== SOCKET_OPEN) break;
+                ws.send(kickFrameJson);
+                probeSent += 1;
+                this.calibrationState.totalSent += 1;
+                await this.calibrationSleep(2, runToken);
+              }
+              await this.calibrationSleep(Math.max(400, rttEstimate * 3), runToken);
+              const stepRecord: CalibrationStepResult = {
+                step: this.calibrationState.steps.length + 1,
+                batchSize: probeSent,
+                sent: probeSent,
+                queued: stepQueued,
+                rateLimited: stepRateLimited,
+                durationMs: Math.max(1, Math.round(getPerfNow() - batchStartPerf)),
+                status: 'limit_hit',
+              };
+              this.calibrationState.steps.push(stepRecord);
+              resolvedLimit = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, stepQueued || 1));
+              break;
+            }
+          }
+
+          const stepRecord: CalibrationStepResult = {
+            step: this.calibrationState.steps.length + 1,
+            batchSize,
+            sent: stepSent,
+            queued: stepQueued,
+            rateLimited: Math.max(stepRateLimited, stepClosed ? 1 : 0),
+            durationMs: stepDurationMs,
+            status: 'limit_hit',
+          };
+          this.calibrationState.steps.push(stepRecord);
+
+          const candidate =
+            stepQueued > 0 ? Math.max(maxCleanBatch, stepQueued) : maxCleanBatch;
+          resolvedLimit = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, candidate || 1));
+          break;
+        }
+
+        // Check for pure non-rate-limit errors (e.g., server blocks self-kick without rate limiting)
+        if (stepQueued === 0 && stepOtherError > 0) {
+          nonLimitFailures += 1;
+          lastNonLimitError = stepLastError;
+          this.calibrationState.steps.push({
+            step: this.calibrationState.steps.length + 1,
+            batchSize,
+            sent: stepSent,
+            queued: 0,
+            rateLimited: 0,
+            durationMs: stepDurationMs,
+            status: 'stopped',
+          });
+          if (nonLimitFailures >= 5 || batchSize >= 62) {
+            throw new Error(
+              `Server menolak sendkick uji tanpa mencapai rate limit (${lastNonLimitError || 'rejected'}).`
+            );
+          }
+        } else {
+          nonLimitFailures = 0;
+          const confirmedThisStep = stepQueued > 0 ? stepQueued : stepSent;
+          maxCleanBatch = Math.max(maxCleanBatch, Math.min(batchSize, confirmedThisStep));
+          this.calibrationState.maxCleanBatch = maxCleanBatch;
+          this.calibrationState.steps.push({
+            step: this.calibrationState.steps.length + 1,
+            batchSize,
+            sent: stepSent,
+            queued: stepQueued,
+            rateLimited: 0,
+            durationMs: stepDurationMs,
+            status: 'passed',
+          });
+          this.broadcastNow();
+        }
+
+        // If we cleared 200/500ms cleanly, cap at 200
+        if (batchSize >= KICK_RATE_LIMIT_MAX && maxCleanBatch >= KICK_RATE_LIMIT_MAX) {
+          resolvedLimit = KICK_RATE_LIMIT_MAX;
+          break;
+        }
+
+        // Ensure full 500ms sliding window reset (+200ms safety margin = 700ms) before next batch
+        const elapsedSinceBatchStart = getPerfNow() - batchStartPerf;
+        const cooldownLeftMs = Math.max(150, 700 - elapsedSinceBatchStart);
+        await this.calibrationSleep(cooldownLeftMs, runToken);
+      }
+
+      if (isCancelledOrStale()) {
+        return this.getCalibrationState();
+      }
+
+      if (resolvedLimit === null) {
+        if (maxCleanBatch > 0) {
+          resolvedLimit = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, maxCleanBatch));
+        } else {
+          throw new Error('Tidak dapat menentukan batas limit kick realtime.');
+        }
+      }
+
+      // 5. Apply detected limit to KICK LIMIT & logout calibration WebSocket automatically
+      this.calibrationState.detectedLimit = resolvedLimit;
+      this.updateDuelConfig({ kickLimit: resolvedLimit });
+      if (!this.duelRun.running) {
+        this.duelRun.limit = resolvedLimit;
+      }
+      this.calibrationState.appliedLimit = resolvedLimit;
+
+      this.closeCalibrationSocket(activeRoom);
+      this.calibrationState.running = false;
+      this.calibrationState.phase = 'completed';
+      this.calibrationState.finishedAtMs = Date.now();
+      this.calibrationState.statusMessage = `Limit realtime terdeteksi: ${resolvedLimit} sendkick/500ms · Diterapkan ke KICK LIMIT · WebSocket kalibrasi telah logout otomatis.`;
+      this.broadcastNow();
+      return this.getCalibrationState();
+    } catch (err) {
+      if (isCancelledOrStale()) {
+        return this.getCalibrationState();
+      }
+      const errMsg = (err as Error).message || 'Kalibrasi gagal.';
+      this.closeCalibrationSocket(activeRoom);
+      this.calibrationState.running = false;
+      this.calibrationState.phase = 'error';
+      this.calibrationState.error = errMsg;
+      this.calibrationState.statusMessage = `${errMsg} · WebSocket kalibrasi telah logout otomatis.`;
+      this.calibrationState.finishedAtMs = Date.now();
+      this.broadcastNow();
+      return this.getCalibrationState();
+    }
+  }
+
   public destroy(): void {
     if (this.autoListTimer) {
       clearInterval(this.autoListTimer);
       this.autoListTimer = null;
     }
+    this.stopKickLimitCalibration(false);
     this.disconnectAll();
     this.activeDuelSession = null;
     this.logoutBank();
