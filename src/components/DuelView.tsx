@@ -713,6 +713,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       return;
     }
 
+    if (focusedFieldRef.current === 'autoListMs') {
+      focusedFieldRef.current = null;
+    }
+
     const key = String(kickCountdown.startedAtMs);
     if (resetGuardRef.current.active) {
       const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
@@ -763,12 +767,23 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       return;
     }
     const key = String(kickCountdown.startedAtMs);
-    if (
-      resetGuardRef.current.active &&
-      key === resetGuardRef.current.prevKey &&
-      Date.now() - resetGuardRef.current.requestedAtMs <= 1500
-    ) {
-      return;
+    if (resetGuardRef.current.active) {
+      const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
+      const newVote = key !== resetGuardRef.current.prevKey;
+      if (!expired && !newVote) {
+        return;
+      }
+      resetGuardRef.current.active = false;
+    }
+
+    if (syncedCountdownKeyRef.current !== key || localDeadlinePerfRef.current <= 0) {
+      const baseRem = Math.max(0, kickCountdown.remainingMs ?? kickCountdown.durationMs);
+      const snapWall = snapshotReceivedAtWall ?? Date.now();
+      syncedCountdownKeyRef.current = key;
+      anchorSnapshotPerfRef.current = snapshotReceivedAtPerf;
+      anchorSnapshotWallRef.current = snapWall;
+      localDeadlinePerfRef.current = snapshotReceivedAtPerf + baseRem;
+      localDeadlineWallRef.current = snapWall + baseRem;
     }
 
     const tick = () => {
@@ -794,6 +809,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     };
 
     tick();
+    const rafId =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(tick)
+        : 0;
     const intervalId = setInterval(tick, 50);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
@@ -806,6 +825,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     window.addEventListener('focus', onVisChange);
 
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisChange);
       window.removeEventListener('pageshow', onVisChange);

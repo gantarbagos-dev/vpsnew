@@ -104,6 +104,7 @@ interface BgTimerWorkerState {
   callbacks: Map<number, () => void>;
   blobUrl: string;
   revoked: boolean;
+  verified: boolean;
 }
 
 let bgTimerWorkerState: BgTimerWorkerState | null | undefined;
@@ -125,7 +126,9 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
       'self.onmessage = function(e) {',
       '  const d = e.data;',
       '  if (!d) return;',
-      '  if (d.op === "set") {',
+      '  if (d.op === "ping") {',
+      '    self.postMessage(-1);',
+      '  } else if (d.op === "set") {',
       '    const id = d.id;',
       '    const h = setTimeout(function() { t.delete(id); self.postMessage(id); }, d.ms);',
       '    t.set(id, h);',
@@ -144,6 +147,7 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
       callbacks,
       blobUrl,
       revoked: false,
+      verified: false,
     };
     const revokeBlob = () => {
       if (state.revoked) return;
@@ -155,8 +159,10 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
       }
     };
     worker.onmessage = (ev: MessageEvent<number>) => {
+      state.verified = true;
       revokeBlob();
       const id = ev.data;
+      if (id === -1) return;
       const cb = callbacks.get(id);
       if (cb) {
         callbacks.delete(id);
@@ -178,6 +184,13 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
         setTimeout(cb, 1);
       }
     };
+    try {
+      worker.postMessage({ op: 'ping' });
+    } catch {
+      revokeBlob();
+      bgTimerWorkerState = null;
+      return null;
+    }
     bgTimerWorkerState = state;
     return bgTimerWorkerState;
   } catch {
@@ -189,7 +202,7 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
 function scheduleBgSafeTimeout(cb: () => void, delayMs: number): () => void {
   const safeMs = Math.max(1, Math.ceil(delayMs));
   const workerState = getBgTimerWorker();
-  if (workerState) {
+  if (workerState && workerState.verified) {
     try {
       const id = workerState.nextId++;
       workerState.callbacks.set(id, cb);
@@ -606,14 +619,20 @@ export class MigBotEngine {
   public registerUiClient(ws: EngineSocket): void {
     this.clients.add(ws);
     this.sendSnapshotToClient(ws);
-    ws.on('close', () => {
+    const cleanup = () => {
       this.clients.delete(ws);
-    });
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
   }
 
   private sendSnapshotToClient(ws: EngineSocket): void {
     if (ws.readyState === SOCKET_OPEN) {
-      ws.send(JSON.stringify({ type: 'snapshot', data: this.getSnapshot() }));
+      try {
+        ws.send(JSON.stringify({ type: 'snapshot', data: this.getSnapshot() }));
+      } catch {
+        this.clients.delete(ws);
+      }
     }
   }
 
@@ -624,12 +643,22 @@ export class MigBotEngine {
     }
     const snap = this.getSnapshot();
     for (const listener of this.snapshotListeners) {
-      try { listener(snap); } catch {}
+      try {
+        listener(snap);
+      } catch {
+        // ignore
+      }
     }
     const payload = JSON.stringify({ type: 'snapshot', data: snap });
-    for (const client of this.clients) {
+    for (const client of Array.from(this.clients)) {
       if (client.readyState === SOCKET_OPEN) {
-        client.send(payload);
+        try {
+          client.send(payload);
+        } catch {
+          this.clients.delete(client);
+        }
+      } else {
+        this.clients.delete(client);
       }
     }
   }
@@ -2129,6 +2158,31 @@ export class MigBotEngine {
     return Math.max(0, Math.round(this.countdownEndsAtPerfMs - perfNow));
   }
 
+  private getDesignatedCountdownDetectorBot(roomLower: string): InternalBotSession | null {
+    const readyTroops = Array.from(this.bots.values())
+      .filter((b) => b.role === 'troop' && b.status === 'ready')
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999) || a.id.localeCompare(b.id));
+    if (readyTroops.length === 0) return null;
+
+    if (roomLower) {
+      const joinedInRoom = readyTroops.find((b) =>
+        Array.from(b.joinedRooms).some((r) => r.trim().toLowerCase() === roomLower)
+      );
+      if (joinedInRoom) return joinedInRoom;
+
+      const notKickedFromRoom = readyTroops.find((b) => !b.kickedFromRooms.has(roomLower));
+      if (notKickedFromRoom) return notKickedFromRoom;
+    }
+
+    return readyTroops[0];
+  }
+
+  private isDesignatedCountdownDetector(bot: InternalBotSession, roomLower: string): boolean {
+    if (bot.role !== 'troop' || bot.status !== 'ready') return false;
+    const designated = this.getDesignatedCountdownDetectorBot(roomLower);
+    return designated?.id === bot.id;
+  }
+
   private handleInboundFrame(bot: InternalBotSession, msg: Record<string, unknown>): void {
     const recvPerfMs = getPerfNow();
     const recvWallMs = Date.now();
@@ -2383,6 +2437,8 @@ export class MigBotEngine {
         combinedStatus.includes('must wait') ||
         combinedStatus.includes('cooldown');
 
+      const isDetector = this.isDesignatedCountdownDetector(bot, roomLower);
+
       if (explicitInactive) {
         const kickedSubject =
           (typeof data.target_username === 'string' && data.target_username.trim()) ||
@@ -2408,6 +2464,7 @@ export class MigBotEngine {
           }
         }
         if (
+          isDetector &&
           this.kickCountdown.active &&
           this.kickCountdown.room.toLowerCase() === roomLower
         ) {
@@ -2428,6 +2485,10 @@ export class MigBotEngine {
           this.kickCountdownHasExplicitMs = false;
           this.broadcastNow();
         }
+        return;
+      }
+
+      if (!isDetector) {
         return;
       }
 
@@ -3000,7 +3061,10 @@ export class MigBotEngine {
           lowerText.includes('must wait') ||
           lowerText.includes('cooldown');
 
+        const isTextCountdownDetector = this.isDesignatedCountdownDetector(bot, roomLower);
+
         if (
+          isTextCountdownDetector &&
           isSystemish &&
           !isVoteNonStartNotice &&
           /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote)\b/i.test(
@@ -3038,7 +3102,7 @@ export class MigBotEngine {
               null
             );
           }
-        } else if (isSystemish && isVoteEndNotice) {
+        } else if (isTextCountdownDetector && isSystemish && isVoteEndNotice) {
           if (
             this.kickCountdown.active &&
             this.kickCountdown.room.toLowerCase() === roomLower

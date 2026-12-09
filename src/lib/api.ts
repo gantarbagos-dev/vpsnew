@@ -269,11 +269,13 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   const [loading, setLoading] = useState(false);
   const wsOpenRef = useRef(false);
   const lastWsMessageAtWallRef = useRef(0);
+  const lastWsSnapshotAtWallRef = useRef(0);
 
   useEffect(() => {
     if (!enabled || !authToken) {
       wsOpenRef.current = false;
       lastWsMessageAtWallRef.current = 0;
+      lastWsSnapshotAtWallRef.current = 0;
       setSnapshot(EMPTY_SNAPSHOT);
       setBridgeConnected(false);
       setLoading(false);
@@ -420,8 +422,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         socket.send(JSON.stringify({ type: 'auth', token: authToken }));
         setBridgeConnected(true);
         setLoading(false);
-        pingInterval = setInterval(() => sendHeartbeatPing(false), 20000);
-        if (isReconnect) {
+        pingInterval = setInterval(() => sendHeartbeatPing(true), 12000);
+        if (isReconnect || Date.now() - lastFetchAtWall > 800) {
           fetchState(true);
         }
       };
@@ -441,6 +443,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
             data?: EngineSnapshot;
           };
           if (parsed.type === 'snapshot' && parsed.data) {
+            lastWsSnapshotAtWallRef.current = recvWall;
             setSnapshotReceivedAtPerf(recvPerf);
             setSnapshotReceivedAtWall(recvWall);
             setSnapshot(parsed.data);
@@ -590,7 +593,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   }, [hasPendingTransition, enabled, authToken]);
 
   const needsActiveSync =
-    hasPendingTransition || postActionSyncActive || (!bridgeConnected && hasReadySession);
+    hasPendingTransition || postActionSyncActive || hasReadySession;
 
   useEffect(() => {
     if (!enabled || !authToken || isApkLocalMode() || !needsActiveSync) {
@@ -599,15 +602,17 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
     let cancelled = false;
     let inFlight = false;
-    const pollMs = hasPendingTransition || postActionSyncActive ? 600 : 1200;
+    const isUrgent = hasPendingTransition || postActionSyncActive;
+    const pollMs = isUrgent ? 500 : bridgeConnected ? 1200 : 900;
 
     const syncIfStale = () => {
       if (cancelled || inFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      const wsHealthyRecently =
+      const snapshotFreshWindowMs = isUrgent ? 450 : 1000;
+      const wsSnapshotRecentlyReceived =
         wsOpenRef.current &&
-        Date.now() - lastWsMessageAtWallRef.current < 800;
-      if (wsHealthyRecently) return;
+        Date.now() - lastWsSnapshotAtWallRef.current < snapshotFreshWindowMs;
+      if (wsSnapshotRecentlyReceived) return;
       inFlight = true;
       refreshEngineSnapshot().finally(() => {
         inFlight = false;
@@ -622,7 +627,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       clearTimeout(initialTimer);
       clearInterval(pollInterval);
     };
-  }, [enabled, authToken, needsActiveSync, hasPendingTransition, postActionSyncActive]);
+  }, [enabled, authToken, needsActiveSync, hasPendingTransition, postActionSyncActive, bridgeConnected]);
 
   return {
     snapshot,
