@@ -254,6 +254,8 @@ export const FlatView: React.FC<FlatViewProps> = React.memo(({
               <span className={theme.isDark ? 'text-rose-400' : 'text-rose-600'}>
                 Bank error: {bankBot.lastError}
               </span>
+            ) : bankBot.status === 'disconnected' ? (
+              <span className={theme.textMuted}>Bank terputus.</span>
             ) : (
               <span className={theme.isDark ? 'text-amber-400' : 'text-amber-600'}>
                 Bank status: {bankBot.status}...
@@ -308,22 +310,23 @@ export const FlatView: React.FC<FlatViewProps> = React.memo(({
               <div className={`max-h-[340px] divide-y overflow-y-auto ${theme.cardBorder}`}>
                 {displayRows.map((row) => {
                   const bot = bots.find((b) => b.id === row.botId);
-                  const isReady = bot?.status === 'ready';
+                  const dotClass =
+                    bot?.status === 'ready'
+                      ? 'bg-emerald-500'
+                      : bot?.status === 'connecting' || bot?.status === 'authenticating'
+                        ? 'bg-amber-400 animate-pulse'
+                        : bot?.status === 'error' || bot?.status === 'replaced'
+                          ? 'bg-rose-500'
+                          : theme.isDark
+                            ? 'bg-slate-600'
+                            : 'bg-slate-300';
                   return (
                     <div
                       key={row.botId}
                       className="grid grid-cols-12 items-center px-3 py-2.5 text-xs font-mono"
                     >
                       <div className="col-span-2 flex items-center gap-1.5">
-                        <span
-                          className={`h-2.5 w-2.5 rounded-full ${
-                            isReady
-                              ? 'bg-emerald-500'
-                              : theme.isDark
-                                ? 'bg-slate-600'
-                                : 'bg-slate-300'
-                          }`}
-                        />
+                        <span className={`h-2.5 w-2.5 rounded-full ${dotClass}`} />
                         <span className="text-[11px]">{row.slotIndex ?? '-'}</span>
                       </div>
                       <div className="col-span-4 truncate">{row.username}</div>

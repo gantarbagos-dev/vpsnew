@@ -1130,16 +1130,16 @@ export async function localApiRequest<T = unknown>(
     return { ok: true, users, allowedUsers: users.map((u) => u.username) } as T;
   }
 
-  if (url === '/api/state' && method === 'GET') {
+  if (pathname === '/api/state' && method === 'GET') {
     return engine.getSnapshot() as T;
   }
-  if (url === '/api/troops/login-all' && method === 'POST') {
+  if (pathname === '/api/troops/login-all' && method === 'POST') {
     const slots = rec.slots as Array<{ slotIndex: number; username: string; password: string }>;
     if (!Array.isArray(slots)) throw new Error('Data slot troop tidak valid.');
     const bots = engine.syncTroopSlotsAndLogin(slots, rec.connectNow !== false);
     return { ok: true, count: bots.length, bots, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/bots' && method === 'POST') {
+  if (pathname === '/api/bots' && method === 'POST') {
     const bot = engine.addBot(
       String(rec.username ?? ''),
       String(rec.password ?? ''),
@@ -1148,15 +1148,15 @@ export async function localApiRequest<T = unknown>(
     );
     return { ok: true, bot, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/bots/connect-all' && method === 'POST') {
+  if (pathname === '/api/bots/connect-all' && method === 'POST') {
     engine.connectAll();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/bots/disconnect-all' && method === 'POST') {
+  if (pathname === '/api/bots/disconnect-all' && method === 'POST') {
     engine.disconnectAll();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/bots/ping' && method === 'POST') {
+  if (pathname === '/api/bots/ping' && method === 'POST') {
     if (typeof rec.botId === 'string' && rec.botId) {
       engine.pingBot(rec.botId);
       return { ok: true, count: 1 } as T;
@@ -1164,32 +1164,32 @@ export async function localApiRequest<T = unknown>(
     const count = engine.pingAll();
     return { ok: true, count } as T;
   }
-  const botConnectMatch = /^\/api\/bots\/([^/]+)\/connect$/.exec(url);
+  const botConnectMatch = /^\/api\/bots\/([^/]+)\/connect$/.exec(pathname);
   if (botConnectMatch && method === 'POST') {
     engine.connectBot(decodeURIComponent(botConnectMatch[1]));
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  const botDisconnectMatch = /^\/api\/bots\/([^/]+)\/disconnect$/.exec(url);
+  const botDisconnectMatch = /^\/api\/bots\/([^/]+)\/disconnect$/.exec(pathname);
   if (botDisconnectMatch && method === 'POST') {
     engine.disconnectBot(decodeURIComponent(botDisconnectMatch[1]));
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  const botDeleteMatch = /^\/api\/bots\/([^/]+)$/.exec(url);
+  const botDeleteMatch = /^\/api\/bots\/([^/]+)$/.exec(pathname);
   if (botDeleteMatch && method === 'DELETE') {
     engine.removeBot(decodeURIComponent(botDeleteMatch[1]));
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
-  if (url === '/api/bank/login' && method === 'POST') {
+  if (pathname === '/api/bank/login' && method === 'POST') {
     const bank = engine.loginBank(String(rec.username ?? ''), String(rec.password ?? ''));
     return { ok: true, bank, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/bank/logout' && method === 'POST') {
+  if (pathname === '/api/bank/logout' && method === 'POST') {
     engine.logoutBank();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
-  if (url === '/api/rooms/join' && method === 'POST') {
+  if (pathname === '/api/rooms/join' && method === 'POST') {
     const room = String(rec.room ?? '');
     if (typeof rec.botId === 'string' && rec.botId) {
       if (!room) throw new Error('Nama room wajib diisi.');
@@ -1199,7 +1199,7 @@ export async function localApiRequest<T = unknown>(
     const dispatched = engine.joinRoomAll(room);
     return { ok: true, dispatched, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/rooms/leave' && method === 'POST') {
+  if (pathname === '/api/rooms/leave' && method === 'POST') {
     const room = String(rec.room ?? '');
     if (typeof rec.botId === 'string' && rec.botId) {
       if (!room) throw new Error('Nama room wajib diisi.');
@@ -1209,7 +1209,7 @@ export async function localApiRequest<T = unknown>(
     const dispatched = engine.leaveRoomAll(room);
     return { ok: true, dispatched, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/rooms/participants' && method === 'POST') {
+  if (pathname === '/api/rooms/participants' && method === 'POST') {
     const room = String(rec.room ?? '');
     engine.fetchParticipants(
       room,
@@ -1218,42 +1218,42 @@ export async function localApiRequest<T = unknown>(
     );
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/rooms/message' && method === 'POST') {
+  if (pathname === '/api/rooms/message' && method === 'POST') {
     if (typeof rec.botId !== 'string' || !rec.botId) throw new Error('Pilih bot pengirim.');
     engine.sendRoomMessage(rec.botId, String(rec.room ?? ''), String(rec.message ?? ''));
     return { ok: true } as T;
   }
 
-  if (url === '/api/duel/kick-all' && method === 'POST') {
+  if (pathname === '/api/duel/kick-all' && method === 'POST') {
     const result = await engine.startKickAll(rec as Partial<DuelKickSettings>);
     return { ok: true, ...result, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/duel/stop' && method === 'POST') {
+  if (pathname === '/api/duel/stop' && method === 'POST') {
     engine.stopKickAll();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/duel/config' && method === 'POST') {
+  if (pathname === '/api/duel/config' && method === 'POST') {
     const updated = engine.updateDuelConfig(rec as Partial<DuelKickSettings>);
     return { ok: true, duelConfig: updated, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/duel/countdown/reset' && method === 'POST') {
+  if (pathname === '/api/duel/countdown/reset' && method === 'POST') {
     engine.resetKickCountdown();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
-  if (url === '/api/duel/countdown/trigger' && method === 'POST') {
+  if (pathname === '/api/duel/countdown/trigger' && method === 'POST') {
     const triggered = engine.checkAndTriggerCountdownKick(
       typeof rec.timerKickAllMs === 'number' ? rec.timerKickAllMs : undefined
     );
     return { ok: true, triggered } as T;
   }
-  if (url === '/api/duel/targets/unkick' && method === 'POST') {
+  if (pathname === '/api/duel/targets/unkick' && method === 'POST') {
     if (typeof rec.username === 'string' && rec.username) {
       engine.unmarkTargetKicked(rec.username);
     }
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
 
-  if (url === '/api/wallet/balance' && method === 'POST') {
+  if (pathname === '/api/wallet/balance' && method === 'POST') {
     if (typeof rec.botId === 'string' && rec.botId) {
       engine.fetchWalletBalance(rec.botId);
     } else {
@@ -1261,7 +1261,7 @@ export async function localApiRequest<T = unknown>(
     }
     return { ok: true } as T;
   }
-  if (url === '/api/wallet/transfer' && method === 'POST') {
+  if (pathname === '/api/wallet/transfer' && method === 'POST') {
     if (typeof rec.botId !== 'string' || !rec.botId) throw new Error('Pilih akun pengirim.');
     const usedKey = engine.transferWallet({
       botId: rec.botId,
@@ -1273,26 +1273,26 @@ export async function localApiRequest<T = unknown>(
     return { ok: true, idempotencyKey: usedKey } as T;
   }
 
-  if (url === '/api/flat/run' && method === 'POST') {
+  if (pathname === '/api/flat/run' && method === 'POST') {
     await engine.runFlatTopup({ pin: String(rec.pin ?? ''), targetCr: Number(rec.targetCr) });
     return { ok: true } as T;
   }
-  if (url === '/api/flat/even-out' && method === 'POST') {
+  if (pathname === '/api/flat/even-out' && method === 'POST') {
     await engine.runEvenOutBalance({ pinTroop: String(rec.pinTroop ?? '') });
     return { ok: true } as T;
   }
 
-  if (url === '/api/raw' && method === 'POST') {
+  if (pathname === '/api/raw' && method === 'POST') {
     if (typeof rec.botId !== 'string' || !rec.botId) throw new Error('Pilih bot terlebih dahulu.');
     if (!rec.payload || typeof rec.payload !== 'object') throw new Error('Payload JSON tidak valid.');
     engine.sendRawFrame(rec.botId, rec.payload as Record<string, unknown>);
     return { ok: true } as T;
   }
-  if (url === '/api/logs/clear' && method === 'POST') {
+  if (pathname === '/api/logs/clear' && method === 'POST') {
     engine.clearLogs();
     return { ok: true } as T;
   }
-  if (url === '/api/stats/reset' && method === 'POST') {
+  if (pathname === '/api/stats/reset' && method === 'POST') {
     engine.resetStats();
     return { ok: true } as T;
   }

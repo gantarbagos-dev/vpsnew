@@ -47,6 +47,9 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
 type SnapshotListener = (snapshot: EngineSnapshot) => void;
 const snapshotListeners = new Set<SnapshotListener>();
 
+type PostActionSyncListener = (durationMs: number) => void;
+const postActionSyncListeners = new Set<PostActionSyncListener>();
+
 export function pushEngineSnapshot(snapshot: EngineSnapshot): void {
   for (const listener of snapshotListeners) {
     try {
@@ -55,6 +58,42 @@ export function pushEngineSnapshot(snapshot: EngineSnapshot): void {
       // ignore listener errors
     }
   }
+}
+
+function triggerPostActionSync(durationMs = 2400): void {
+  for (const listener of postActionSyncListeners) {
+    try {
+      listener(durationMs);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function shouldTriggerPostActionSync(url: string, method: 'GET' | 'POST' | 'DELETE'): boolean {
+  if (method !== 'POST') return false;
+  const pathname = url.split('?')[0];
+  if (
+    pathname === '/api/troops/login-all' ||
+    pathname === '/api/bots' ||
+    pathname === '/api/bots/connect-all' ||
+    pathname === '/api/bots/ping' ||
+    pathname === '/api/bank/login' ||
+    pathname === '/api/rooms/join' ||
+    pathname === '/api/rooms/leave' ||
+    pathname === '/api/rooms/participants' ||
+    pathname === '/api/wallet/balance' ||
+    pathname === '/api/wallet/transfer' ||
+    pathname === '/api/flat/run' ||
+    pathname === '/api/flat/even-out' ||
+    pathname === '/api/duel/kick-all' ||
+    pathname === '/api/duel/stop' ||
+    pathname === '/api/duel/countdown/reset' ||
+    pathname === '/api/duel/countdown/trigger'
+  ) {
+    return true;
+  }
+  return /^\/api\/bots\/[^/]+\/connect$/.test(pathname);
 }
 
 export async function apiRequest<T = unknown>(
@@ -114,6 +153,9 @@ export async function apiRequest<T = unknown>(
     Array.isArray(data.snapshot.bots)
   ) {
     pushEngineSnapshot(data.snapshot);
+  }
+  if (shouldTriggerPostActionSync(url, method)) {
+    triggerPostActionSync(2400);
   }
   return data;
 }
@@ -204,9 +246,13 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   );
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [loading, setLoading] = useState(false);
+  const wsOpenRef = useRef(false);
+  const lastWsSnapshotAtPerfRef = useRef(0);
 
   useEffect(() => {
     if (!enabled || !authToken) {
+      wsOpenRef.current = false;
+      lastWsSnapshotAtPerfRef.current = 0;
       setSnapshot(EMPTY_SNAPSHOT);
       setBridgeConnected(false);
       setLoading(false);
@@ -221,10 +267,12 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     snapshotListeners.add(applySnapshot);
 
     if (isApkLocalMode()) {
+      wsOpenRef.current = true;
       setBridgeConnected(true);
       setLoading(false);
       const unsubLocal = subscribeLocalEngine(applySnapshot);
       return () => {
+        wsOpenRef.current = false;
         snapshotListeners.delete(applySnapshot);
         unsubLocal();
       };
@@ -234,7 +282,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     let ws: WebSocket | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
     let lastFetchAtPerf = 0;
-    let lastWsSnapshotAtPerf = 0;
+    wsOpenRef.current = false;
+    lastWsSnapshotAtPerfRef.current = 0;
     setLoading(true);
 
     const clearHeartbeat = () => {
@@ -289,6 +338,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
       socket.onopen = () => {
         if (!active || ws !== socket) return;
+        wsOpenRef.current = true;
         socket.send(JSON.stringify({ type: 'auth', token: authToken }));
         setBridgeConnected(true);
         setLoading(false);
@@ -304,7 +354,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
             data?: EngineSnapshot;
           };
           if (parsed.type === 'snapshot' && parsed.data) {
-            lastWsSnapshotAtPerf = recvPerf;
+            lastWsSnapshotAtPerfRef.current = recvPerf;
             setSnapshotReceivedAtPerf(recvPerf);
             setSnapshot(parsed.data);
           }
@@ -315,6 +365,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
       socket.onclose = (ev) => {
         if (ws === socket) {
+          wsOpenRef.current = false;
           clearHeartbeat();
           ws = null;
         }
@@ -339,7 +390,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       if (!active || document.visibilityState !== 'visible') return;
       const wsHealthyRecently =
         ws?.readyState === WebSocket.OPEN &&
-        performance.now() - lastWsSnapshotAtPerf < 2500;
+        performance.now() - lastWsSnapshotAtPerfRef.current < 2500;
       if (!wsHealthyRecently) {
         fetchState();
       }
@@ -352,6 +403,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
     return () => {
       active = false;
+      wsOpenRef.current = false;
       snapshotListeners.delete(applySnapshot);
       window.removeEventListener('focus', onVisibleOrFocused);
       document.removeEventListener('visibilitychange', onVisibleOrFocused);
@@ -364,6 +416,89 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       ws = null;
     };
   }, [enabled, authToken]);
+
+  const hasPendingTransition =
+    snapshot.bots.some((b) => b.status === 'connecting' || b.status === 'authenticating') ||
+    snapshot.bankBot?.status === 'connecting' ||
+    snapshot.bankBot?.status === 'authenticating' ||
+    snapshot.duelRun.running ||
+    snapshot.flatRun.running ||
+    snapshot.kickCountdown.active;
+
+  const [postActionSyncActive, setPostActionSyncActive] = useState(false);
+  const postActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevPendingTransitionRef = useRef(false);
+
+  useEffect(() => {
+    if (!enabled || !authToken || isApkLocalMode()) {
+      setPostActionSyncActive(false);
+      if (postActionTimerRef.current) {
+        clearTimeout(postActionTimerRef.current);
+        postActionTimerRef.current = null;
+      }
+      return;
+    }
+
+    const activateBurst = (durationMs: number) => {
+      setPostActionSyncActive(true);
+      if (postActionTimerRef.current) {
+        clearTimeout(postActionTimerRef.current);
+      }
+      postActionTimerRef.current = setTimeout(() => {
+        postActionTimerRef.current = null;
+        setPostActionSyncActive(false);
+      }, durationMs);
+    };
+
+    postActionSyncListeners.add(activateBurst);
+    return () => {
+      postActionSyncListeners.delete(activateBurst);
+      if (postActionTimerRef.current) {
+        clearTimeout(postActionTimerRef.current);
+        postActionTimerRef.current = null;
+      }
+    };
+  }, [enabled, authToken]);
+
+  useEffect(() => {
+    const wasPending = prevPendingTransitionRef.current;
+    prevPendingTransitionRef.current = hasPendingTransition;
+    if (wasPending && !hasPendingTransition && enabled && authToken && !isApkLocalMode()) {
+      triggerPostActionSync(1200);
+    }
+  }, [hasPendingTransition, enabled, authToken]);
+
+  const needsActiveSync = hasPendingTransition || postActionSyncActive;
+
+  useEffect(() => {
+    if (!enabled || !authToken || isApkLocalMode() || !needsActiveSync) {
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const syncIfStale = () => {
+      if (cancelled || inFlight) return;
+      const wsHealthyRecently =
+        wsOpenRef.current &&
+        performance.now() - lastWsSnapshotAtPerfRef.current < 800;
+      if (wsHealthyRecently) return;
+      inFlight = true;
+      refreshEngineSnapshot().finally(() => {
+        inFlight = false;
+      });
+    };
+
+    const initialTimer = setTimeout(syncIfStale, 350);
+    const pollInterval = setInterval(syncIfStale, 600);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(pollInterval);
+    };
+  }, [enabled, authToken, needsActiveSync]);
 
   return { snapshot, snapshotReceivedAtPerf, bridgeConnected, loading };
 }
