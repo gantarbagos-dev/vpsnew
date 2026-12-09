@@ -2011,6 +2011,21 @@ export class MigBotEngine {
     return true;
   }
 
+  private getReliableOneWayNetMs(bot: InternalBotSession): number {
+    const rawRtt = bot.latencyExactMs ?? bot.latencyMs;
+    if (rawRtt === null || !Number.isFinite(rawRtt) || rawRtt <= 0) {
+      return 0;
+    }
+    const rawOneWay = Math.round(rawRtt / 2);
+    if (this.minObservedRttMs !== null && this.minObservedRttMs > 0) {
+      const reasonableCeilingOneWay = Math.round(
+        Math.max(this.minObservedRttMs * 1.5, this.minObservedRttMs + 120) / 2
+      );
+      return Math.max(0, Math.min(600, rawOneWay, Math.max(80, reasonableCeilingOneWay)));
+    }
+    return Math.max(0, Math.min(600, rawOneWay));
+  }
+
   private recordServerTimeSample(
     serverTimeMs: number,
     oneWayLatencyMs = 0,
@@ -2018,34 +2033,27 @@ export class MigBotEngine {
   ): void {
     if (!Number.isFinite(serverTimeMs) || serverTimeMs < 1_577_836_800_000) return;
     const recvWallMs = Date.now();
-    const estimatedServerNow = serverTimeMs + Math.max(0, oneWayLatencyMs);
+    const boundedOneWay = Math.max(0, Math.min(600, oneWayLatencyMs));
+    const estimatedServerNow = serverTimeMs + boundedOneWay;
     const sampleOffset = estimatedServerNow - recvWallMs;
-
-    if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0) {
-      const roundedRtt = Math.round(rttMs);
-      this.recentRttSamples.push(roundedRtt);
-      if (this.recentRttSamples.length > 24) {
-        this.recentRttSamples.shift();
-      }
-      if (this.minObservedRttMs === null || rttMs < this.minObservedRttMs) {
-        this.minObservedRttMs = rttMs;
-      }
-      if (this.maxObservedRttMs === null || rttMs > this.maxObservedRttMs) {
-        this.maxObservedRttMs = rttMs;
-      }
-    }
 
     if (this.serverClockOffsetMs === null) {
       this.serverClockOffsetMs = Math.round(sampleOffset);
     } else {
       const isLowRtt =
         rttMs !== undefined &&
-        this.minObservedRttMs !== null &&
-        rttMs <= this.minObservedRttMs * 1.25 + 15;
-      const weight = rttMs !== undefined ? (isLowRtt ? 0.65 : 0.25) : 0.2;
-      if (Math.abs(sampleOffset - this.serverClockOffsetMs) > 2000 && rttMs !== undefined) {
+        (this.minObservedRttMs === null || rttMs <= this.minObservedRttMs * 1.25 + 15);
+      const isHealthyRtt =
+        rttMs === undefined ||
+        this.minObservedRttMs === null ||
+        rttMs <= Math.max(400, this.minObservedRttMs * 1.8 + 40);
+      if (!isHealthyRtt) {
+        return;
+      }
+      const weight = rttMs !== undefined ? (isLowRtt ? 0.55 : 0.2) : 0.15;
+      if (Math.abs(sampleOffset - this.serverClockOffsetMs) > 2000 && isLowRtt) {
         this.serverClockOffsetMs = Math.round(sampleOffset);
-      } else {
+      } else if (Math.abs(sampleOffset - this.serverClockOffsetMs) <= 2000) {
         this.serverClockOffsetMs = Math.round(
           this.serverClockOffsetMs * (1 - weight) + sampleOffset * weight
         );
@@ -2064,11 +2072,15 @@ export class MigBotEngine {
     if (this.countdownAnchorWallMs > 0 && this.countdownAnchorPerfMs > 0) {
       const expectedWall = this.countdownAnchorWallMs + (perfNow - this.countdownAnchorPerfMs);
       const wallDriftMs = wallNow - expectedWall;
-      if (wallDriftMs > 20) {
-        this.countdownEndsAtPerfMs -= wallDriftMs;
+      if (wallDriftMs > 200 && wallDriftMs < 120_000) {
+        const clampedDriftMs = Math.min(5000, Math.round(wallDriftMs));
+        this.countdownEndsAtPerfMs -= clampedDriftMs;
         this.countdownAnchorPerfMs = perfNow;
         this.countdownAnchorWallMs = wallNow;
-        this.countdownAccumulatedDelayMs += Math.round(wallDriftMs);
+        this.countdownAccumulatedDelayMs += clampedDriftMs;
+      } else if (wallDriftMs < -200) {
+        this.countdownAnchorPerfMs = perfNow;
+        this.countdownAnchorWallMs = wallNow;
       }
     }
     return Math.max(0, Math.round(this.countdownEndsAtPerfMs - perfNow));
@@ -2470,15 +2482,15 @@ export class MigBotEngine {
         return;
       }
 
-      const oneWayNetMs =
-        bot.latencyMs !== null && bot.latencyMs > 0 ? Math.round(bot.latencyMs / 2) : 0;
+      const oneWayNetMs = this.getReliableOneWayNetMs(bot);
       const packetServerTimeMs = extractFrameServerTimeMs(data, inner, kickObj, stateObj, msg);
       let inFlightDelayMs = oneWayNetMs;
 
       if (packetServerTimeMs !== null) {
         if (this.serverClockOffsetMs !== null) {
           const serverAgeMs = this.getEstimatedServerNowMs(recvWallMs) - packetServerTimeMs;
-          if (serverAgeMs >= 0 && serverAgeMs <= 15_000) {
+          const maxTrustedQueueAgeMs = Math.min(800, oneWayNetMs + 250);
+          if (serverAgeMs >= oneWayNetMs && serverAgeMs <= maxTrustedQueueAgeMs) {
             inFlightDelayMs = Math.max(oneWayNetMs, Math.round(serverAgeMs));
           }
         } else {
@@ -2515,19 +2527,19 @@ export class MigBotEngine {
         const endMs = parseServerTimestampMs(rawEnd);
         if (endMs !== null) {
           resolvedServerEndMs = endMs;
-          if (packetServerTimeMs !== null) {
-            const candidate = Math.round(endMs - packetServerTimeMs);
-            if (candidate >= 0 && candidate <= 600_000) {
-              rawServerRemainingMs = candidate;
-              hasExplicitSource = true;
-            }
-          } else {
+          if (this.serverClockOffsetMs !== null) {
             const serverNowMs = this.getEstimatedServerNowMs(recvWallMs);
             const candidate = Math.round(endMs - serverNowMs);
             if (candidate >= 0 && candidate <= 600_000) {
               rawServerRemainingMs = candidate;
-              // If serverClockOffsetMs is calibrated, serverNowMs already includes RTT/2; else subtract oneWayNetMs
-              packetDelayMs = this.serverClockOffsetMs !== null ? 0 : oneWayNetMs;
+              packetDelayMs = 0;
+              hasExplicitSource = true;
+            }
+          } else if (packetServerTimeMs !== null) {
+            const candidate = Math.round(endMs - packetServerTimeMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              packetDelayMs = oneWayNetMs;
               hasExplicitSource = true;
             }
           }
@@ -2547,17 +2559,21 @@ export class MigBotEngine {
         if (startMs !== null && durMs !== null) {
           const endMs = startMs + durMs;
           resolvedServerEndMs = endMs;
-          const serverNowMs = packetServerTimeMs ?? this.getEstimatedServerNowMs(recvWallMs);
-          const candidate = Math.round(endMs - serverNowMs);
-          if (candidate >= 0 && candidate <= 600_000) {
-            rawServerRemainingMs = candidate;
-            packetDelayMs =
-              packetServerTimeMs !== null
-                ? inFlightDelayMs
-                : this.serverClockOffsetMs !== null
-                  ? 0
-                  : oneWayNetMs;
-            hasExplicitSource = true;
+          if (this.serverClockOffsetMs !== null) {
+            const serverNowMs = this.getEstimatedServerNowMs(recvWallMs);
+            const candidate = Math.round(endMs - serverNowMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              packetDelayMs = 0;
+              hasExplicitSource = true;
+            }
+          } else if (packetServerTimeMs !== null) {
+            const candidate = Math.round(endMs - packetServerTimeMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              packetDelayMs = oneWayNetMs;
+              hasExplicitSource = true;
+            }
           }
         }
       }
@@ -2795,8 +2811,7 @@ export class MigBotEngine {
       const messageKind = typeof data.message_kind === 'string' ? data.message_kind : 'chat';
       const eventTime = typeof data.time === 'string' ? data.time : nowIso();
       const textServerMs = extractFrameServerTimeMs(data, msg);
-      const oneWayNetMs =
-        bot.latencyMs !== null && bot.latencyMs > 0 ? Math.round(bot.latencyMs / 2) : 0;
+      const oneWayNetMs = this.getReliableOneWayNetMs(bot);
       if (textServerMs !== null && this.serverClockOffsetMs === null) {
         this.recordServerTimeSample(textServerMs, oneWayNetMs);
       }
@@ -2854,7 +2869,8 @@ export class MigBotEngine {
             let textJeda = oneWayNetMs;
             if (textServerMs !== null && this.serverClockOffsetMs !== null) {
               const age = this.getEstimatedServerNowMs(recvWallMs) - textServerMs;
-              if (age >= 0 && age <= 15_000) {
+              const maxTrustedQueueAgeMs = Math.min(800, oneWayNetMs + 250);
+              if (age >= oneWayNetMs && age <= maxTrustedQueueAgeMs) {
                 textJeda = Math.max(oneWayNetMs, Math.round(age));
               }
             }
@@ -4910,10 +4926,7 @@ export class MigBotEngine {
     }
 
     const prevOffsetMs = this.serverClockOffsetMs;
-    const prevOneWayMs =
-      probeBot.latencyMs !== null && probeBot.latencyMs > 0
-        ? Math.round(probeBot.latencyMs / 2)
-        : 0;
+    const prevOneWayMs = this.getReliableOneWayNetMs(probeBot);
 
     const timeoutCleanup = scheduleBgSafeTimeout(() => {
       const pending = this.pendingCountdownCheckpoint;
@@ -4990,18 +5003,16 @@ export class MigBotEngine {
     this.getEffectiveCountdownRemainingMs();
     const extraWallDriftMs = Math.max(0, this.countdownAccumulatedDelayMs - prevAccumulated);
 
-    const newOneWayMs = rttMs !== undefined && rttMs > 0 ? Math.round(rttMs / 2) : 0;
+    const newOneWayMs =
+      rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0
+        ? Math.min(600, Math.round(rttMs / 2))
+        : 0;
     let networkDelayDeltaMs = 0;
 
-    if (pongServerMs !== null && pending.prevOffsetMs !== null && this.serverClockOffsetMs !== null) {
-      const offsetDelta = this.serverClockOffsetMs - pending.prevOffsetMs;
-      if (offsetDelta > 3) {
-        networkDelayDeltaMs = Math.min(5000, Math.round(offsetDelta));
-      }
-    } else if (newOneWayMs > 3) {
+    if (newOneWayMs > 0 && pending.prevOneWayMs > 0) {
       const oneWayDelta = newOneWayMs - pending.prevOneWayMs;
-      if (oneWayDelta > 3) {
-        networkDelayDeltaMs = Math.min(2500, Math.round(oneWayDelta));
+      if (oneWayDelta > 15) {
+        networkDelayDeltaMs = Math.min(400, Math.round(oneWayDelta));
       }
     }
 
@@ -5081,14 +5092,25 @@ export class MigBotEngine {
       this.kickCountdown.room.toLowerCase() === room.toLowerCase() &&
       Math.abs(this.kickCountdown.endsAtMs - newEndsAtMs) < 3500
     ) {
-      // Check if local timer drifted behind server real-time (accumulating extra jeda)
-      const driftAheadMs = this.countdownEndsAtPerfMs - newEndsAtPerfMs;
       const upgradeFromText = !this.kickCountdownHasExplicitMs && hasExplicitRemainingMs;
-      const serverFasterBy = driftAheadMs > 5 ? Math.round(driftAheadMs) : 0;
+      const canRefineDeadline =
+        upgradeFromText || hasExplicitRemainingMs || !this.kickCountdownHasExplicitMs;
+      const driftAheadMs = this.countdownEndsAtPerfMs - newEndsAtPerfMs;
+      const minDriftThresholdMs = this.kickCountdownHasExplicitMs ? 40 : 250;
+      const rawServerFasterBy =
+        canRefineDeadline && driftAheadMs > minDriftThresholdMs && driftAheadMs <= 1500
+          ? Math.round(driftAheadMs)
+          : 0;
+      const serverFasterBy = upgradeFromText ? 0 : Math.min(500, rawServerFasterBy);
       const crossedThreshold = !this.kickCountdown.kickTriggered && remainingMs <= threshold;
 
       if (upgradeFromText || serverFasterBy > 0 || crossedThreshold) {
-        if (serverFasterBy > 0) {
+        if (upgradeFromText) {
+          this.countdownAccumulatedDelayMs = Math.max(
+            this.countdownAccumulatedDelayMs,
+            Math.max(0, Math.round(packetDelayMs))
+          );
+        } else if (serverFasterBy > 0) {
           this.countdownAccumulatedDelayMs += serverFasterBy;
         }
         if (upgradeFromText || serverFasterBy > 0) {
@@ -5113,8 +5135,8 @@ export class MigBotEngine {
           this.activeDuelSession &&
           this.activeDuelSession.room.toLowerCase() === room.toLowerCase()
         ) {
-          this.activeDuelSession.countdownEndsAtMs = newEndsAtMs;
-          this.activeDuelSession.countdownEndsAtPerfMs = newEndsAtPerfMs;
+          this.activeDuelSession.countdownEndsAtMs = this.kickCountdown.endsAtMs;
+          this.activeDuelSession.countdownEndsAtPerfMs = this.countdownEndsAtPerfMs;
           this.activeDuelSession.countdownAccumulatedDelayMs = this.countdownAccumulatedDelayMs;
         }
         this.rescheduleCountdownTimers();
