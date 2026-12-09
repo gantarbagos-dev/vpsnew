@@ -897,7 +897,10 @@ export const DuelView: React.FC<DuelViewProps> = ({
             {/* Full-Width Emerald LIST USER */}
             <button
               type="button"
-              disabled={busyKey === 'list' || readyBots.length === 0}
+              disabled={
+                busyKey === 'list' ||
+                (readyBots.length === 0 && snapshot.bankBot?.status !== 'ready')
+              }
               onClick={() => void handleListUsers()}
               className={`flex w-full items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-45 ${theme.emeraldBtn}`}
             >

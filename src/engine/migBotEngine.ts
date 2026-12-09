@@ -2138,21 +2138,27 @@ export class MigBotEngine {
       if (errCode === 'developer_login_failed' || bot.status === 'authenticating') {
         bot.status = 'error';
       }
+      const errRoom =
+        (typeof data.room === 'string' && data.room.trim()) ||
+        (typeof msg.room === 'string' && msg.room.trim()) ||
+        this.duelConfig.arenaRoom.trim();
+      const errRoomLower = errRoom.toLowerCase();
+
       if (errCode === 'room_snapshot_unavailable' || errCode.includes('room')) {
-        const arena = this.duelConfig.arenaRoom.trim();
-        if (arena) {
-          const arenaLower = arena.toLowerCase();
+        if (errRoomLower) {
           for (const r of Array.from(bot.joinedRooms)) {
-            if (r.toLowerCase() === arenaLower) {
+            if (r.toLowerCase() === errRoomLower) {
               bot.joinedRooms.delete(r);
             }
           }
-          if (/(?:not_in_room|not_a_member|not_member|not_joined|not in.*room|kicked)/i.test(`${errCode} ${errMsg}`)) {
-            bot.kickedFromRooms.add(arenaLower);
+          if (/(?:not_in_room|not_a_member|not_member|not_joined|not in.*room|kicked|banned)/i.test(`${errCode} ${errMsg}`)) {
+            bot.kickedFromRooms.add(errRoomLower);
           }
-          const fetchState = this.participantsFetchState.get(arenaLower);
-          if (fetchState && fetchState.triedBotIds.has(bot.id)) {
-            this.tryNextParticipantsBot(arenaLower);
+        }
+        for (const [fetchKey, fetchState] of Array.from(this.participantsFetchState.entries())) {
+          if (errRoomLower && fetchKey !== errRoomLower) continue;
+          if (fetchState.triedBotIds.has(bot.id)) {
+            this.tryNextParticipantsBot(fetchKey, `${errCode}: ${errMsg}`);
           }
         }
       }
@@ -2562,9 +2568,10 @@ export class MigBotEngine {
         (typeof msg.room === 'string' && msg.room) ||
         this.duelConfig.arenaRoom;
       if (room) {
+        const roomLower = room.trim().toLowerCase();
         bot.joinedRooms.add(room);
-        bot.kickedFromRooms.delete(room.toLowerCase());
-        bot.manualLeaveRooms.delete(room.toLowerCase());
+        bot.kickedFromRooms.delete(roomLower);
+        bot.manualLeaveRooms.delete(roomLower);
       }
       bot.lastError = null;
       const w = extractWallet(data);
@@ -2612,7 +2619,6 @@ export class MigBotEngine {
       const room = rawRoom.trim() || this.duelConfig.arenaRoom.trim();
       const roomLower = room.toLowerCase();
       if (room) {
-        bot.joinedRooms.add(room);
         this.clearParticipantsFetchState(roomLower);
       }
       let participants = extractParticipants(data);
@@ -3239,8 +3245,9 @@ export class MigBotEngine {
     }
     const cleanRoom = room.trim();
     if (!cleanRoom) throw new Error('Nama room wajib diisi.');
-    bot.manualLeaveRooms.delete(cleanRoom.toLowerCase());
-    bot.kickedFromRooms.delete(cleanRoom.toLowerCase());
+    const roomLower = cleanRoom.toLowerCase();
+    bot.manualLeaveRooms.delete(roomLower);
+    bot.kickedFromRooms.delete(roomLower);
     this.sendFrame(bot, { type: 'room.join', room: cleanRoom });
   }
 
@@ -3300,40 +3307,61 @@ export class MigBotEngine {
     const ready = Array.from(this.bots.values())
       .filter((b) => b.status === 'ready' && (!excludeIds || !excludeIds.has(b.id)))
       .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
-    const inRoom = ready.filter((b) =>
-      Array.from(b.joinedRooms).some((r) => r.toLowerCase() === roomLower)
+
+    const inRoom = ready.filter(
+      (b) =>
+        !b.kickedFromRooms.has(roomLower) &&
+        Array.from(b.joinedRooms).some((r) => r.toLowerCase() === roomLower)
     );
-    const others = ready.filter(
-      (b) => !Array.from(b.joinedRooms).some((r) => r.toLowerCase() === roomLower)
+    const notJoinedYet = ready.filter((b) => {
+      const isIn =
+        !b.kickedFromRooms.has(roomLower) &&
+        Array.from(b.joinedRooms).some((r) => r.toLowerCase() === roomLower);
+      const kickedByEnemy = b.kickedFromRooms.has(roomLower) && !b.manualLeaveRooms.has(roomLower);
+      return !isIn && !kickedByEnemy;
+    });
+    const bankCandidate =
+      this.bankBot &&
+      this.bankBot.status === 'ready' &&
+      (!excludeIds || !excludeIds.has(this.bankBot.id))
+        ? [this.bankBot]
+        : [];
+    const kickedTroops = ready.filter(
+      (b) => b.kickedFromRooms.has(roomLower) && !b.manualLeaveRooms.has(roomLower)
     );
-    return [...inRoom, ...others];
+
+    return [...inRoom, ...notJoinedYet, ...bankCandidate, ...kickedTroops];
   }
 
-  private tryNextParticipantsBot(roomLower: string): void {
+  private tryNextParticipantsBot(roomLower: string, lastErr?: string): void {
     const state = this.participantsFetchState.get(roomLower);
     if (!state) return;
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = null;
     }
-    if (state.attempts >= 5) {
-      this.clearParticipantsFetchState(roomLower);
-      return;
-    }
+
     const candidates = this.pickParticipantCandidates(roomLower, state.triedBotIds);
-    if (candidates.length === 0) {
+    if (candidates.length === 0 || state.attempts >= 11) {
       this.clearParticipantsFetchState(roomLower);
+      const anyBot = Array.from(this.bots.values())[0] ?? this.bankBot;
+      if (anyBot) {
+        this.addLog('system', anyBot, 'duel.list_failed', {
+          room: state.roomName,
+          error: lastErr || 'room_snapshot_unavailable',
+          message: `Gagal mengambil LIST USER di ${state.roomName}: server Mig33 menolak (${lastErr || 'room_snapshot_unavailable'}).`,
+        });
+      }
       return;
     }
+
     const nextBot = candidates[0];
     state.triedBotIds.add(nextBot.id);
     state.attempts += 1;
     this.sendFrame(nextBot, { type: 'room.participants', room: state.roomName });
-    if (state.attempts < 5) {
-      state.timer = setTimeout(() => {
-        this.tryNextParticipantsBot(roomLower);
-      }, 450);
-    }
+    state.timer = setTimeout(() => {
+      this.tryNextParticipantsBot(roomLower, lastErr);
+    }, 350);
   }
 
   public fetchParticipants(room: string, botId?: string, autoDetectTargets = false): void {
@@ -3342,7 +3370,7 @@ export class MigBotEngine {
     const roomLower = cleanRoom.toLowerCase();
 
     if (botId) {
-      const chosen = this.bots.get(botId);
+      const chosen = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
       if (!chosen || chosen.status !== 'ready') {
         throw new Error('Tidak ada bot yang terhubung untuk memeriksa participant.');
       }
@@ -3406,12 +3434,12 @@ export class MigBotEngine {
             active.attempts += 1;
             this.sendFrame(backup, { type: 'room.participants', room: cleanRoom });
           }
-        }, 180);
+        }, 160);
       }
 
       state.timer = setTimeout(() => {
         this.tryNextParticipantsBot(roomLower);
-      }, 450);
+      }, 350);
     }
   }
 
