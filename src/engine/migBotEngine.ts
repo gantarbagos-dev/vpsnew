@@ -102,6 +102,8 @@ interface BgTimerWorkerState {
   worker: Worker;
   nextId: number;
   callbacks: Map<number, () => void>;
+  blobUrl: string;
+  revoked: boolean;
 }
 
 let bgTimerWorkerState: BgTimerWorkerState | null | undefined;
@@ -135,13 +137,25 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
     ].join('\n');
     const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
     const worker = new Worker(blobUrl);
-    try {
-      URL.revokeObjectURL(blobUrl);
-    } catch {
-      // ignore
-    }
     const callbacks = new Map<number, () => void>();
+    const state: BgTimerWorkerState = {
+      worker,
+      nextId: 1,
+      callbacks,
+      blobUrl,
+      revoked: false,
+    };
+    const revokeBlob = () => {
+      if (state.revoked) return;
+      state.revoked = true;
+      try {
+        URL.revokeObjectURL(state.blobUrl);
+      } catch {
+        // ignore
+      }
+    };
     worker.onmessage = (ev: MessageEvent<number>) => {
+      revokeBlob();
       const id = ev.data;
       const cb = callbacks.get(id);
       if (cb) {
@@ -154,9 +168,17 @@ function getBgTimerWorker(): BgTimerWorkerState | null {
       }
     };
     worker.onerror = () => {
-      bgTimerWorkerState = null;
+      revokeBlob();
+      if (bgTimerWorkerState === state) {
+        bgTimerWorkerState = null;
+      }
+      const pending = Array.from(callbacks.values());
+      callbacks.clear();
+      for (const cb of pending) {
+        setTimeout(cb, 1);
+      }
     };
-    bgTimerWorkerState = { worker, nextId: 1, callbacks };
+    bgTimerWorkerState = state;
     return bgTimerWorkerState;
   } catch {
     bgTimerWorkerState = null;
@@ -182,7 +204,7 @@ function scheduleBgSafeTimeout(cb: () => void, delayMs: number): () => void {
         }
       };
     } catch {
-      // fall back to standard setTimeout
+      bgTimerWorkerState = null;
     }
   }
   const timer = setTimeout(cb, safeMs);
@@ -2248,7 +2270,13 @@ export class MigBotEngine {
       return;
     }
 
-    if (type === 'room.kick.state') {
+    if (
+      type === 'room.kick.state' ||
+      type === 'room.kick.started' ||
+      type === 'room.kick.start' ||
+      type === 'room.kick.vote' ||
+      type === 'room.kick.update'
+    ) {
       const inner = (data.data && typeof data.data === 'object' ? data.data : {}) as Record<
         string,
         unknown
@@ -2295,6 +2323,8 @@ export class MigBotEngine {
         (typeof inner.status === 'string' && inner.status) ||
         (typeof kickObj.status === 'string' && kickObj.status) ||
         (typeof stateObj.status === 'string' && stateObj.status) ||
+        (typeof data.state === 'string' && data.state) ||
+        (typeof inner.state === 'string' && inner.state) ||
         (typeof msg.status === 'string' && msg.status) ||
         '';
       const statusMessage =
@@ -2426,6 +2456,8 @@ export class MigBotEngine {
         inner.seconds_left ??
         kickObj.seconds_left ??
         stateObj.seconds_left ??
+        data.seconds_remaining ??
+        inner.seconds_remaining ??
         data.countdown_seconds ??
         inner.countdown_seconds ??
         kickObj.countdown_seconds ??
@@ -2436,6 +2468,10 @@ export class MigBotEngine {
         inner.remaining ??
         data.time_left ??
         inner.time_left ??
+        data.time_remaining ??
+        inner.time_remaining ??
+        data.remaining_time ??
+        inner.remaining_time ??
         data.ttl_seconds ??
         inner.ttl_seconds;
 
@@ -2449,6 +2485,8 @@ export class MigBotEngine {
         inner.endsAt ??
         kickObj.endsAt ??
         stateObj.endsAt ??
+        data.end_at ??
+        inner.end_at ??
         data.expires_at ??
         inner.expires_at ??
         kickObj.expires_at ??
@@ -2456,7 +2494,11 @@ export class MigBotEngine {
         data.expiresAt ??
         inner.expiresAt ??
         kickObj.expiresAt ??
-        stateObj.expiresAt;
+        stateObj.expiresAt ??
+        data.vote_ends_at ??
+        inner.vote_ends_at ??
+        data.deadline ??
+        inner.deadline;
 
       const rawStart =
         data.started_at ??
@@ -2485,6 +2527,8 @@ export class MigBotEngine {
         inner.durationSeconds;
 
       const explicitActive =
+        type === 'room.kick.started' ||
+        type === 'room.kick.start' ||
         /(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote)/.test(combinedStatus) ||
         data.active === true ||
         inner.active === true ||
@@ -2539,7 +2583,10 @@ export class MigBotEngine {
               ? Number(rawSec)
               : NaN;
         if (Number.isFinite(parsedSec) && parsedSec >= 0) {
-          rawServerRemainingMs = Math.round(parsedSec * 1000);
+          rawServerRemainingMs =
+            parsedSec > 1000 && parsedSec <= 600_000
+              ? Math.round(parsedSec)
+              : Math.round(parsedSec * 1000);
           hasExplicitSource = true;
         }
       }
@@ -2558,6 +2605,13 @@ export class MigBotEngine {
             }
           } else if (packetServerTimeMs !== null) {
             const candidate = Math.round(endMs - packetServerTimeMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              packetDelayMs = oneWayNetMs;
+              hasExplicitSource = true;
+            }
+          } else {
+            const candidate = Math.round(endMs - recvWallMs);
             if (candidate >= 0 && candidate <= 600_000) {
               rawServerRemainingMs = candidate;
               packetDelayMs = oneWayNetMs;
@@ -2595,6 +2649,13 @@ export class MigBotEngine {
               packetDelayMs = oneWayNetMs;
               hasExplicitSource = true;
             }
+          } else {
+            const candidate = Math.round(endMs - recvWallMs);
+            if (candidate >= 0 && candidate <= 600_000) {
+              rawServerRemainingMs = candidate;
+              packetDelayMs = oneWayNetMs;
+              hasExplicitSource = true;
+            }
           }
         }
       }
@@ -2616,6 +2677,8 @@ export class MigBotEngine {
         } else if (rawDurationSec !== undefined) {
           const n = Number(rawDurationSec);
           if (Number.isFinite(n) && n > 0) rawServerRemainingMs = Math.round(n * 1000);
+        } else if (!this.kickCountdown.active) {
+          rawServerRemainingMs = Math.max(1500, this.duelConfig.autoListMs || 60_000);
         }
       }
 
@@ -2820,13 +2883,19 @@ export class MigBotEngine {
       return;
     }
 
-    if (type === 'room.text') {
+    if (
+      type === 'room.text' ||
+      type === 'room.notice' ||
+      type === 'room.system' ||
+      type === 'room.event' ||
+      type === 'room.message'
+    ) {
       const room =
         ((typeof data.room === 'string' && data.room) ||
           this.duelConfig.arenaRoom ||
           Array.from(bot.joinedRooms)[0] ||
           '').trim();
-      const eventType = typeof data.event_type === 'string' ? data.event_type : 'room.text';
+      const eventType = typeof data.event_type === 'string' ? data.event_type : type;
       const username = typeof data.username === 'string' ? data.username : '';
       const text = typeof data.text === 'string' ? data.text : '';
       const messageKind = typeof data.message_kind === 'string' ? data.message_kind : 'chat';
@@ -2873,20 +2942,39 @@ export class MigBotEngine {
         const kindLower = messageKind.trim().toLowerCase();
         const userLower = username.trim().toLowerCase();
         const isSystemish =
+          data.is_system === true ||
+          data.system === true ||
           !userLower ||
           ['system', 'server', 'notice', 'info', 'room', 'admin', 'kick', 'event', 'announcement'].includes(
             kindLower
           ) ||
-          ['system', 'server', 'mig33', 'room', 'admin', 'notice'].includes(userLower) ||
+          ['system', 'server', 'mig33', 'room', 'admin', 'notice', 'moderator', 'roombot'].includes(
+            userLower
+          ) ||
           eventType.startsWith('room.kick') ||
           eventType !== 'room.text';
 
+        const isVoteEndNotice =
+          lowerText.includes('vote cancelled') ||
+          lowerText.includes('vote canceled') ||
+          lowerText.includes('vote failed') ||
+          lowerText.includes('vote ended');
+
         if (
           isSystemish &&
-          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote)\b/i.test(lowerText)
+          !isVoteEndNotice &&
+          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote|vote\s+kick)\b/i.test(
+            lowerText
+          )
         ) {
           const parsedDur = parseKickStateDurationMs(text);
-          if (parsedDur !== null && parsedDur > 0) {
+          const effectiveDur =
+            parsedDur !== null && parsedDur > 0
+              ? parsedDur
+              : !this.kickCountdown.active
+                ? Math.max(1500, this.duelConfig.autoListMs || 60_000)
+                : null;
+          if (effectiveDur !== null && effectiveDur > 0) {
             let textJeda = oneWayNetMs;
             if (textServerMs !== null && this.serverClockOffsetMs !== null) {
               const age = this.getEstimatedServerNowMs(recvWallMs) - textServerMs;
@@ -2895,7 +2983,7 @@ export class MigBotEngine {
                 textJeda = Math.max(oneWayNetMs, Math.round(age));
               }
             }
-            const adj = Math.max(0, parsedDur - textJeda);
+            const adj = Math.max(0, effectiveDur - textJeda);
             this.startOrUpdateKickCountdown(
               bot,
               room,
@@ -2909,13 +2997,7 @@ export class MigBotEngine {
               null
             );
           }
-        } else if (
-          isSystemish &&
-          (lowerText.includes('vote cancelled') ||
-            lowerText.includes('vote canceled') ||
-            lowerText.includes('vote failed') ||
-            lowerText.includes('vote ended'))
-        ) {
+        } else if (isSystemish && isVoteEndNotice) {
           if (
             this.kickCountdown.active &&
             this.kickCountdown.room.toLowerCase() === roomLower
