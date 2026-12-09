@@ -264,15 +264,16 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   const [snapshotReceivedAtPerf, setSnapshotReceivedAtPerf] = useState<number>(() =>
     performance.now()
   );
+  const [snapshotReceivedAtWall, setSnapshotReceivedAtWall] = useState<number>(() => Date.now());
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [loading, setLoading] = useState(false);
   const wsOpenRef = useRef(false);
-  const lastWsSnapshotAtPerfRef = useRef(0);
+  const lastWsMessageAtWallRef = useRef(0);
 
   useEffect(() => {
     if (!enabled || !authToken) {
       wsOpenRef.current = false;
-      lastWsSnapshotAtPerfRef.current = 0;
+      lastWsMessageAtWallRef.current = 0;
       setSnapshot(EMPTY_SNAPSHOT);
       setBridgeConnected(false);
       setLoading(false);
@@ -280,7 +281,10 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     }
 
     const applySnapshot = (snap: EngineSnapshot) => {
-      setSnapshotReceivedAtPerf(performance.now());
+      const nowPerf = performance.now();
+      const nowWall = Date.now();
+      setSnapshotReceivedAtPerf(nowPerf);
+      setSnapshotReceivedAtWall(nowWall);
       setSnapshot(snap);
     };
 
@@ -301,9 +305,13 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     let active = true;
     let ws: WebSocket | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
-    let lastFetchAtPerf = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pongWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempts = 0;
+    let hadConnectedOnce = false;
+    let lastFetchAtWall = 0;
     wsOpenRef.current = false;
-    lastWsSnapshotAtPerfRef.current = 0;
+    lastWsMessageAtWallRef.current = 0;
     setLoading(true);
 
     const clearHeartbeat = () => {
@@ -311,14 +319,25 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         clearInterval(pingInterval);
         pingInterval = null;
       }
+      if (pongWatchdogTimer) {
+        clearTimeout(pongWatchdogTimer);
+        pongWatchdogTimer = null;
+      }
+    };
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
     };
 
     const fetchState = (force = false) => {
-      const nowPerf = performance.now();
-      if (!force && nowPerf - lastFetchAtPerf < 1500) {
+      const nowWall = Date.now();
+      if (!force && nowWall - lastFetchAtWall < 1200) {
         return;
       }
-      lastFetchAtPerf = nowPerf;
+      lastFetchAtWall = nowWall;
       apiRequest<EngineSnapshot>('/api/state', 'GET')
         .then((data) => {
           if (active && data && Array.isArray(data.bots)) {
@@ -331,13 +350,47 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         });
     };
 
-    const sendHeartbeatPing = () => {
+    const sendHeartbeatPing = (verifyAlive = false) => {
       if (!active || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const pingSentWall = Date.now();
       try {
         ws.send(JSON.stringify({ type: 'ping' }));
       } catch {
-        // ignore
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        return;
       }
+      if (verifyAlive) {
+        if (pongWatchdogTimer) clearTimeout(pongWatchdogTimer);
+        const targetSocket = ws;
+        pongWatchdogTimer = setTimeout(() => {
+          pongWatchdogTimer = null;
+          if (!active || ws !== targetSocket) return;
+          if (lastWsMessageAtWallRef.current < pingSentWall) {
+            try {
+              targetSocket.close();
+            } catch {
+              // ignore
+            }
+          }
+        }, 1800);
+      }
+    };
+
+    const scheduleReconnect = (immediate = false) => {
+      if (!active || !authToken || reconnectTimer) return;
+      const delayMs = immediate
+        ? 150
+        : Math.min(4000, 400 * Math.pow(2, Math.min(4, reconnectAttempts)));
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!active) return;
+        reconnectAttempts += 1;
+        connectBridge();
+      }, delayMs);
     };
 
     fetchState(true);
@@ -350,6 +403,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       ) {
         return;
       }
+      clearReconnectTimer();
       clearHeartbeat();
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/api/ws`;
@@ -358,24 +412,37 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
       socket.onopen = () => {
         if (!active || ws !== socket) return;
+        const isReconnect = hadConnectedOnce;
+        hadConnectedOnce = true;
+        reconnectAttempts = 0;
         wsOpenRef.current = true;
+        lastWsMessageAtWallRef.current = Date.now();
         socket.send(JSON.stringify({ type: 'auth', token: authToken }));
         setBridgeConnected(true);
         setLoading(false);
-        pingInterval = setInterval(sendHeartbeatPing, 20000);
+        pingInterval = setInterval(() => sendHeartbeatPing(false), 20000);
+        if (isReconnect) {
+          fetchState(true);
+        }
       };
 
       socket.onmessage = (event) => {
         if (!active || ws !== socket) return;
         const recvPerf = performance.now();
+        const recvWall = Date.now();
+        lastWsMessageAtWallRef.current = recvWall;
+        if (pongWatchdogTimer) {
+          clearTimeout(pongWatchdogTimer);
+          pongWatchdogTimer = null;
+        }
         try {
           const parsed = JSON.parse(event.data as string) as {
             type?: string;
             data?: EngineSnapshot;
           };
           if (parsed.type === 'snapshot' && parsed.data) {
-            lastWsSnapshotAtPerfRef.current = recvPerf;
             setSnapshotReceivedAtPerf(recvPerf);
+            setSnapshotReceivedAtWall(recvWall);
             setSnapshot(parsed.data);
           }
         } catch {
@@ -394,6 +461,10 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         if (ev.code === 4001) {
           inMemoryAuthToken = null;
           unauthorizedHandler?.();
+          return;
+        }
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          scheduleReconnect(false);
         }
       };
 
@@ -407,16 +478,39 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     }
 
     const onVisibleOrFocused = () => {
-      if (!active || document.visibilityState !== 'visible') return;
-      const wsHealthyRecently =
-        ws?.readyState === WebSocket.OPEN &&
-        performance.now() - lastWsSnapshotAtPerfRef.current < 2500;
-      if (!wsHealthyRecently) {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        reconnectAttempts = 0;
+        clearReconnectTimer();
+        connectBridge();
+        fetchState(true);
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        const msSinceLastWsMsg = Date.now() - lastWsMessageAtWallRef.current;
+        if (msSinceLastWsMsg > 1800) {
+          sendHeartbeatPing(true);
+          fetchState(true);
+        }
+      } else {
         fetchState();
       }
     };
 
+    const onOnline = () => {
+      if (!active) return;
+      reconnectAttempts = 0;
+      clearReconnectTimer();
+      connectBridge();
+      fetchState(true);
+    };
+
     window.addEventListener('focus', onVisibleOrFocused);
+    window.addEventListener('pageshow', onVisibleOrFocused);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibleOrFocused);
 
     connectBridge();
@@ -426,7 +520,10 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       wsOpenRef.current = false;
       snapshotListeners.delete(applySnapshot);
       window.removeEventListener('focus', onVisibleOrFocused);
+      window.removeEventListener('pageshow', onVisibleOrFocused);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibleOrFocused);
+      clearReconnectTimer();
       clearHeartbeat();
       try {
         ws?.close();
@@ -445,6 +542,9 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     snapshot.flatRun.running ||
     snapshot.kickCountdown.active ||
     Boolean(snapshot.calibration?.running);
+
+  const hasReadySession =
+    snapshot.bots.some((b) => b.status === 'ready') || snapshot.bankBot?.status === 'ready';
 
   const [postActionSyncActive, setPostActionSyncActive] = useState(false);
   const postActionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -489,7 +589,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     }
   }, [hasPendingTransition, enabled, authToken]);
 
-  const needsActiveSync = hasPendingTransition || postActionSyncActive;
+  const needsActiveSync =
+    hasPendingTransition || postActionSyncActive || (!bridgeConnected && hasReadySession);
 
   useEffect(() => {
     if (!enabled || !authToken || isApkLocalMode() || !needsActiveSync) {
@@ -498,12 +599,14 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
     let cancelled = false;
     let inFlight = false;
+    const pollMs = hasPendingTransition || postActionSyncActive ? 600 : 1200;
 
     const syncIfStale = () => {
       if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       const wsHealthyRecently =
         wsOpenRef.current &&
-        performance.now() - lastWsSnapshotAtPerfRef.current < 800;
+        Date.now() - lastWsMessageAtWallRef.current < 800;
       if (wsHealthyRecently) return;
       inFlight = true;
       refreshEngineSnapshot().finally(() => {
@@ -511,15 +614,21 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       });
     };
 
-    const initialTimer = setTimeout(syncIfStale, 350);
-    const pollInterval = setInterval(syncIfStale, 600);
+    const initialTimer = setTimeout(syncIfStale, 300);
+    const pollInterval = setInterval(syncIfStale, pollMs);
 
     return () => {
       cancelled = true;
       clearTimeout(initialTimer);
       clearInterval(pollInterval);
     };
-  }, [enabled, authToken, needsActiveSync]);
+  }, [enabled, authToken, needsActiveSync, hasPendingTransition, postActionSyncActive]);
 
-  return { snapshot, snapshotReceivedAtPerf, bridgeConnected, loading };
+  return {
+    snapshot,
+    snapshotReceivedAtPerf,
+    snapshotReceivedAtWall,
+    bridgeConnected,
+    loading,
+  };
 }

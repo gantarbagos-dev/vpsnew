@@ -176,7 +176,10 @@ function MigSockAppInner() {
 
   const isAuthenticated = Boolean(authToken && authUser);
   useScreenWakeLock(isAuthenticated);
-  const { snapshot, snapshotReceivedAtPerf } = useMigEngine(isAuthenticated, authToken);
+  const { snapshot, snapshotReceivedAtPerf, snapshotReceivedAtWall } = useMigEngine(
+    isAuthenticated,
+    authToken
+  );
   const [activeTab, setActiveTab] = useState<MainTab>('setting');
   const [themeId, setThemeId] = useState<UiThemeId>(() => {
     const saved = localStorage.getItem('migsock_ui_theme') as UiThemeId | null;
@@ -532,6 +535,7 @@ function MigSockAppInner() {
               theme={theme}
               snapshot={snapshot}
               snapshotReceivedAtPerf={snapshotReceivedAtPerf}
+              snapshotReceivedAtWall={snapshotReceivedAtWall}
               onNotify={notify}
             />
           </div>

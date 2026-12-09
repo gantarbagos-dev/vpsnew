@@ -38,6 +38,7 @@ interface DuelViewProps {
   theme: UiThemeTokens;
   snapshot: EngineSnapshot;
   snapshotReceivedAtPerf: number;
+  snapshotReceivedAtWall?: number;
   onNotify: (type: 'success' | 'error', message: string) => void;
 }
 
@@ -365,6 +366,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   theme,
   snapshot,
   snapshotReceivedAtPerf,
+  snapshotReceivedAtWall,
   onNotify,
 }) => {
   const { bots, duelConfig, duelRun, duelStats, kickCountdown, participantsByRoom, roomEvents } =
@@ -376,7 +378,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [autoListMs, setAutoListMs] = useState(() => {
     if (kickCountdown.active) {
       const baseRem = kickCountdown.remainingMs ?? kickCountdown.durationMs;
-      const elapsed = Math.max(0, performance.now() - snapshotReceivedAtPerf);
+      const elapsedPerf = Math.max(0, performance.now() - snapshotReceivedAtPerf);
+      const elapsedWall =
+        snapshotReceivedAtWall !== undefined ? Math.max(0, Date.now() - snapshotReceivedAtWall) : 0;
+      const elapsed =
+        elapsedWall - elapsedPerf > 150 ? Math.max(elapsedPerf, elapsedWall) : elapsedPerf;
       return String(Math.max(0, Math.round(baseRem - elapsed)));
     }
     if (kickCountdown.remainingMs === 0) return '0';
@@ -415,6 +421,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const roomInputRef = useRef<HTMLInputElement | null>(null);
   const autoListInputRef = useRef<HTMLInputElement | null>(null);
   const localDeadlinePerfRef = useRef<number>(0);
+  const localDeadlineWallRef = useRef<number>(0);
+  const anchorSnapshotPerfRef = useRef<number>(snapshotReceivedAtPerf);
+  const anchorSnapshotWallRef = useRef<number>(snapshotReceivedAtWall ?? Date.now());
   const syncedCountdownKeyRef = useRef<string>('');
   const resetGuardRef = useRef<{ active: boolean; prevKey: string; requestedAtMs: number }>({
     active: false,
@@ -681,7 +690,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
   }, [snapshot.calibration]);
 
-  // Keep localDeadlinePerfRef synchronized with exact server remainingMs & snapshot receipt timestamp
+  // Keep localDeadlinePerfRef & localDeadlineWallRef synchronized with exact server remainingMs
   useEffect(() => {
     if (!kickCountdown.active) {
       resetGuardRef.current.active = false;
@@ -720,14 +729,20 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
     wasCountdownActiveRef.current = true;
     const baseRem = Math.max(0, kickCountdown.remainingMs ?? kickCountdown.durationMs);
+    const snapWall = snapshotReceivedAtWall ?? Date.now();
     const candidateDeadlinePerf = snapshotReceivedAtPerf + baseRem;
+    const candidateDeadlineWall = snapWall + baseRem;
 
     if (
       syncedCountdownKeyRef.current !== key ||
-      Math.abs(candidateDeadlinePerf - localDeadlinePerfRef.current) > 4
+      Math.abs(candidateDeadlinePerf - localDeadlinePerfRef.current) > 4 ||
+      Math.abs(candidateDeadlineWall - localDeadlineWallRef.current) > 150
     ) {
       syncedCountdownKeyRef.current = key;
+      anchorSnapshotPerfRef.current = snapshotReceivedAtPerf;
+      anchorSnapshotWallRef.current = snapWall;
       localDeadlinePerfRef.current = candidateDeadlinePerf;
+      localDeadlineWallRef.current = candidateDeadlineWall;
     }
   }, [
     kickCountdown.active,
@@ -737,11 +752,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     kickCountdown.durationMs,
     kickCountdown.accumulatedDelayMs,
     snapshotReceivedAtPerf,
+    snapshotReceivedAtWall,
     duelConfig.autoListMs,
     resetGuardTick,
   ]);
 
-  // Smooth ~20fps display-only countdown ticker updating DOM input directly (zero React re-renders per tick)
+  // Smooth ~20fps display-only countdown ticker updating DOM input directly (resilient to minimize/sleep)
   useEffect(() => {
     if (!kickCountdown.active) {
       return;
@@ -762,7 +778,15 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         if (!expired && !newVote) return;
         resetGuardRef.current.active = false;
       }
-      const rem = Math.max(0, Math.round(localDeadlinePerfRef.current - performance.now()));
+      const perfNow = performance.now();
+      const wallNow = Date.now();
+      const elapsedPerf = Math.max(0, perfNow - anchorSnapshotPerfRef.current);
+      const elapsedWall = Math.max(0, wallNow - anchorSnapshotWallRef.current);
+      const rawRem =
+        elapsedWall - elapsedPerf > 150
+          ? localDeadlineWallRef.current - wallNow
+          : localDeadlinePerfRef.current - perfNow;
+      const rem = Math.max(0, Math.round(rawRem));
       const nextStr = String(rem);
       if (autoListInputRef.current && autoListInputRef.current.value !== nextStr) {
         autoListInputRef.current.value = nextStr;
@@ -774,13 +798,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
+        void refreshEngineSnapshot();
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pageshow', onVisChange);
+    window.addEventListener('focus', onVisChange);
 
     return () => {
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pageshow', onVisChange);
+      window.removeEventListener('focus', onVisChange);
     };
   }, [
     kickCountdown.active,

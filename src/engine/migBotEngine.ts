@@ -450,6 +450,7 @@ export class MigBotEngine {
   private countdownKickToken = 0;
   private lastTriggeredCountdownEndsAtMs = 0;
   private kickCountdownHasExplicitMs = false;
+  private reschedulingFromWallDrift = false;
   private serverClockOffsetMs: number | null = null;
   private minObservedRttMs: number | null = null;
   private maxObservedRttMs: number | null = null;
@@ -2069,19 +2070,39 @@ export class MigBotEngine {
     if (!this.kickCountdown.active) return 0;
     const perfNow = getPerfNow();
     const wallNow = Date.now();
+    let shiftedByWallDrift = false;
     if (this.countdownAnchorWallMs > 0 && this.countdownAnchorPerfMs > 0) {
       const expectedWall = this.countdownAnchorWallMs + (perfNow - this.countdownAnchorPerfMs);
       const wallDriftMs = wallNow - expectedWall;
-      if (wallDriftMs > 200 && wallDriftMs < 120_000) {
-        const clampedDriftMs = Math.min(5000, Math.round(wallDriftMs));
-        this.countdownEndsAtPerfMs -= clampedDriftMs;
+      if (wallDriftMs > 200 && wallDriftMs < 600_000) {
+        const fullDriftMs = Math.round(wallDriftMs);
+        this.countdownEndsAtPerfMs -= fullDriftMs;
         this.countdownAnchorPerfMs = perfNow;
         this.countdownAnchorWallMs = wallNow;
-        this.countdownAccumulatedDelayMs += clampedDriftMs;
+        this.kickCountdown.endsAtMs = Math.max(
+          wallNow,
+          Math.round(wallNow + (this.countdownEndsAtPerfMs - perfNow))
+        );
+        if (fullDriftMs <= 2000) {
+          this.countdownAccumulatedDelayMs += fullDriftMs;
+        }
+        shiftedByWallDrift = true;
       } else if (wallDriftMs < -200) {
         this.countdownAnchorPerfMs = perfNow;
         this.countdownAnchorWallMs = wallNow;
       }
+    }
+    if (shiftedByWallDrift && !this.reschedulingFromWallDrift) {
+      this.reschedulingFromWallDrift = true;
+      queueMicrotask(() => {
+        try {
+          if (this.kickCountdown.active) {
+            this.rescheduleCountdownTimers();
+          }
+        } finally {
+          this.reschedulingFromWallDrift = false;
+        }
+      });
     }
     return Math.max(0, Math.round(this.countdownEndsAtPerfMs - perfNow));
   }
@@ -5437,6 +5458,26 @@ export class MigBotEngine {
     }
     this.rescheduleCountdownTimers();
     return false;
+  }
+
+  public onHostVisibilityResume(): void {
+    if (!this.kickCountdown.active) return;
+    const rem = this.getEffectiveCountdownRemainingMs();
+    if (rem <= 0) {
+      this.kickCountdown.active = false;
+      this.kickCountdown.remainingMs = 0;
+      this.kickCountdownHasExplicitMs = false;
+      this.clearKickCountdownTimers();
+      this.resetCheckpointProbeState();
+      this.broadcastNow();
+      return;
+    }
+    if (!this.kickCountdown.kickTriggered) {
+      this.checkAndTriggerCountdownKick();
+    } else {
+      this.rescheduleCountdownTimers();
+    }
+    this.broadcastNow();
   }
 
   public resetKickCountdown(): void {

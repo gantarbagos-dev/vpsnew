@@ -1000,7 +1000,23 @@ export function getLocalEngine(): MigBotEngine {
 }
 
 export function subscribeLocalEngine(listener: (snapshot: EngineSnapshot) => void): () => void {
-  return getLocalEngine().subscribeSnapshot(listener);
+  const engine = getLocalEngine();
+  const unsub = engine.subscribeSnapshot(listener);
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        engine.onHostVisibilityResume();
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('pageshow', onResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('pageshow', onResume);
+      unsub();
+    };
+  }
+  return unsub;
 }
 
 export async function localApiRequest<T = unknown>(
