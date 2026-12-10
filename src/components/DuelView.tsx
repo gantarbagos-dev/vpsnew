@@ -2097,6 +2097,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 {rec.timerKickAllMs}ms
                               </span>
                             </div>
+                            {typeof rec.minRttMs === 'number' && rec.minRttMs > 0 && (
+                              <div className={`mt-0.5 text-[9px] ${theme.textMuted}`}>
+                                Tiba ~+{Math.round(Math.max(0.5, rec.minRttMs / 2 - rec.timerKickAllMs) * 10) / 10}ms stlh 0ms
+                              </div>
+                            )}
                           </div>
                           <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                             <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>

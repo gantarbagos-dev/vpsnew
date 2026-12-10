@@ -1178,9 +1178,6 @@ export class MigBotEngine {
     const maxRtt = maxRttMs ?? avgRtt;
     const minOneWayMs = minRtt / 2;
     const avgOneWayMs = avgRtt / 2;
-    const maxOneWayMs = maxRtt / 2;
-    const oneWaySpreadMs = Math.max(0, maxOneWayMs - minOneWayMs);
-    const uncompensatedSpreadMs = Math.max(0, oneWaySpreadMs - MAX_RTT_PREFIRE_SPREAD_MS);
 
     const countdownDriftMs = Math.max(0, Math.round(session.countdownAccumulatedDelayMs));
     const kickLimitUsed = Math.max(1, Math.min(KICK_RATE_LIMIT_MAX, session.usedConfig.kickLimit || KICK_RATE_LIMIT_DEFAULT));
@@ -1365,65 +1362,94 @@ export class MigBotEngine {
       )
     );
 
-    // 3. Kalibrasi TIMER KICKALL (MS) langsung dari kondisi Ping & RTT aktual squad
-    const effectiveOneWayMs =
-      0.6 * minOneWayMs + 0.4 * avgOneWayMs + Math.min(25, uncompensatedSpreadMs * 0.5);
-    const jitterMargin = Math.min(30, Math.max(2, Math.round(liveJitter * 0.35)));
-    const driftComp = Math.min(30, Math.round(countdownDriftMs * 0.2));
-    const sweepLead = enemyTargets > 1 ? Math.min(50, Math.round(estimatedLoop1Ms * 0.28)) : 0;
-    const idealBaseTimer = Math.round(effectiveOneWayMs + jitterMargin + driftComp + sweepLead);
+    // 3. Kalibrasi TIMER KICKALL (MS) akurat: kick wajib tiba CEPAT SESUDAH 0ms (bukan sebelum 0ms)
+    // Karena computeSquadRttPreFirePlan menyelaraskan seluruh socket ke one-way tercepat (minOneWayMs),
+    // estimasi waktu tiba paket ke server relatif terhadap 0ms adalah: (minOneWayMs - timerKickAllMs).
+    // Jika timerKickAllMs >= minOneWayMs, paket berisiko tiba <= 0ms (tertolak / tidak terpakai).
+    const safeMinRtt = Math.max(1, minRtt);
+    const safeMinOneWayMs = safeMinRtt / 2;
+    const minSafePostZeroBufferMs = Math.max(
+      3,
+      Math.min(8, Math.round(safeMinOneWayMs * 0.14 + 2))
+    );
+    const oneWayJitterPadMs = Math.min(
+      12,
+      Math.max(3, Math.round(safeMinOneWayMs * 0.22 + 2))
+    );
+    const spreadUncertaintyMs = Math.min(
+      6,
+      Math.round(Math.max(0, avgOneWayMs - safeMinOneWayMs) * 0.15)
+    );
+    const driftSafetyMs = Math.min(5, Math.round(countdownDriftMs * 0.05));
+    const nonRateFailCount = Math.max(0, jobsFailed - rateLimitRejections);
+    const earlyRejectPadMs =
+      nonRateFailCount > 0 && failRatio >= 0.15
+        ? Math.min(10, Math.max(4, Math.round(failRatio * 14)))
+        : 0;
 
-    const minRttFloorTimer = Math.max(8, Math.round(minOneWayMs + Math.max(2, jitterMargin * 0.5)));
-    const maxSafePreZeroCap = Math.min(
-      450,
-      Math.max(
-        minRttFloorTimer + 45,
-        Math.round(avgOneWayMs + jitterMargin + driftComp + uncompensatedSpreadMs + estimatedLoop1Ms * 0.9)
-      )
+    const totalPostZeroSafetyMs =
+      oneWayJitterPadMs + spreadUncertaintyMs + driftSafetyMs + earlyRejectPadMs;
+    const maxSafePreZeroCap = Math.max(0, Math.floor(safeMinOneWayMs - minSafePostZeroBufferMs));
+    const idealPostZeroTimer = Math.min(
+      maxSafePreZeroCap,
+      Math.max(0, Math.round(safeMinOneWayMs - totalPostZeroSafetyMs))
     );
 
-    if (enemyStruckFirst && firstSquadOffset !== null && failRatio < 0.35) {
-      const deficitMs =
-        firstEnemyOffset !== null
-          ? Math.max(8, firstEnemyOffset - firstSquadOffset)
-          : Math.max(15, Math.abs(firstSquadOffset));
-      const boost = Math.max(10, Math.round(deficitMs * 0.65 + jitterMargin));
-      const baseAnchor = currTimer > maxSafePreZeroCap ? idealBaseTimer : Math.max(idealBaseTimer, currTimer);
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, baseAnchor + boost));
+    const estCurrentArrivalMs = this.roundTenths(safeMinOneWayMs - currTimer);
+    const arrivedBeforeOrOnZero = currTimer > maxSafePreZeroCap;
+
+    if (arrivedBeforeOrOnZero) {
+      recTimer = idealPostZeroTimer;
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
       reasons.push(
-        `Lawan unggul ${deficitMs} ms di kick #1; sesuaikan TIMER KICKALL ke ${recTimer} ms berdasar ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
+        `TIMER KICKALL ${currTimer} ms terlalu cepat untuk ping min ${minRtt} ms (one-way ${this.roundTenths(safeMinOneWayMs)} ms): kick diperkirakan tiba ${estCurrentArrivalMs <= 0 ? `${Math.abs(estCurrentArrivalMs)} ms SEBELUM 0ms (tidak terpakai)` : `hanya +${estCurrentArrivalMs} ms (berisiko pre-0ms)`}. Turunkan ke ${recTimer} ms agar tiba ~+${expectedArrivalAfterZero} ms tepat setelah 0ms.`
       );
-    } else if (failRatio >= 0.45 && firstSquadOffset === null && enemyCount === 0) {
-      const pulledBack = Math.round(avgOneWayMs + jitterMargin + driftComp);
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, pulledBack));
+    } else if (failRatio >= 0.25 && nonRateFailCount > 0) {
+      recTimer = Math.min(
+        maxSafePreZeroCap,
+        Math.max(0, Math.min(currTimer, idealPostZeroTimer))
+      );
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
       reasons.push(
-        `${Math.round(failRatio * 100)}% vote gagal sebelum 0ms; selaraskan TIMER KICKALL ke ${recTimer} ms mengikuti one-way RTT ~${this.roundTenths(avgOneWayMs)} ms (ping avg ${avgRtt} ms, jitter ${liveJitter} ms).`
+        `${Math.round(failRatio * 100)}% vote gagal saat duel; mundurkan TIMER KICKALL ke ${recTimer} ms agar paket aman tiba ~+${expectedArrivalAfterZero} ms setelah 0ms (ping ${minRtt}/${avgRtt}/${maxRtt} ms).`
+      );
+    } else if (enemyStruckFirst && firstSquadOffset !== null) {
+      const tighterBufferMs = Math.max(minSafePostZeroBufferMs, Math.round(totalPostZeroSafetyMs * 0.75));
+      const aggressiveSafeTimer = Math.min(
+        maxSafePreZeroCap,
+        Math.max(0, Math.round(safeMinOneWayMs - tighterBufferMs))
+      );
+      recTimer = Math.max(idealPostZeroTimer, Math.min(maxSafePreZeroCap, aggressiveSafeTimer));
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      reasons.push(
+        `Lawan lebih dulu di kick #1; set TIMER KICKALL optimal ke ${recTimer} ms (batas aman ping min ${minRtt} ms) agar tiba tercepat ~+${expectedArrivalAfterZero} ms setelah 0ms tanpa tembakan pre-0ms.`
       );
     } else if (outcome === 'loss' || enemyPaceFaster) {
-      const intervalDeficit =
-        avgSquadKickIntervalMs !== null && avgEnemyKickIntervalMs !== null && avgSquadKickIntervalMs < avgEnemyKickIntervalMs
-          ? Math.round((avgEnemyKickIntervalMs - avgSquadKickIntervalMs) * 0.25)
-          : 0;
-      const paceDeficit = avgEnemyVsSquadLeadMs !== null && avgEnemyVsSquadLeadMs < 0 ? Math.round(Math.abs(avgEnemyVsSquadLeadMs) * 0.25) : 0;
-      const boost = Math.max(12, Math.round(jitterMargin + sweepLead * 0.4 + Math.max(intervalDeficit, paceDeficit)));
-      const baseAnchor = currTimer > maxSafePreZeroCap ? idealBaseTimer : Math.max(idealBaseTimer, currTimer);
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, baseAnchor + boost));
+      const tighterBufferMs = Math.max(minSafePostZeroBufferMs, Math.round(totalPostZeroSafetyMs * 0.8));
+      const aggressiveSafeTimer = Math.min(
+        maxSafePreZeroCap,
+        Math.max(0, Math.round(safeMinOneWayMs - tighterBufferMs))
+      );
+      recTimer = Math.max(idealPostZeroTimer, Math.min(maxSafePreZeroCap, aggressiveSafeTimer));
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
       reasons.push(
-        `Lawan unggul ritme (jeda squad ${avgSquadKickIntervalMs ?? '-'} ms vs lawan ${avgEnemyKickIntervalMs ?? '-'} ms); set TIMER KICKALL ${recTimer} ms berdasar ping ${minRtt}/${avgRtt}/${maxRtt} ms (jitter ${liveJitter} ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
+        `Optimalkan TIMER KICKALL ke ${recTimer} ms (ping ${minRtt}/${avgRtt}/${maxRtt} ms) sehingga paket tiba cepat ~+${expectedArrivalAfterZero} ms sesudah 0ms (anti-hangus pre-0ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
       );
     } else if (outcome === 'win') {
       const calibrated =
-        currTimer > 0 && currTimer <= maxSafePreZeroCap
-          ? Math.round(idealBaseTimer * 0.6 + currTimer * 0.4)
-          : idealBaseTimer;
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, calibrated));
+        currTimer >= 0 && currTimer <= maxSafePreZeroCap
+          ? Math.round(idealPostZeroTimer * 0.65 + currTimer * 0.35)
+          : idealPostZeroTimer;
+      recTimer = Math.min(maxSafePreZeroCap, Math.max(0, calibrated));
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
       reasons.push(
-        `Kalibrasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms): set TIMER KICKALL ${recTimer} ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
+        `Kalibrasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way min ${this.roundTenths(safeMinOneWayMs)} ms): set TIMER KICKALL ${recTimer} ms agar kick tiba aman ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     } else {
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(minRttFloorTimer, idealBaseTimer));
+      recTimer = idealPostZeroTimer;
+      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
       reasons.push(
-        `Kalkulasi kondisi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way ~${this.roundTenths(effectiveOneWayMs)} ms, jitter ${liveJitter} ms): set TIMER KICKALL ${recTimer} ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
+        `Kalkulasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way min ${this.roundTenths(safeMinOneWayMs)} ms): set TIMER KICKALL ${recTimer} ms agar kick tiba cepat ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     }
 
