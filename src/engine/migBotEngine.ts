@@ -72,6 +72,7 @@ interface InternalBotSession {
   lastPingSentPerfMs: number | null;
   latencyMs: number | null;
   latencyExactMs: number | null;
+  recentRttSamplesMs: number[];
   autoRejoin: boolean;
   votesSent: number;
   jobsCompleted: number;
@@ -490,6 +491,7 @@ export class MigBotEngine {
   private minObservedRttMs: number | null = null;
   private maxObservedRttMs: number | null = null;
   private recentRttSamples: number[] = [];
+  private lastObservedWakeupLagMs: number | null = null;
 
   private flatRun: FlatRunStatus = {
     running: false,
@@ -581,6 +583,7 @@ export class MigBotEngine {
     countdownEndsAtPerfMs: number | null;
     kickAllTriggeredAtMs: number | null;
     kickAllTriggeredAtPerfMs: number | null;
+    kickWakeupLagMs: number | null;
     countdownTriggeredAtRemainingMs: number | null;
     countdownAccumulatedDelayMs: number;
     usedConfig: {
@@ -855,30 +858,107 @@ export class MigBotEngine {
     };
   }
 
-  private getLiveBotRttMetrics(): {
+  private getLiveBotRttMetrics(roomFilter?: string): {
     minRttMs: number | null;
     avgRttMs: number | null;
     maxRttMs: number | null;
     rttJitterMs: number | null;
+    temporalOneWayJitterMs: number | null;
   } {
-    const rtts: number[] = [];
-    for (const bot of this.bots.values()) {
-      if (bot.latencyMs !== null && Number.isFinite(bot.latencyMs) && bot.latencyMs >= 0) {
-        rtts.push(Math.round(bot.latencyMs));
-      }
-    }
-    const source = rtts.length > 0 ? rtts : (this.activeDuelSession?.rttSamplesMs ?? []);
+    const cleanRoomLower = roomFilter?.trim().toLowerCase() ?? '';
+    const allBotsWithRtt = Array.from(this.bots.values()).filter((b) => {
+      const val = b.latencyExactMs ?? b.latencyMs;
+      return val !== null && Number.isFinite(val) && val >= 0;
+    });
+
+    const readyBotsWithRtt = allBotsWithRtt.filter((b) => b.status === 'ready');
+    const inRoomNonKicked =
+      cleanRoomLower && readyBotsWithRtt.length > 0
+        ? readyBotsWithRtt.filter(
+            (b) => b.joinedRooms.has(cleanRoomLower) && !b.kickedFromRooms.has(cleanRoomLower)
+          )
+        : [];
+    const nonKickedReady =
+      cleanRoomLower && readyBotsWithRtt.length > 0
+        ? readyBotsWithRtt.filter((b) => !b.kickedFromRooms.has(cleanRoomLower))
+        : [];
+
+    const selectedBots =
+      inRoomNonKicked.length > 0
+        ? inRoomNonKicked
+        : nonKickedReady.length > 0
+          ? nonKickedReady
+          : readyBotsWithRtt.length > 0
+            ? readyBotsWithRtt
+            : allBotsWithRtt;
+
+    const exactRtts = selectedBots
+      .map((b) => b.latencyExactMs ?? b.latencyMs)
+      .filter((v): v is number => v !== null && Number.isFinite(v) && v >= 0);
+
+    const source = exactRtts.length > 0 ? exactRtts : (this.activeDuelSession?.rttSamplesMs ?? []);
     if (source.length === 0) {
-      return { minRttMs: null, avgRttMs: null, maxRttMs: null, rttJitterMs: null };
+      return {
+        minRttMs: null,
+        avgRttMs: null,
+        maxRttMs: null,
+        rttJitterMs: null,
+        temporalOneWayJitterMs: null,
+      };
     }
+
     const sum = source.reduce((a, b) => a + b, 0);
-    const minRttMs = Math.min(...source);
-    const maxRttMs = Math.max(...source);
+    const minExact = Math.min(...source);
+    const maxExact = Math.max(...source);
+    const minRttMs = this.roundTenths(minExact);
+    const avgRttMs = this.roundTenths(sum / source.length);
+    const maxRttMs = this.roundTenths(maxExact);
+    const rttJitterMs = this.roundTenths(Math.max(0, maxExact - minExact));
+
+    // Compute true intra-socket temporal one-way jitter from per-bot recent ping samples,
+    // prioritizing the fastest sockets that determine the squad's earliest arrival edge.
+    const edgeRttCap = minExact * 1.4 + 12;
+    const fastEdgeBots = selectedBots.filter((b) => {
+      const val = b.latencyExactMs ?? b.latencyMs;
+      return val !== null && val <= edgeRttCap && b.recentRttSamplesMs.length >= 2;
+    });
+    const jitterPool =
+      fastEdgeBots.length > 0
+        ? fastEdgeBots
+        : selectedBots.filter((b) => b.recentRttSamplesMs.length >= 2);
+
+    const perBotTemporalOneWay: number[] = [];
+    for (const bot of jitterPool) {
+      const samples = bot.recentRttSamplesMs;
+      if (samples.length < 2) continue;
+      const sMin = Math.min(...samples);
+      const sMax = Math.max(...samples);
+      let diffSum = 0;
+      for (let i = 1; i < samples.length; i++) {
+        diffSum += Math.abs(samples[i] - samples[i - 1]);
+      }
+      const avgAbsDiff = diffSum / (samples.length - 1);
+      // One-way jitter estimate: asymmetric uplink spikes can take ~55-75% of RTT variation.
+      const estOneWayJitter = Math.max((sMax - sMin) * 0.55, avgAbsDiff * 0.75);
+      perBotTemporalOneWay.push(estOneWayJitter);
+    }
+
+    let temporalOneWayJitterMs: number | null = null;
+    if (perBotTemporalOneWay.length > 0) {
+      perBotTemporalOneWay.sort((a, b) => b - a);
+      const topHalfCount = Math.max(1, Math.ceil(perBotTemporalOneWay.length / 2));
+      const topSum = perBotTemporalOneWay
+        .slice(0, topHalfCount)
+        .reduce((a, b) => a + b, 0);
+      temporalOneWayJitterMs = this.roundTenths(Math.max(0.4, topSum / topHalfCount));
+    }
+
     return {
       minRttMs,
-      avgRttMs: Math.round((sum / source.length) * 10) / 10,
+      avgRttMs,
       maxRttMs,
-      rttJitterMs: Math.max(0, maxRttMs - minRttMs),
+      rttJitterMs,
+      temporalOneWayJitterMs,
     };
   }
 
@@ -889,7 +969,7 @@ export class MigBotEngine {
   private createDuelSession(room: string, startedAtMs = Date.now(), startedAtPerfMs = getPerfNow()) {
     const readyCount = Array.from(this.bots.values()).filter((b) => b.status === 'ready').length;
     const rtts = Array.from(this.bots.values())
-      .map((b) => b.latencyMs)
+      .map((b) => b.latencyExactMs ?? b.latencyMs)
       .filter((v): v is number => v !== null && Number.isFinite(v) && v >= 0)
       .map((v) => Math.round(v));
 
@@ -905,6 +985,7 @@ export class MigBotEngine {
       countdownEndsAtPerfMs: null,
       kickAllTriggeredAtMs: null,
       kickAllTriggeredAtPerfMs: null,
+      kickWakeupLagMs: this.lastObservedWakeupLagMs,
       countdownTriggeredAtRemainingMs: null,
       countdownAccumulatedDelayMs: 0,
       usedConfig: {
@@ -1172,7 +1253,13 @@ export class MigBotEngine {
     jobsSucceeded: number,
     jobsFailed: number
   ): DuelAnalysisRecommendation {
-    const { minRttMs, avgRttMs, maxRttMs, rttJitterMs } = this.getLiveBotRttMetrics();
+    const {
+      minRttMs,
+      avgRttMs,
+      maxRttMs,
+      rttJitterMs,
+      temporalOneWayJitterMs,
+    } = this.getLiveBotRttMetrics(session.room);
     const minRtt = minRttMs ?? avgRttMs ?? 40;
     const avgRtt = avgRttMs ?? minRtt;
     const maxRtt = maxRttMs ?? avgRtt;
@@ -1362,96 +1449,143 @@ export class MigBotEngine {
       )
     );
 
-    // 3. Kalibrasi TIMER KICKALL (MS) akurat: kick wajib tiba CEPAT SESUDAH 0ms (bukan sebelum 0ms)
-    // Karena computeSquadRttPreFirePlan menyelaraskan seluruh socket ke one-way tercepat (minOneWayMs),
-    // estimasi waktu tiba paket ke server relatif terhadap 0ms adalah: (minOneWayMs - timerKickAllMs).
-    // Jika timerKickAllMs >= minOneWayMs, paket berisiko tiba <= 0ms (tertolak / tidak terpakai).
-    const safeMinRtt = Math.max(1, minRtt);
-    const safeMinOneWayMs = safeMinRtt / 2;
-    const minSafePostZeroBufferMs = Math.max(
-      3,
-      Math.min(8, Math.round(safeMinOneWayMs * 0.14 + 2))
+    // 3. Kalibrasi TIMER KICKALL (MS) adaptif realtime:
+    // Karena computeSquadRttPreFirePlan menyelaraskan semua socket ke one-way tercepat (safeMinOneWayMs),
+    // saat engine menembak pada `timerKickAllMs` sebelum 0ms dan mengalami wakeup lag `wakeupLagMs`,
+    // paket tiba di server pada: 0ms + (safeMinOneWayMs - timerKickAllMs + wakeupLagMs).
+    // Agar tiba CEPAT tepat SESUDAH 0ms (tanpa terbuang pre-0ms), buffer hanya memakai:
+    // - jitter temporal aktual per-socket (bukan persentase statis dari ping),
+    // - status sinkronisasi jam server,
+    // - kompensasi lag wakeup scheduler, dan feedback fail non-limit.
+    const safeMinOneWayMs = Math.max(1, minOneWayMs);
+    const serverClockSynced =
+      this.serverClockOffsetMs !== null || Boolean(this.kickCountdown.serverSynced);
+    const liveTemporalJitter =
+      temporalOneWayJitterMs !== null && Number.isFinite(temporalOneWayJitterMs)
+        ? Math.max(0.4, temporalOneWayJitterMs)
+        : this.roundTenths(Math.max(1.0, Math.min(5.0, safeMinOneWayMs * 0.05)));
+
+    const wakeupLagMs = this.roundTenths(
+      Math.min(25, Math.max(0, session.kickWakeupLagMs ?? this.lastObservedWakeupLagMs ?? 0))
     );
-    const oneWayJitterPadMs = Math.min(
-      12,
-      Math.max(3, Math.round(safeMinOneWayMs * 0.22 + 2))
-    );
-    const spreadUncertaintyMs = Math.min(
-      6,
-      Math.round(Math.max(0, avgOneWayMs - safeMinOneWayMs) * 0.15)
-    );
-    const driftSafetyMs = Math.min(5, Math.round(countdownDriftMs * 0.05));
+    const wakeupLagCompMs = Math.min(10, this.roundTenths(wakeupLagMs * 0.65));
+    const clockUncertaintyMs = serverClockSynced ? 0.8 : 2.2;
+    const driftSafetyMs =
+      countdownDriftMs > 25 ? Math.min(3.5, this.roundTenths(countdownDriftMs * 0.03)) : 0;
+    const multiSocketSpreadPadMs =
+      readySockets > 1
+        ? Math.min(2.5, this.roundTenths(Math.max(0, avgOneWayMs - safeMinOneWayMs) * 0.08))
+        : 0;
     const nonRateFailCount = Math.max(0, jobsFailed - rateLimitRejections);
     const earlyRejectPadMs =
-      nonRateFailCount > 0 && failRatio >= 0.15
-        ? Math.min(10, Math.max(4, Math.round(failRatio * 14)))
+      nonRateFailCount > 0 && failRatio >= 0.12
+        ? Math.min(8, Math.max(2.5, Math.round(failRatio * 12)))
         : 0;
 
-    const totalPostZeroSafetyMs =
-      oneWayJitterPadMs + spreadUncertaintyMs + driftSafetyMs + earlyRejectPadMs;
-    const maxSafePreZeroCap = Math.max(0, Math.floor(safeMinOneWayMs - minSafePostZeroBufferMs));
-    const idealPostZeroTimer = Math.min(
-      maxSafePreZeroCap,
-      Math.max(0, Math.round(safeMinOneWayMs - totalPostZeroSafetyMs))
+    // Batas minimum absolut sesudah 0ms (menjamin tick 0ms-wakeup sekalipun tetap tiba > 0ms)
+    const minSafePostZeroFloorMs = Math.max(
+      1.5,
+      Math.min(9, this.roundTenths((serverClockSynced ? 1.5 : 2.5) + Math.min(5, liveTemporalJitter * 0.55)))
     );
 
-    const estCurrentArrivalMs = this.roundTenths(safeMinOneWayMs - currTimer);
+    // Target tibaan ideal sesudah 0ms menyesuaikan kondisi realtime jaringan
+    const desiredPostZeroBufferMs = Math.max(
+      minSafePostZeroFloorMs,
+      Math.min(
+        22,
+        this.roundTenths(
+          1.2 +
+            clockUncertaintyMs +
+            Math.min(11, liveTemporalJitter * 1.1) +
+            multiSocketSpreadPadMs +
+            driftSafetyMs +
+            earlyRejectPadMs
+        )
+      )
+    );
+
+    const maxSafePreZeroCap = Math.max(0, Math.floor(safeMinOneWayMs - minSafePostZeroFloorMs));
+    const idealPostZeroTimer = Math.min(
+      maxSafePreZeroCap,
+      Math.max(0, Math.round(safeMinOneWayMs - desiredPostZeroBufferMs + wakeupLagCompMs))
+    );
+
+    const estCurrentArrivalMs = this.roundTenths(safeMinOneWayMs - currTimer + wakeupLagMs);
     const arrivedBeforeOrOnZero = currTimer > maxSafePreZeroCap;
+
+    const netDiagText = `ping ${minRtt}/${avgRtt}/${maxRtt} ms · jitter ±${liveTemporalJitter} ms${
+      wakeupLagMs >= 0.5 ? ` · lag timer ${wakeupLagMs} ms` : ''
+    }${serverClockSynced ? ' · clock synced' : ' · clock belum sync'}`;
+
+    const calcExpectedArrival = (timerMs: number): number =>
+      this.roundTenths(Math.max(0.5, safeMinOneWayMs - timerMs + wakeupLagMs));
 
     if (arrivedBeforeOrOnZero) {
       recTimer = idealPostZeroTimer;
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `TIMER KICKALL ${currTimer} ms terlalu cepat untuk ping min ${minRtt} ms (one-way ${this.roundTenths(safeMinOneWayMs)} ms): kick diperkirakan tiba ${estCurrentArrivalMs <= 0 ? `${Math.abs(estCurrentArrivalMs)} ms SEBELUM 0ms (tidak terpakai)` : `hanya +${estCurrentArrivalMs} ms (berisiko pre-0ms)`}. Turunkan ke ${recTimer} ms agar tiba ~+${expectedArrivalAfterZero} ms tepat setelah 0ms.`
+        `TIMER KICKALL ${currTimer} ms terlalu awal (${netDiagText}): paket berisiko tiba ${
+          estCurrentArrivalMs <= 0
+            ? `${Math.abs(estCurrentArrivalMs)} ms SEBELUM 0ms (tidak terpakai)`
+            : `terlalu mepet (+${estCurrentArrivalMs} ms)`
+        }. Setel ke ${recTimer} ms sebelum 0ms agar tiba ~+${expectedArrivalAfterZero} ms tepat setelah 0ms.`
       );
     } else if (failRatio >= 0.25 && nonRateFailCount > 0) {
       recTimer = Math.min(
         maxSafePreZeroCap,
         Math.max(0, Math.min(currTimer, idealPostZeroTimer))
       );
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `${Math.round(failRatio * 100)}% vote gagal saat duel; mundurkan TIMER KICKALL ke ${recTimer} ms agar paket aman tiba ~+${expectedArrivalAfterZero} ms setelah 0ms (ping ${minRtt}/${avgRtt}/${maxRtt} ms).`
+        `${Math.round(failRatio * 100)}% vote gagal saat duel; mundurkan TIMER KICKALL ke ${recTimer} ms sebelum 0ms (${netDiagText}) agar aman tiba ~+${expectedArrivalAfterZero} ms sesudah 0ms.`
       );
     } else if (enemyStruckFirst && firstSquadOffset !== null) {
-      const tighterBufferMs = Math.max(minSafePostZeroBufferMs, Math.round(totalPostZeroSafetyMs * 0.75));
+      const tightBufferMs = Math.max(
+        minSafePostZeroFloorMs,
+        this.roundTenths(desiredPostZeroBufferMs * 0.74)
+      );
       const aggressiveSafeTimer = Math.min(
         maxSafePreZeroCap,
-        Math.max(0, Math.round(safeMinOneWayMs - tighterBufferMs))
+        Math.max(0, Math.round(safeMinOneWayMs - tightBufferMs + wakeupLagCompMs))
       );
-      recTimer = Math.max(idealPostZeroTimer, Math.min(maxSafePreZeroCap, aggressiveSafeTimer));
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      recTimer = Math.max(idealPostZeroTimer, aggressiveSafeTimer);
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `Lawan lebih dulu di kick #1; set TIMER KICKALL optimal ke ${recTimer} ms (batas aman ping min ${minRtt} ms) agar tiba tercepat ~+${expectedArrivalAfterZero} ms setelah 0ms tanpa tembakan pre-0ms.`
+        `Lawan lebih dulu di kick #1; rapatkan TIMER KICKALL ke ${recTimer} ms sebelum 0ms (${netDiagText}) agar tiba paling cepat ~+${expectedArrivalAfterZero} ms tepat setelah 0ms tanpa hangus pre-0ms.`
       );
     } else if (outcome === 'loss' || enemyPaceFaster) {
-      const tighterBufferMs = Math.max(minSafePostZeroBufferMs, Math.round(totalPostZeroSafetyMs * 0.8));
+      const tightBufferMs = Math.max(
+        minSafePostZeroFloorMs,
+        this.roundTenths(desiredPostZeroBufferMs * 0.8)
+      );
       const aggressiveSafeTimer = Math.min(
         maxSafePreZeroCap,
-        Math.max(0, Math.round(safeMinOneWayMs - tighterBufferMs))
+        Math.max(0, Math.round(safeMinOneWayMs - tightBufferMs + wakeupLagCompMs))
       );
-      recTimer = Math.max(idealPostZeroTimer, Math.min(maxSafePreZeroCap, aggressiveSafeTimer));
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      recTimer = Math.max(idealPostZeroTimer, aggressiveSafeTimer);
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `Optimalkan TIMER KICKALL ke ${recTimer} ms (ping ${minRtt}/${avgRtt}/${maxRtt} ms) sehingga paket tiba cepat ~+${expectedArrivalAfterZero} ms sesudah 0ms (anti-hangus pre-0ms) · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
+        `Optimalkan TIMER KICKALL ke ${recTimer} ms sebelum 0ms (${netDiagText}) agar paket tiba rapat ~+${expectedArrivalAfterZero} ms setelah 0ms · laju ~${estKicksPer500ms}/${kickLimitUsed} per 500ms.`
       );
     } else if (outcome === 'win') {
-      const calibrated =
-        currTimer >= 0 && currTimer <= maxSafePreZeroCap
-          ? Math.round(idealPostZeroTimer * 0.65 + currTimer * 0.35)
-          : idealPostZeroTimer;
-      recTimer = Math.min(maxSafePreZeroCap, Math.max(0, calibrated));
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      const canBlendCurr =
+        currTimer >= Math.max(0, idealPostZeroTimer - 3) && currTimer <= maxSafePreZeroCap;
+      recTimer = canBlendCurr
+        ? Math.min(maxSafePreZeroCap, Math.max(0, Math.round(idealPostZeroTimer * 0.65 + currTimer * 0.35)))
+        : idealPostZeroTimer;
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `Kalibrasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way min ${this.roundTenths(safeMinOneWayMs)} ms): set TIMER KICKALL ${recTimer} ms agar kick tiba aman ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
+        `Kalibrasi realtime (${netDiagText}): setel TIMER KICKALL ${recTimer} ms sebelum 0ms agar tiba rapat ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     } else {
       recTimer = idealPostZeroTimer;
-      const expectedArrivalAfterZero = this.roundTenths(safeMinOneWayMs - recTimer);
+      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
       reasons.push(
-        `Kalkulasi ping ${minRtt}/${avgRtt}/${maxRtt} ms (one-way min ${this.roundTenths(safeMinOneWayMs)} ms): set TIMER KICKALL ${recTimer} ms agar kick tiba cepat ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
+        `Kalibrasi realtime (${netDiagText}): setel TIMER KICKALL ${recTimer} ms sebelum 0ms agar tiba cepat ~+${expectedArrivalAfterZero} ms setelah 0ms (~${estKicksPer500ms}/${kickLimitUsed} per 500ms).`
       );
     }
+
+    const expectedPostZeroArrivalMs = calcExpectedArrival(recTimer);
 
     if (totalVotesSent === 0 && session.kickAllTriggeredAtMs !== null) {
       reasons.push('Belum ada vote terkirim pada duel terakhir, pastikan socket dalam status READY.');
@@ -1472,6 +1606,10 @@ export class MigBotEngine {
       delaySocketMs: recSock,
       delayTargetMs: recTarget,
       timerKickAllMs: recTimer,
+      expectedPostZeroArrivalMs,
+      temporalOneWayJitterMs: liveTemporalJitter,
+      wakeupLagMs,
+      serverClockSynced,
       outcome,
       headline,
       reasons,
@@ -1616,6 +1754,7 @@ export class MigBotEngine {
       lastPingSentPerfMs: null,
       latencyMs: null,
       latencyExactMs: null,
+      recentRttSamplesMs: [],
       autoRejoin: false,
       votesSent: 0,
       jobsCompleted: 0,
@@ -1857,6 +1996,7 @@ export class MigBotEngine {
       bot.socket = null;
       bot.latencyMs = null;
       bot.latencyExactMs = null;
+      bot.recentRttSamplesMs = [];
       bot.lastPingSentMs = null;
       bot.lastPingSentPerfMs = null;
       bot.joinedRooms.clear();
@@ -2004,6 +2144,7 @@ export class MigBotEngine {
     }
     bot.latencyMs = null;
     bot.latencyExactMs = null;
+    bot.recentRttSamplesMs = [];
     bot.lastPingSentMs = null;
     bot.lastPingSentPerfMs = null;
     bot.joinedRooms.clear();
@@ -2273,6 +2414,11 @@ export class MigBotEngine {
       }
       if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0) {
         const roundedRtt = Math.round(rttMs);
+        const exactTenths = this.roundTenths(rttMs);
+        bot.recentRttSamplesMs.push(exactTenths);
+        if (bot.recentRttSamplesMs.length > 10) {
+          bot.recentRttSamplesMs.shift();
+        }
         this.recentRttSamples.push(roundedRtt);
         if (this.recentRttSamples.length > 24) {
           this.recentRttSamples.shift();
@@ -4355,6 +4501,19 @@ export class MigBotEngine {
           ? kickNowPerfMs + preFirePlan.maxLeadMs
           : kickNowPerfMs;
 
+    const expectedEarliestFirePerfMs = resolvedAnchorPerfMs - preFirePlan.maxLeadMs;
+    const rawWakeupLagMs = Math.max(0, kickNowPerfMs - expectedEarliestFirePerfMs);
+    const measuredWakeupLagMs =
+      countdownAnchorPerfMs !== undefined && rawWakeupLagMs <= 150
+        ? this.roundTenths(rawWakeupLagMs)
+        : null;
+    if (measuredWakeupLagMs !== null) {
+      this.lastObservedWakeupLagMs =
+        this.lastObservedWakeupLagMs !== null
+          ? this.roundTenths(this.lastObservedWakeupLagMs * 0.5 + measuredWakeupLagMs * 0.5)
+          : measuredWakeupLagMs;
+    }
+
     const canReuseCountdownSession =
       this.activeDuelSession &&
       this.activeDuelSession.room.toLowerCase() === roomLower &&
@@ -4366,6 +4525,7 @@ export class MigBotEngine {
       : this.createDuelSession(room, kickNowMs, kickNowPerfMs);
     session.kickAllTriggeredAtMs = kickNowMs;
     session.kickAllTriggeredAtPerfMs = kickNowPerfMs;
+    session.kickWakeupLagMs = measuredWakeupLagMs ?? this.lastObservedWakeupLagMs;
     session.endedAtMs = null;
     session.effectiveWindowMs = this.getSessionEffectiveWindowMs();
     session.squadTotal = readyBots.length;

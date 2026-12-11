@@ -179,6 +179,10 @@ export interface DuelAnalysisRecommendation {
   maxRttMs: number | null;
   minRttMs?: number | null;
   rttJitterMs?: number | null;
+  temporalOneWayJitterMs?: number | null;
+  expectedPostZeroArrivalMs?: number | null;
+  wakeupLagMs?: number | null;
+  serverClockSynced?: boolean;
   countdownDriftMs: number;
   firstSquadKickedOffsetMs: number | null;
   firstEnemyKickedOffsetMs: number | null;

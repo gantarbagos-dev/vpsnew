@@ -405,6 +405,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [analysOpen, setAnalysOpen] = useState(false);
+  const [pingRefreshing, setPingRefreshing] = useState(false);
   const [sandboxOpen, setSandboxOpen] = useState(false);
   const [kalibrasiOpen, setKalibrasiOpen] = useState(false);
   const [sandboxSockInput, setSandboxSockInput] = useState('');
@@ -689,6 +690,38 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       );
     }
   }, [snapshot.calibration]);
+
+  const analysPingedRef = useRef(false);
+  useEffect(() => {
+    if (!analysOpen) {
+      analysPingedRef.current = false;
+      setPingRefreshing(false);
+      return;
+    }
+    if (analysPingedRef.current || readyBots.length === 0 || duelRun.running) {
+      return;
+    }
+    analysPingedRef.current = true;
+    let cancelled = false;
+    setPingRefreshing(true);
+    const t1 = window.setTimeout(() => {
+      if (!cancelled) void refreshEngineSnapshot();
+    }, 320);
+    const t2 = window.setTimeout(() => {
+      if (!cancelled) {
+        void refreshEngineSnapshot();
+        setPingRefreshing(false);
+      }
+    }, 850);
+    void apiRequest('/api/bots/ping', 'POST', {}).catch(() => {
+      if (!cancelled) setPingRefreshing(false);
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [analysOpen, readyBots.length, duelRun.running]);
 
   // Keep localDeadlinePerfRef & localDeadlineWallRef synchronized with exact server remainingMs
   useEffect(() => {
@@ -1899,16 +1932,45 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     ANALYS DUEL TERAKHIR
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setAnalysOpen(false)}
-                  className={`rounded-lg p-1 ${
-                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                  aria-label="Tutup"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {readyBots.length > 0 && !duelRun.running && (
+                    <button
+                      type="button"
+                      disabled={pingRefreshing}
+                      onClick={() => {
+                        setPingRefreshing(true);
+                        void apiRequest('/api/bots/ping', 'POST', {})
+                          .then(() => {
+                            window.setTimeout(() => void refreshEngineSnapshot(), 320);
+                            window.setTimeout(() => {
+                              void refreshEngineSnapshot();
+                              setPingRefreshing(false);
+                            }, 850);
+                          })
+                          .catch(() => setPingRefreshing(false));
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold uppercase tracking-wide ${theme.inputBg} ${theme.cardBorder} ${theme.textMuted} hover:text-emerald-400 disabled:opacity-60`}
+                      title="Ukur ping realtime saat ini untuk kalibrasi TIMER KICKALL"
+                    >
+                      {pingRefreshing ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
+                      ) : (
+                        <Wifi className="h-3 w-3 text-emerald-400" />
+                      )}
+                      <span>PING LIVE</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAnalysOpen(false)}
+                    className={`rounded-lg p-1 ${
+                      theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                    aria-label="Tutup"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
 
               <div className="flex-1 space-y-4 overflow-y-auto p-4">
@@ -2018,7 +2080,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                               {rec?.rateLimitWaitsCount ?? 0}x ({rec?.rateLimitTotalWaitMs ?? 0}ms)
                             </span>
                             {' · '}
-                            {rec?.rttJitterMs ?? '-'}ms
+                            {rec?.temporalOneWayJitterMs !== null && rec?.temporalOneWayJitterMs !== undefined
+                              ? `±${rec.temporalOneWayJitterMs}ms (spread ${rec.rttJitterMs ?? '-'}ms)`
+                              : `${rec?.rttJitterMs ?? '-'}ms`}
                           </div>
                         </div>
                       </div>
@@ -2097,11 +2161,23 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 {rec.timerKickAllMs}ms
                               </span>
                             </div>
-                            {typeof rec.minRttMs === 'number' && rec.minRttMs > 0 && (
-                              <div className={`mt-0.5 text-[9px] ${theme.textMuted}`}>
-                                Tiba ~+{Math.round(Math.max(0.5, rec.minRttMs / 2 - rec.timerKickAllMs) * 10) / 10}ms stlh 0ms
-                              </div>
-                            )}
+                            {(() => {
+                              const expectedArrival =
+                                rec.expectedPostZeroArrivalMs ??
+                                (typeof rec.minRttMs === 'number' && rec.minRttMs > 0
+                                  ? Math.round(Math.max(0.5, rec.minRttMs / 2 - rec.timerKickAllMs) * 10) / 10
+                                  : null);
+                              if (expectedArrival === null) return null;
+                              return (
+                                <div className={`mt-0.5 text-[9px] ${theme.textMuted}`}>
+                                  Tiba ~+{expectedArrival}ms stlh 0ms
+                                  {typeof rec.temporalOneWayJitterMs === 'number'
+                                    ? ` · jitter ±${rec.temporalOneWayJitterMs}ms`
+                                    : ''}
+                                  {rec.serverClockSynced ? ' · synced' : ''}
+                                </div>
+                              );
+                            })()}
                           </div>
                           <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                             <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
