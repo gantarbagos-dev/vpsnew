@@ -5851,7 +5851,7 @@ export class MigBotEngine {
         } else if (serverFasterBy > 0) {
           this.countdownAccumulatedDelayMs += serverFasterBy;
         }
-        if (upgradeFromText || serverFasterBy > 0) {
+        if (upgradeFromText || serverFasterBy > 0 || (crossedThreshold && newEndsAtPerfMs < this.countdownEndsAtPerfMs)) {
           this.countdownEndsAtPerfMs = newEndsAtPerfMs;
           this.countdownAnchorPerfMs = recvPerfMs;
           this.countdownAnchorWallMs = recvWallMs;
@@ -6083,6 +6083,13 @@ export class MigBotEngine {
     if (!this.kickCountdown.active) return;
     const remaining = this.getEffectiveCountdownRemainingMs();
     if (remaining <= 0) {
+      if (!this.kickCountdown.kickTriggered) {
+        const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+        const pastZeroMs = Math.max(0, getPerfNow() - this.countdownEndsAtPerfMs);
+        if (pastZeroMs <= Math.max(2000, threshold + 500)) {
+          this.triggerCountdownKickAll(this.countdownEndsAtPerfMs - threshold);
+        }
+      }
       this.kickCountdown.active = false;
       this.kickCountdown.remainingMs = 0;
       this.kickCountdownHasExplicitMs = false;
@@ -6091,7 +6098,7 @@ export class MigBotEngine {
       this.broadcastNow();
       return;
     }
-    const stepDelay = remaining > 150 ? remaining - 30 : remaining;
+    const stepDelay = remaining > 150 ? remaining - 30 : remaining + 10;
     this.countdownEndCleanup = scheduleBgSafeTimeout(() => {
       this.countdownEndCleanup = null;
       this.scheduleCountdownEndCheck();
@@ -6181,6 +6188,13 @@ export class MigBotEngine {
     if (!this.kickCountdown.active) return;
     const rem = this.getEffectiveCountdownRemainingMs();
     if (rem <= 0) {
+      if (!this.kickCountdown.kickTriggered) {
+        const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+        const pastZeroMs = Math.max(0, getPerfNow() - this.countdownEndsAtPerfMs);
+        if (pastZeroMs <= Math.max(2000, threshold + 500)) {
+          this.triggerCountdownKickAll(this.countdownEndsAtPerfMs - threshold);
+        }
+      }
       this.kickCountdown.active = false;
       this.kickCountdown.remainingMs = 0;
       this.kickCountdownHasExplicitMs = false;
