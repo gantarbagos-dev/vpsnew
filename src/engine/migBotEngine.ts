@@ -2706,6 +2706,14 @@ export class MigBotEngine {
           this.kickCountdown.active &&
           this.kickCountdown.room.toLowerCase() === roomLower
         ) {
+          if (!this.kickCountdown.kickTriggered) {
+            const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+            const preFireLeadMs = this.getSquadRttPreFireLeadMs();
+            const remAtRecvMs = this.countdownEndsAtPerfMs - recvPerfMs;
+            if (remAtRecvMs <= threshold + preFireLeadMs + 150 && remAtRecvMs >= -2000) {
+              this.triggerCountdownKickAll(this.countdownEndsAtPerfMs - threshold);
+            }
+          }
           this.clearKickCountdownTimers();
           this.resetCheckpointProbeState();
           this.countdownEndsAtPerfMs = 0;
@@ -3345,6 +3353,14 @@ export class MigBotEngine {
             this.kickCountdown.active &&
             this.kickCountdown.room.toLowerCase() === roomLower
           ) {
+            if (!this.kickCountdown.kickTriggered) {
+              const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
+              const preFireLeadMs = this.getSquadRttPreFireLeadMs();
+              const remAtRecvMs = this.countdownEndsAtPerfMs - recvPerfMs;
+              if (remAtRecvMs <= threshold + preFireLeadMs + 150 && remAtRecvMs >= -2000) {
+                this.triggerCountdownKickAll(this.countdownEndsAtPerfMs - threshold);
+              }
+            }
             this.clearKickCountdownTimers();
             this.resetCheckpointProbeState();
             this.countdownEndsAtPerfMs = 0;
@@ -4425,6 +4441,36 @@ export class MigBotEngine {
     }
   }
 
+  private pickRotaryStarterBotIndex(
+    bots: InternalBotSession[],
+    leadByBotId: Map<string, number>
+  ): number {
+    if (bots.length <= 1) return 0;
+    let fastestBotIdx = 0;
+    let bestBotScore = Number.POSITIVE_INFINITY;
+    for (let idx = 0; idx < bots.length; idx++) {
+      const b = bots[idx];
+      const lead = leadByBotId.get(b.id) ?? 999;
+      let jitter = 5;
+      if (b.recentRttSamplesMs.length >= 2) {
+        const sMin = Math.min(...b.recentRttSamplesMs);
+        const sMax = Math.max(...b.recentRttSamplesMs);
+        let diffSum = 0;
+        for (let si = 1; si < b.recentRttSamplesMs.length; si++) {
+          diffSum += Math.abs(b.recentRttSamplesMs[si] - b.recentRttSamplesMs[si - 1]);
+        }
+        const avgDiff = diffSum / (b.recentRttSamplesMs.length - 1);
+        jitter = (sMax - sMin) * 0.25 + avgDiff * 0.25;
+      }
+      const score = lead + jitter * 0.5;
+      if (score < bestBotScore) {
+        bestBotScore = score;
+        fastestBotIdx = idx;
+      }
+    }
+    return fastestBotIdx;
+  }
+
   private computeSquadRttPreFirePlan(readyBots?: InternalBotSession[]): {
     maxLeadMs: number;
     minOneWayMs: number;
@@ -4482,8 +4528,10 @@ export class MigBotEngine {
     }
 
     if (this.duelConfig.kickMethod === 'rotary' && bots.length > 0) {
+      const starterIdx = this.pickRotaryStarterBotIndex(bots, leadByBotId);
+      const starterLeadMs = leadByBotId.get(bots[starterIdx]?.id ?? '') ?? 0;
       return {
-        maxLeadMs: 0,
+        maxLeadMs: starterLeadMs,
         minOneWayMs,
         leadByBotId,
       };
@@ -4633,6 +4681,7 @@ export class MigBotEngine {
       totalLoops,
       startedAt: nowIso(),
     };
+    this.scheduleBroadcast();
 
     if (preFirePlan.maxLeadMs >= 0.5) {
       const slotOffsetsMs: Record<string, number> = {};
@@ -4715,28 +4764,7 @@ export class MigBotEngine {
         const targetDelay = Math.max(0, cfg.delayTargetMs || 0);
 
         // Pilih socket tercepat & paling stabil untuk tembakan pertama tepat setelah 0ms
-        let fastestBotIdx = 0;
-        let bestBotScore = Number.POSITIVE_INFINITY;
-        for (let idx = 0; idx < readyBots.length; idx++) {
-          const b = readyBots[idx];
-          const lead = preFireLeadByBotId.get(b.id) ?? 999;
-          let jitter = 5;
-          if (b.recentRttSamplesMs.length >= 2) {
-            const sMin = Math.min(...b.recentRttSamplesMs);
-            const sMax = Math.max(...b.recentRttSamplesMs);
-            let diffSum = 0;
-            for (let si = 1; si < b.recentRttSamplesMs.length; si++) {
-              diffSum += Math.abs(b.recentRttSamplesMs[si] - b.recentRttSamplesMs[si - 1]);
-            }
-            const avgDiff = diffSum / (b.recentRttSamplesMs.length - 1);
-            jitter = (sMax - sMin) * 0.25 + avgDiff * 0.25;
-          }
-          const score = lead + jitter * 0.5;
-          if (score < bestBotScore) {
-            bestBotScore = score;
-            fastestBotIdx = idx;
-          }
-        }
+        const fastestBotIdx = this.pickRotaryStarterBotIndex(readyBots, preFireLeadByBotId);
 
         const initialLeadMs = preFireLeadByBotId.get(readyBots[fastestBotIdx]?.id ?? '') ?? 0;
         const firstFireAtPerfMs = anchorPerfMs - initialLeadMs;
@@ -5451,10 +5479,12 @@ export class MigBotEngine {
         changed = true;
       }
     }
+    let kickMethodChanged = false;
     if (partial.kickMethod === 'parallel' || partial.kickMethod === 'rotary') {
       if (this.duelConfig.kickMethod !== partial.kickMethod) {
         this.duelConfig.kickMethod = partial.kickMethod;
         changed = true;
+        kickMethodChanged = true;
       }
     }
     if (typeof partial.socketDelayApply === 'number' && Number.isFinite(partial.socketDelayApply)) {
@@ -5516,7 +5546,7 @@ export class MigBotEngine {
       this.syncAutoListTimer();
     }
     if (
-      timerKickChanged &&
+      (timerKickChanged || kickMethodChanged) &&
       this.kickCountdown.active &&
       !this.kickCountdown.kickTriggered
     ) {
@@ -5840,7 +5870,9 @@ export class MigBotEngine {
           ? Math.round(driftAheadMs)
           : 0;
       const serverFasterBy = upgradeFromText ? 0 : Math.min(500, rawServerFasterBy);
-      const crossedThreshold = !this.kickCountdown.kickTriggered && remainingMs <= threshold;
+      const preFireLeadMs = this.getSquadRttPreFireLeadMs();
+      const crossedThreshold =
+        !this.kickCountdown.kickTriggered && remainingMs <= threshold + preFireLeadMs;
 
       if (upgradeFromText || serverFasterBy > 0 || crossedThreshold) {
         if (upgradeFromText) {
@@ -5962,7 +5994,7 @@ export class MigBotEngine {
     const earliestTriggerAtPerfMs = anchorTriggerAtPerfMs - preFireLeadMs;
     const waitMs = Math.max(0, earliestTriggerAtPerfMs - getPerfNow());
 
-    if (waitMs <= 0) {
+    if (waitMs <= 0.5) {
       this.triggerCountdownKickAll(anchorTriggerAtPerfMs);
       return;
     }
@@ -6007,7 +6039,7 @@ export class MigBotEngine {
         const curAnchorAtPerfMs = this.countdownEndsAtPerfMs - threshold;
         const curEarliestAtPerfMs = curAnchorAtPerfMs - curLeadMs;
         const rem = curEarliestAtPerfMs - getPerfNow();
-        if (rem <= 0) {
+        if (rem <= 0.5) {
           this.triggerCountdownKickAll(curAnchorAtPerfMs);
           return;
         }
@@ -6051,7 +6083,7 @@ export class MigBotEngine {
         const curAnchorAtPerfMs = this.countdownEndsAtPerfMs - threshold;
         const curEarliestAtPerfMs = curAnchorAtPerfMs - curLeadMs;
         const rem = curEarliestAtPerfMs - getPerfNow();
-        if (rem <= 0) {
+        if (rem <= 0.5) {
           closeChannel();
           this.triggerCountdownKickAll(curAnchorAtPerfMs);
           return;
