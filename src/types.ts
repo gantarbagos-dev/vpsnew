@@ -10,6 +10,8 @@ export type BotRole = 'troop' | 'bank';
 
 export type TargetOrder = 'ascending' | 'descending' | 'random';
 
+export type KickMethod = 'parallel' | 'rotary';
+
 export type UiThemeId = 'midnight' | 'obsidian' | 'slate' | 'daylight';
 
 export interface WalletInfo {
@@ -94,6 +96,9 @@ export interface DuelKickSettings {
   delayTargetMs: number;
   loopCount: number;
   targetOrder: TargetOrder;
+  kickMethod: KickMethod;
+  socketDelayApply: number;
+  targetDelayApply: number;
   autoRejoin: boolean;
   targets: string[];
   whitelist: string[];
@@ -202,6 +207,9 @@ export interface DuelAnalysisRecommendation {
   rateLimitWaitsCount?: number;
   rateLimitTotalWaitMs?: number;
   rateLimitRejections?: number;
+  kickMethod?: KickMethod;
+  socketDelayApply?: number;
+  targetDelayApply?: number;
 }
 
 export interface DuelAnalysisReport {
@@ -222,6 +230,9 @@ export interface DuelAnalysisReport {
     delaySocketMs: number;
     delayTargetMs: number;
     loopCount: number;
+    kickMethod?: KickMethod;
+    socketDelayApply?: number;
+    targetDelayApply?: number;
   };
   loopsExecuted?: number;
   squadTotal: number;

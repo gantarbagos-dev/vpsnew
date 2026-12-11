@@ -22,8 +22,12 @@ import {
   Gauge,
   Loader2,
   Wifi,
+  ChevronDown,
+  ArrowUp01,
+  ArrowDown10,
+  Shuffle,
 } from 'lucide-react';
-import type { EngineSnapshot, TargetOrder } from '../types';
+import type { EngineSnapshot, KickMethod, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
 import { apiRequest, refreshEngineSnapshot } from '../lib/api';
 import { isApkLocalMode } from '../lib/localRuntime';
@@ -180,6 +184,9 @@ interface SandboxCalcResult {
   networkCondition: LiveNetworkEstimate['condition'];
   networkConditionLabel: string;
   serverRoundingNote: string | null;
+  kickMethod: KickMethod;
+  socketDelayApply: number;
+  targetDelayApply: number;
 }
 
 function maxCountInSlidingWindow(timesMs: number[], windowMs: number): number {
@@ -206,6 +213,9 @@ function computeSandboxKickRate(params: {
   networkInfo: LiveNetworkEstimate;
   readySockets: number;
   localApkMode: boolean;
+  kickMethod?: KickMethod;
+  socketDelayApply?: number;
+  targetDelayApply?: number;
 }): SandboxCalcResult {
   const sock = Math.max(0, Number.isFinite(params.delaySocketMs) ? params.delaySocketMs : 0);
   const wave = Math.max(0, Number.isFinite(params.delayTargetMs) ? params.delayTargetMs : 0);
@@ -227,8 +237,15 @@ function computeSandboxKickRate(params: {
     Math.min(300, Number.isFinite(params.networkJitterMs) ? params.networkJitterMs : 15)
   );
   const net = params.networkInfo;
+  const method: KickMethod = params.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+  const socketApplyEvery = Math.max(1, Math.min(5, Math.floor(params.socketDelayApply || 1)));
+  const targetApplyEvery = Math.max(1, Math.min(5, Math.floor(params.targetDelayApply || 1)));
 
   const resolveEffectiveDelay = (ms: number): number => {
+    if (method === 'rotary') {
+      if (ms > 0) return Math.max(0.15, ms);
+      return 0.05;
+    }
     if (!params.localApkMode) {
       if (ms >= 1) return Math.round(ms);
       if (ms > 0) return 0.25;
@@ -243,6 +260,152 @@ function computeSandboxKickRate(params: {
   const effectiveWave = resolveEffectiveDelay(wave);
   const totalKicksPerSocket = targets * loops;
   const totalSquadKicks = totalKicksPerSocket * sockets;
+
+  const rttPadMs = net.avgRttMs > 0 ? Math.min(30, net.avgRttMs * 0.08) : 0;
+  const networkCompressionMs = Math.min(
+    180,
+    Math.max(0, Math.round((jitter * 0.75 + rttPadMs) * 10) / 10)
+  );
+  const effectiveServerWindowMs = Math.round((500 + networkCompressionMs) * 10) / 10;
+
+  if (method === 'rotary') {
+    const activeSockets = Math.max(1, sockets);
+    const totalSimTarget = activeSockets * totalKicksPerSocket;
+    const simCount = Math.min(totalSimTarget, 4000);
+    const allSendTimes: number[] = [];
+    const perSocketTimes: number[][] = Array.from({ length: activeSockets }, () => []);
+
+    let t = 0;
+    let socketStepCount = 0;
+    let targetStepCount = 0;
+    let rotaryStartIdx = 0;
+
+    outer: for (let loop = 1; loop <= loops; loop++) {
+      for (let tIdx = 0; tIdx < targets; tIdx++) {
+        const startBotIdx = rotaryStartIdx % activeSockets;
+        rotaryStartIdx = (rotaryStartIdx + 1) % activeSockets;
+
+        for (let sOffset = 0; sOffset < activeSockets; sOffset++) {
+          if (allSendTimes.length >= simCount) break outer;
+          const botIdx = (startBotIdx + sOffset) % activeSockets;
+          perSocketTimes[botIdx].push(t);
+          allSendTimes.push(t);
+          socketStepCount += 1;
+
+          const hasMoreSocketsForTarget = sOffset < activeSockets - 1;
+          const hasMoreAfterTarget = tIdx < targets - 1 || loop < loops;
+          if (!hasMoreSocketsForTarget && !hasMoreAfterTarget) {
+            break outer;
+          }
+
+          if (hasMoreSocketsForTarget) {
+            if (sock > 0 && socketStepCount % socketApplyEvery === 0) {
+              t += effectiveSock;
+            }
+          } else {
+            targetStepCount += 1;
+            if (wave > 0 && targetStepCount % targetApplyEvery === 0) {
+              t += effectiveWave;
+            } else if (sock > 0 && socketStepCount % socketApplyEvery === 0) {
+              t += effectiveSock;
+            }
+          }
+        }
+      }
+    }
+
+    const clientPeakIn500ms = Math.max(
+      0,
+      ...perSocketTimes.map((arr) => maxCountInSlidingWindow(arr, 500))
+    );
+    const serverArrivalIn500ms = Math.max(
+      0,
+      ...perSocketTimes.map((arr) => maxCountInSlidingWindow(arr, effectiveServerWindowMs))
+    );
+    const sendKickPer500ms = serverArrivalIn500ms;
+    const cappedByLoopTotal = totalKicksPerSocket <= limit;
+    const isDanger = sendKickPer500ms > limit;
+    const dangerDueToNetworkOnly = clientPeakIn500ms <= limit && serverArrivalIn500ms > limit;
+    const diffFromLimit = Math.round((sendKickPer500ms - limit) * 10) / 10;
+
+    const loop1Idx = Math.min(allSendTimes.length, targets * activeSockets) - 1;
+    const loop1DurationMs =
+      loop1Idx >= 0 ? Math.round((allSendTimes[loop1Idx] ?? 0) * 10) / 10 : 0;
+
+    const simLastTime = allSendTimes.length > 0 ? allSendTimes[allSendTimes.length - 1] : 0;
+    const totalLoopDurationMs =
+      totalSimTarget <= simCount || allSendTimes.length <= 1
+        ? Math.round(simLastTime * 10) / 10
+        : Math.round((simLastTime * ((totalSimTarget - 1) / (allSendTimes.length - 1))) * 10) / 10;
+
+    const avgIntervalMs =
+      totalKicksPerSocket > 1
+        ? Math.round((totalLoopDurationMs / (totalKicksPerSocket - 1)) * 100) / 100
+        : 0;
+    const exactRatePer500ms = cappedByLoopTotal
+      ? totalKicksPerSocket
+      : avgIntervalMs > 0
+        ? Math.min(totalKicksPerSocket, Math.round((500 / avgIntervalMs) * 10) / 10)
+        : totalKicksPerSocket;
+    const squadTotalPer500ms =
+      sockets > 0 ? maxCountInSlidingWindow(allSendTimes, effectiveServerWindowMs) : 0;
+
+    let minSafeDelayMs = 0;
+    let recommendedSafeDelayMs = 0;
+    if (!cappedByLoopTotal) {
+      const rawMin = ((effectiveServerWindowMs / limit) * socketApplyEvery) / activeSockets;
+      minSafeDelayMs = Math.ceil(rawMin * 10) / 10;
+      recommendedSafeDelayMs = Math.ceil((rawMin + 0.5) * 10) / 10;
+    }
+
+    const waveDurationMs = Math.round(
+      (Math.max(0, activeSockets - 1) * (sock > 0 ? effectiveSock / socketApplyEvery : 0) +
+        (wave > 0 ? effectiveWave / targetApplyEvery : 0)) *
+        10
+    ) / 10;
+
+    return {
+      delaySocketMs: sock,
+      delayTargetMs: wave,
+      kickLimit: limit,
+      targetCount: targets,
+      loopCount: loops,
+      totalKicksPerSocket,
+      totalSquadKicks,
+      readySockets: sockets,
+      avgIntervalMs,
+      waveDurationMs,
+      loop1DurationMs,
+      totalLoopDurationMs,
+      waveGapsTotal: Math.floor(targets * loops / targetApplyEvery),
+      clientPeakIn500ms,
+      serverArrivalIn500ms,
+      sendKickPer500ms,
+      exactRatePer500ms,
+      squadTotalPer500ms,
+      isDanger,
+      dangerDueToNetworkOnly,
+      cappedByLoopTotal,
+      diffFromLimit,
+      minSafeDelayMs,
+      recommendedSafeDelayMs,
+      networkJitterMs: jitter,
+      networkCompressionMs,
+      effectiveServerWindowMs,
+      avgRttMs: net.avgRttMs,
+      minRttMs: net.minRttMs,
+      maxRttMs: net.maxRttMs,
+      oneWayMs: net.oneWayMs,
+      preFireSpreadMs: net.preFireSpreadMs,
+      hasLivePing: net.hasLivePing,
+      networkCondition: net.condition,
+      networkConditionLabel: net.conditionLabel,
+      serverRoundingNote: `Mode Rotary (/${socketApplyEvery} socket · /${targetApplyEvery} target) membagi beban tembak ke ${activeSockets} socket aktif dengan penjadwalan waktu absolut.`,
+      kickMethod: method,
+      socketDelayApply: socketApplyEvery,
+      targetDelayApply: targetApplyEvery,
+    };
+  }
 
   // Simulate exact kick-by-kick loop timestamps (matching executeKickLoop's targetsInWave = 10 rule)
   const simCount = Math.min(totalKicksPerSocket, 3000);
@@ -262,14 +425,6 @@ function computeSandboxKickRate(params: {
   }
 
   const clientPeakIn500ms = maxCountInSlidingWindow(sendTimesMs, 500);
-
-  // Network packet arrival compression (one-way jitter + RTT/TCP coalescing burst)
-  const rttPadMs = net.avgRttMs > 0 ? Math.min(30, net.avgRttMs * 0.08) : 0;
-  const networkCompressionMs = Math.min(
-    180,
-    Math.max(0, Math.round((jitter * 0.75 + rttPadMs) * 10) / 10)
-  );
-  const effectiveServerWindowMs = Math.round((500 + networkCompressionMs) * 10) / 10;
   const serverArrivalIn500ms = maxCountInSlidingWindow(sendTimesMs, effectiveServerWindowMs);
 
   const sendKickPer500ms = serverArrivalIn500ms;
@@ -359,6 +514,9 @@ function computeSandboxKickRate(params: {
     networkCondition: net.condition,
     networkConditionLabel: net.conditionLabel,
     serverRoundingNote,
+    kickMethod: method,
+    socketDelayApply: socketApplyEvery,
+    targetDelayApply: targetApplyEvery,
   };
 }
 
@@ -398,6 +556,15 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [targetOrder, setTargetOrder] = useState<TargetOrder>(
     duelConfig.targetOrder || 'ascending'
   );
+  const [kickMethod, setKickMethod] = useState<KickMethod>(
+    duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel'
+  );
+  const [socketDelayApply, setSocketDelayApply] = useState<number>(
+    Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1)))
+  );
+  const [targetDelayApply, setTargetDelayApply] = useState<number>(
+    Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)))
+  );
   const [presetName, setPresetName] = useState(
     () => localStorage.getItem('migsock_duel_preset_name') || 'kickset1'
   );
@@ -414,6 +581,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [sandboxLoopInput, setSandboxLoopInput] = useState('');
   const [sandboxTargetCountInput, setSandboxTargetCountInput] = useState('');
   const [sandboxJitterInput, setSandboxJitterInput] = useState('');
+  const [sandboxKickMethod, setSandboxKickMethod] = useState<KickMethod>('parallel');
+  const [sandboxSocketApply, setSandboxSocketApply] = useState<number>(1);
+  const [sandboxTargetApply, setSandboxTargetApply] = useState<number>(1);
   const [sandboxResult, setSandboxResult] = useState<SandboxCalcResult | null>(null);
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets'))
@@ -661,6 +831,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       const nextOrder = duelConfig.targetOrder || 'ascending';
       setTargetOrder((prev) => (prev === nextOrder ? prev : nextOrder));
     }
+    if (canSyncFromServer('kickMethod')) {
+      const nextMethod: KickMethod = duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+      setKickMethod((prev) => (prev === nextMethod ? prev : nextMethod));
+    }
+    if (canSyncFromServer('socketDelayApply')) {
+      const nextApply = Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1)));
+      setSocketDelayApply((prev) => (prev === nextApply ? prev : nextApply));
+    }
+    if (canSyncFromServer('targetDelayApply')) {
+      const nextApply = Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)));
+      setTargetDelayApply((prev) => (prev === nextApply ? prev : nextApply));
+    }
   }, [
     duelConfig.arenaRoom,
     duelConfig.timerKickAllMs,
@@ -669,6 +851,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.delayTargetMs,
     duelConfig.loopCount,
     duelConfig.targetOrder,
+    duelConfig.kickMethod,
+    duelConfig.socketDelayApply,
+    duelConfig.targetDelayApply,
   ]);
 
   const lastAppliedCalibrationFinishRef = useRef<number | null>(null);
@@ -1023,6 +1208,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
       targetOrder,
+      kickMethod,
+      socketDelayApply,
+      targetDelayApply,
     };
   }
 
@@ -1043,7 +1231,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       await apiRequest('/api/duel/kick-all', 'POST', currentKickPayload());
       onNotify(
         'success',
-        `KICK ALL dimulai (${duelConfig.targets.length} target · ${readyBots.length} socket).`
+        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${duelConfig.targets.length} target · ${readyBots.length} socket).`
       );
     });
   }
@@ -1102,6 +1290,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       data.targetOrder === 'random'
     ) {
       setTargetOrder(data.targetOrder);
+    }
+    if (data.kickMethod === 'parallel' || data.kickMethod === 'rotary') {
+      lastLocalEditAtRef.current.kickMethod = Date.now();
+      setKickMethod(data.kickMethod);
+    }
+    if (typeof data.socketDelayApply === 'number' && Number.isFinite(data.socketDelayApply)) {
+      lastLocalEditAtRef.current.socketDelayApply = Date.now();
+      setSocketDelayApply(Math.max(1, Math.min(5, Math.floor(data.socketDelayApply))));
+    }
+    if (typeof data.targetDelayApply === 'number' && Number.isFinite(data.targetDelayApply)) {
+      lastLocalEditAtRef.current.targetDelayApply = Date.now();
+      setTargetDelayApply(Math.max(1, Math.min(5, Math.floor(data.targetDelayApply))));
     }
     const patched = Array.isArray(data.targets)
       ? { ...payload, targets: data.targets.slice(0, 10) }
@@ -1495,9 +1695,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         {/* Right: Kick Config Grid + Split Socket + SaveLoad + OFF / KICK ALL */}
         <div className="space-y-4 lg:col-span-6">
           <section className={`rounded-2xl border p-4 space-y-4 ${theme.cardBg} ${theme.cardBorder}`}>
-            {/* 4x2 Kick Config Grid */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
+            {/* Kick Config Grid */}
+            <div className="grid grid-cols-6 gap-2 sm:gap-3">
+              <div className="col-span-3 flex flex-col justify-end">
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
                   TIMER KICKALL (MS)
                 </label>
@@ -1520,11 +1720,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     setTimerKickAllMs(String(val));
                     void patchConfig({ timerKickAllMs: val });
                   }}
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
 
-              <div>
+              <div className="col-span-3 flex flex-col justify-end">
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
                   KICK LIMIT
                 </label>
@@ -1549,19 +1749,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     setKickLimit(String(val));
                     void patchConfig({ kickLimit: val });
                   }}
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
 
-              <div>
-                <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
+              <div className="col-span-2 flex flex-col justify-end">
+                <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
                   DELAY SOCKET (MS)
                 </label>
                 <input
                   type="text"
                   inputMode="decimal"
                   value={delaySocketMs}
-                  placeholder="contoh: 1.5"
+                  placeholder="10"
                   onFocus={() => {
                     focusedFieldRef.current = 'delaySocketMs';
                   }}
@@ -1586,19 +1786,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     setDelaySocketMs(String(val));
                     void patchConfig({ delaySocketMs: val });
                   }}
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
 
-              <div>
-                <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
+              <div className="col-span-2 flex flex-col justify-end">
+                <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
                   DELAY TARGET (MS)
                 </label>
                 <input
                   type="text"
                   inputMode="decimal"
                   value={delayTargetMs}
-                  placeholder="contoh: 2.3"
+                  placeholder="10"
                   onFocus={() => {
                     focusedFieldRef.current = 'delayTargetMs';
                   }}
@@ -1623,12 +1823,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     setDelayTargetMs(String(val));
                     void patchConfig({ delayTargetMs: val });
                   }}
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
 
-              <div>
-                <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
+              <div className="col-span-2 flex flex-col justify-end">
+                <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
                   LOOP
                 </label>
                 <input
@@ -1650,27 +1850,252 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     setLoopCount(String(val));
                     void patchConfig({ loopCount: val });
                   }}
-                  className={`w-full rounded-xl border px-3.5 py-2.5 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
               </div>
 
-              <div>
-                <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
-                  TARGET ORDER
-                </label>
-                <select
-                  value={targetOrder}
-                  onChange={(e) => {
-                    const nextOrder = e.target.value as TargetOrder;
-                    setTargetOrder(nextOrder);
-                    void patchConfig({ targetOrder: nextOrder });
-                  }}
-                  className={`w-full rounded-xl border px-3 py-2.5 text-sm focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+              <div className="col-span-6 pt-0.5">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                  <label className={`text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
+                    TARGET ORDER
+                  </label>
+                  <span className={`font-mono text-[10px] ${theme.textMuted}`}>
+                    {targetOrder === 'ascending'
+                      ? 'Urutan 1-10'
+                      : targetOrder === 'descending'
+                        ? 'Urutan 10-1'
+                        : 'Acak tiap loop'}
+                  </span>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="TARGET ORDER"
+                  className={`grid grid-cols-3 gap-1 sm:gap-1.5 rounded-xl border p-1 ${theme.inputBg} ${theme.inputBorder}`}
                 >
-                  <option value="ascending">Ascending</option>
-                  <option value="descending">Descending</option>
-                  <option value="random">Random</option>
-                </select>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={targetOrder === 'ascending'}
+                    onClick={() => {
+                      if (targetOrder === 'ascending') return;
+                      lastLocalEditAtRef.current.targetOrder = Date.now();
+                      setTargetOrder('ascending');
+                      void patchConfig({ targetOrder: 'ascending' });
+                    }}
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                      targetOrder === 'ascending'
+                        ? theme.isDark
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 shadow-sm'
+                          : 'border-emerald-300 bg-emerald-50 text-emerald-800 shadow-sm'
+                        : `border-transparent ${theme.textMuted} hover:opacity-90`
+                    }`}
+                  >
+                    <ArrowUp01 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Ascending</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={targetOrder === 'descending'}
+                    onClick={() => {
+                      if (targetOrder === 'descending') return;
+                      lastLocalEditAtRef.current.targetOrder = Date.now();
+                      setTargetOrder('descending');
+                      void patchConfig({ targetOrder: 'descending' });
+                    }}
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                      targetOrder === 'descending'
+                        ? theme.isDark
+                          ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 shadow-sm'
+                          : 'border-amber-300 bg-amber-50 text-amber-800 shadow-sm'
+                        : `border-transparent ${theme.textMuted} hover:opacity-90`
+                    }`}
+                  >
+                    <ArrowDown10 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Descending</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={targetOrder === 'random'}
+                    onClick={() => {
+                      if (targetOrder === 'random') return;
+                      lastLocalEditAtRef.current.targetOrder = Date.now();
+                      setTargetOrder('random');
+                      void patchConfig({ targetOrder: 'random' });
+                    }}
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                      targetOrder === 'random'
+                        ? theme.isDark
+                          ? 'border-violet-500/45 bg-violet-500/15 text-violet-300 shadow-sm'
+                          : 'border-violet-300 bg-violet-50 text-violet-800 shadow-sm'
+                        : `border-transparent ${theme.textMuted} hover:opacity-90`
+                    }`}
+                  >
+                    <Shuffle className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Random</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="col-span-6 space-y-2.5">
+                <div>
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                    <label className={`text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
+                      METODE KICK
+                    </label>
+                    <span className={`font-mono text-[10px] ${theme.textMuted}`}>
+                      {kickMethod === 'rotary'
+                        ? `Rotary · /${socketDelayApply} socket · /${targetDelayApply} target`
+                        : 'Pararel · Serentak semua socket'}
+                    </span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="METODE KICK"
+                    className={`grid grid-cols-2 gap-1.5 rounded-xl border p-1 ${theme.inputBg} ${theme.inputBorder}`}
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={kickMethod === 'parallel'}
+                      onClick={() => {
+                        if (kickMethod === 'parallel') return;
+                        lastLocalEditAtRef.current.kickMethod = Date.now();
+                        setKickMethod('parallel');
+                        void patchConfig({ kickMethod: 'parallel' });
+                      }}
+                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-all ${
+                        kickMethod === 'parallel'
+                          ? theme.isDark
+                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 shadow-sm'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-800 shadow-sm'
+                          : `border-transparent ${theme.textMuted} hover:opacity-90`
+                      }`}
+                    >
+                      <Zap className="h-3.5 w-3.5 shrink-0" />
+                      <span>Pararel</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={kickMethod === 'rotary'}
+                      onClick={() => {
+                        if (kickMethod === 'rotary') return;
+                        lastLocalEditAtRef.current.kickMethod = Date.now();
+                        setKickMethod('rotary');
+                        void patchConfig({ kickMethod: 'rotary' });
+                      }}
+                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-all ${
+                        kickMethod === 'rotary'
+                          ? theme.isDark
+                            ? 'border-sky-500/45 bg-sky-500/15 text-sky-300 shadow-sm'
+                            : 'border-sky-300 bg-sky-50 text-sky-800 shadow-sm'
+                          : `border-transparent ${theme.textMuted} hover:opacity-90`
+                      }`}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                      <span>Rotary</span>
+                    </button>
+                  </div>
+                </div>
+
+                {kickMethod === 'rotary' && (
+                  <div
+                    className={`grid grid-cols-1 gap-2.5 rounded-xl border p-2.5 sm:grid-cols-2 sm:p-3 ${
+                      theme.isDark
+                        ? 'border-sky-500/30 bg-[#080E1A]/80'
+                        : 'border-sky-200 bg-sky-50/50'
+                    }`}
+                  >
+                    <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                        <label
+                          className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                        >
+                          <Zap className="h-3 w-3 text-sky-400" />
+                          <span>SOCKET DELAY APPLY</span>
+                        </label>
+                        <span
+                          className={`font-mono text-[10px] font-semibold ${
+                            theme.isDark ? 'text-sky-300' : 'text-sky-700'
+                          }`}
+                        >
+                          {socketDelayApply === 1 ? 'Antar socket' : `Tiap ${socketDelayApply} socket`}
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <select
+                          value={socketDelayApply}
+                          onChange={(e) => {
+                            const nextApply = Math.max(
+                              1,
+                              Math.min(5, Number.parseInt(e.target.value, 10) || 1)
+                            );
+                            lastLocalEditAtRef.current.socketDelayApply = Date.now();
+                            setSocketDelayApply(nextApply);
+                            void patchConfig({ socketDelayApply: nextApply });
+                          }}
+                          className={`w-full appearance-none rounded-lg border py-2.5 pl-3 pr-8 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                        >
+                          <option value={1}>1 — Antar Socket</option>
+                          <option value={2}>2 — Setiap 2 Socket</option>
+                          <option value={3}>3 — Setiap 3 Socket</option>
+                          <option value={4}>4 — Setiap 4 Socket</option>
+                          <option value={5}>5 — Setiap 5 Socket</option>
+                        </select>
+                        <ChevronDown
+                          className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${theme.textMuted}`}
+                        />
+                      </div>
+                    </div>
+
+                    <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                        <label
+                          className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                        >
+                          <Crosshair className="h-3 w-3 text-emerald-400" />
+                          <span>TARGET DELAY APPLY</span>
+                        </label>
+                        <span
+                          className={`font-mono text-[10px] font-semibold ${
+                            theme.isDark ? 'text-emerald-300' : 'text-emerald-700'
+                          }`}
+                        >
+                          {targetDelayApply === 1 ? 'Antar target' : `Tiap ${targetDelayApply} target`}
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <select
+                          value={targetDelayApply}
+                          onChange={(e) => {
+                            const nextApply = Math.max(
+                              1,
+                              Math.min(5, Number.parseInt(e.target.value, 10) || 1)
+                            );
+                            lastLocalEditAtRef.current.targetDelayApply = Date.now();
+                            setTargetDelayApply(nextApply);
+                            void patchConfig({ targetDelayApply: nextApply });
+                          }}
+                          className={`w-full appearance-none rounded-lg border py-2.5 pl-3 pr-8 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                        >
+                          <option value={1}>1 — Antar Target</option>
+                          <option value={2}>2 — Setiap 2 Target</option>
+                          <option value={3}>3 — Setiap 3 Target</option>
+                          <option value={4}>4 — Setiap 4 Target</option>
+                          <option value={5}>5 — Setiap 5 Target</option>
+                        </select>
+                        <ChevronDown
+                          className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${theme.textMuted}`}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1762,6 +2187,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   setSandboxLoopInput(String(loopVal));
                   setSandboxTargetCountInput(String(tgtCountVal));
                   setSandboxJitterInput(String(netInfo.jitterMs));
+                  setSandboxKickMethod(kickMethod);
+                  setSandboxSocketApply(socketDelayApply);
+                  setSandboxTargetApply(targetDelayApply);
                   setSandboxResult(
                     computeSandboxKickRate({
                       delaySocketMs: sVal,
@@ -1773,6 +2201,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       networkInfo: netInfo,
                       readySockets: readyBots.length,
                       localApkMode: isApkLocalMode(),
+                      kickMethod,
+                      socketDelayApply,
+                      targetDelayApply,
                     })
                   );
                   setSandboxOpen(true);
@@ -2125,7 +2556,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
                               }`}
                             >
-                              REKOMENDASI SETTING DUEL
+                              REKOMENDASI SETTING DUEL{' '}
+                              <span className="font-mono text-[10px] opacity-85">
+                                ({(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'rotary'
+                                  ? `Rotary /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`
+                                  : 'Pararel'})
+                              </span>
                             </span>
                             <div className={`font-mono text-[10px] ${theme.textMuted}`}>
                               Est. Loop 1:{' '}
@@ -2612,6 +3048,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           networkInfo: liveNet,
                           readySockets: readyBots.length,
                           localApkMode: isApkLocalMode(),
+                          kickMethod: sandboxKickMethod,
+                          socketDelayApply: sandboxSocketApply,
+                          targetDelayApply: sandboxTargetApply,
                         })
                       );
                     }}
@@ -2619,6 +3058,68 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   >
                     SYNC PING LIVE
                   </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                      METODE KICK
+                    </label>
+                    <select
+                      value={sandboxKickMethod}
+                      onChange={(e) =>
+                        setSandboxKickMethod(e.target.value === 'rotary' ? 'rotary' : 'parallel')
+                      }
+                      className={`w-full rounded-lg border px-2 py-2 text-xs font-mono font-semibold focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                    >
+                      <option value="parallel">Pararel</option>
+                      <option value="rotary">Rotary</option>
+                    </select>
+                  </div>
+                  {sandboxKickMethod === 'rotary' && (
+                    <>
+                      <div>
+                        <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                          SOCK APPLY
+                        </label>
+                        <select
+                          value={sandboxSocketApply}
+                          onChange={(e) =>
+                            setSandboxSocketApply(
+                              Math.max(1, Math.min(5, Number.parseInt(e.target.value, 10) || 1))
+                            )
+                          }
+                          className={`w-full rounded-lg border px-2 py-2 text-xs font-mono font-semibold focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                        >
+                          <option value={1}>Tiap 1 Sock</option>
+                          <option value={2}>Tiap 2 Sock</option>
+                          <option value={3}>Tiap 3 Sock</option>
+                          <option value={4}>Tiap 4 Sock</option>
+                          <option value={5}>Tiap 5 Sock</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className={`mb-1 block text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                          TGT APPLY
+                        </label>
+                        <select
+                          value={sandboxTargetApply}
+                          onChange={(e) =>
+                            setSandboxTargetApply(
+                              Math.max(1, Math.min(5, Number.parseInt(e.target.value, 10) || 1))
+                            )
+                          }
+                          className={`w-full rounded-lg border px-2 py-2 text-xs font-mono font-semibold focus:outline-none ${theme.cardBg} ${theme.inputBorder}`}
+                        >
+                          <option value={1}>Tiap 1 Tgt</option>
+                          <option value={2}>Tiap 2 Tgt</option>
+                          <option value={3}>Tiap 3 Tgt</option>
+                          <option value={4}>Tiap 4 Tgt</option>
+                          <option value={5}>Tiap 5 Tgt</option>
+                        </select>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -2744,6 +3245,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           networkInfo: liveNet,
                           readySockets: readyBots.length,
                           localApkMode: isApkLocalMode(),
+                          kickMethod: sandboxKickMethod,
+                          socketDelayApply: sandboxSocketApply,
+                          targetDelayApply: sandboxTargetApply,
                         })
                       );
                     }}
@@ -2765,6 +3269,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       setDelayTargetMs(String(tVal));
                       setKickLimit(String(lVal));
                       setLoopCount(String(loopVal));
+                      setKickMethod(sandboxKickMethod);
+                      setSocketDelayApply(sandboxSocketApply);
+                      setTargetDelayApply(sandboxTargetApply);
                       setSandboxResult(
                         computeSandboxKickRate({
                           delaySocketMs: sVal,
@@ -2776,6 +3283,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           networkInfo: liveNet,
                           readySockets: readyBots.length,
                           localApkMode: isApkLocalMode(),
+                          kickMethod: sandboxKickMethod,
+                          socketDelayApply: sandboxSocketApply,
+                          targetDelayApply: sandboxTargetApply,
                         })
                       );
                       await patchConfig({
@@ -2783,6 +3293,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         delayTargetMs: tVal,
                         kickLimit: lVal,
                         loopCount: loopVal,
+                        kickMethod: sandboxKickMethod,
+                        socketDelayApply: sandboxSocketApply,
+                        targetDelayApply: sandboxTargetApply,
                       });
                       setSandboxOpen(false);
                     }}
