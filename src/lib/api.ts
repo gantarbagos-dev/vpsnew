@@ -273,23 +273,39 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   const wsOpenRef = useRef(false);
   const lastWsMessageAtWallRef = useRef(0);
   const lastWsSnapshotAtWallRef = useRef(0);
+  const lastAppliedInstanceIdRef = useRef<string | null>(null);
+  const lastAppliedSeqRef = useRef<number>(0);
 
   useEffect(() => {
     if (!enabled || !authToken) {
       wsOpenRef.current = false;
       lastWsMessageAtWallRef.current = 0;
       lastWsSnapshotAtWallRef.current = 0;
+      lastAppliedInstanceIdRef.current = null;
+      lastAppliedSeqRef.current = 0;
       setSnapshot(EMPTY_SNAPSHOT);
       setBridgeConnected(false);
       setLoading(false);
       return;
     }
 
-    const applySnapshot = (snap: EngineSnapshot) => {
-      const nowPerf = performance.now();
-      const nowWall = Date.now();
-      setSnapshotReceivedAtPerf(nowPerf);
-      setSnapshotReceivedAtWall(nowWall);
+    const applySnapshot = (
+      snap: EngineSnapshot,
+      recvPerf = performance.now(),
+      recvWall = Date.now()
+    ) => {
+      if (snap.engineInstanceId && typeof snap.snapshotSeq === 'number') {
+        if (
+          snap.engineInstanceId === lastAppliedInstanceIdRef.current &&
+          snap.snapshotSeq < lastAppliedSeqRef.current
+        ) {
+          return;
+        }
+        lastAppliedInstanceIdRef.current = snap.engineInstanceId;
+        lastAppliedSeqRef.current = snap.snapshotSeq;
+      }
+      setSnapshotReceivedAtPerf(recvPerf);
+      setSnapshotReceivedAtWall(recvWall);
       setSnapshot(snap);
     };
 
@@ -447,9 +463,7 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
           };
           if (parsed.type === 'snapshot' && parsed.data) {
             lastWsSnapshotAtWallRef.current = recvWall;
-            setSnapshotReceivedAtPerf(recvPerf);
-            setSnapshotReceivedAtWall(recvWall);
-            setSnapshot(parsed.data);
+            applySnapshot(parsed.data, recvPerf, recvWall);
           }
         } catch {
           // ignore malformed messages
@@ -596,33 +610,48 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
   }, [hasPendingTransition, enabled, authToken]);
 
   const needsActiveSync =
-    hasPendingTransition || postActionSyncActive || hasReadySession;
+    hasPendingTransition || postActionSyncActive || (!bridgeConnected && hasReadySession);
 
   useEffect(() => {
-    if (!enabled || !authToken || isApkLocalMode() || !needsActiveSync) {
+    if (!enabled || !authToken || isApkLocalMode()) {
+      return;
+    }
+    // When WebSocket bridge is open & idle, rely on WS push + 12s ping/pong heartbeat
+    // with only a rare safety poll if WS has been completely silent > 14s.
+    const isUrgent = hasPendingTransition || postActionSyncActive;
+    if (!needsActiveSync && !bridgeConnected) {
       return;
     }
 
     let cancelled = false;
     let inFlight = false;
-    const isUrgent = hasPendingTransition || postActionSyncActive;
-    const pollMs = isUrgent ? 500 : bridgeConnected ? 1200 : 900;
+    const pollMs = bridgeConnected
+      ? isUrgent
+        ? 1500
+        : 15000
+      : isUrgent
+        ? 750
+        : 1500;
 
     const syncIfStale = () => {
       if (cancelled || inFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      const snapshotFreshWindowMs = isUrgent ? 450 : 1000;
-      const wsSnapshotRecentlyReceived =
-        wsOpenRef.current &&
-        Date.now() - lastWsSnapshotAtWallRef.current < snapshotFreshWindowMs;
-      if (wsSnapshotRecentlyReceived) return;
+      const nowWall = Date.now();
+      if (wsOpenRef.current) {
+        if (isUrgent) {
+          if (nowWall - lastWsSnapshotAtWallRef.current < 1400) return;
+        } else {
+          if (nowWall - lastWsMessageAtWallRef.current < 14000) return;
+        }
+      }
       inFlight = true;
       refreshEngineSnapshot().finally(() => {
         inFlight = false;
       });
     };
 
-    const initialTimer = setTimeout(syncIfStale, 300);
+    const initialDelayMs = bridgeConnected ? (isUrgent ? 900 : 15000) : 400;
+    const initialTimer = setTimeout(syncIfStale, initialDelayMs);
     const pollInterval = setInterval(syncIfStale, pollMs);
 
     return () => {

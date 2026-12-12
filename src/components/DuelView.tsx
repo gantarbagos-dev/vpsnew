@@ -39,6 +39,7 @@ import {
 } from '../lib/presetFiles';
 
 interface DuelViewProps {
+  isActive?: boolean;
   theme: UiThemeTokens;
   snapshot: EngineSnapshot;
   snapshotReceivedAtPerf: number;
@@ -521,6 +522,7 @@ function computeSandboxKickRate(params: {
 }
 
 export const DuelView: React.FC<DuelViewProps> = React.memo(({
+  isActive = true,
   theme,
   snapshot,
   snapshotReceivedAtPerf,
@@ -565,6 +567,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [targetDelayApply, setTargetDelayApply] = useState<number>(
     Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)))
   );
+  const [localTargets, setLocalTargets] = useState<string[]>(() => [...duelConfig.targets]);
+  const localTargetsRef = useRef<string[]>([...duelConfig.targets]);
   const [presetName, setPresetName] = useState(
     () => localStorage.getItem('migsock_duel_preset_name') || 'kickset1'
   );
@@ -605,10 +609,38 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [resetGuardTick, setResetGuardTick] = useState(0);
   const wasCountdownActiveRef = useRef<boolean>(false);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingPatchRef = useRef<Record<string, unknown>>({});
+  const debouncedPatchRef = useRef<Record<string, unknown>>({});
+  const queuedPatchRef = useRef<Record<string, unknown>>({});
+  const flushInFlightRef = useRef<boolean>(false);
+  const flushWaitersRef = useRef<Array<() => void>>([]);
   const inFlightCountsRef = useRef<Record<string, number>>({});
   const lastLocalEditAtRef = useRef<Record<string, number>>({});
   const lastSyncedServerRoomRef = useRef<string>(duelConfig.arenaRoom.trim());
+  const lastSyncedServerConfigRef = useRef<{
+    autoListMs: number;
+    timerKickAllMs: number;
+    kickLimit: number;
+    delaySocketMs: number;
+    delayTargetMs: number;
+    loopCount: number;
+    targetOrder: TargetOrder;
+    kickMethod: KickMethod;
+    socketDelayApply: number;
+    targetDelayApply: number;
+    targetsKey: string;
+  }>({
+    autoListMs: duelConfig.autoListMs || 60000,
+    timerKickAllMs: duelConfig.timerKickAllMs ?? 100,
+    kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)),
+    delaySocketMs: duelConfig.delaySocketMs ?? 10,
+    delayTargetMs: duelConfig.delayTargetMs ?? 10,
+    loopCount: duelConfig.loopCount ?? 50,
+    targetOrder: duelConfig.targetOrder || 'ascending',
+    kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel',
+    socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
+    targetDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1))),
+    targetsKey: duelConfig.targets.join('\n'),
+  });
   const roomClearedByUserRef = useRef<boolean>(false);
   const listPollTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const focusedFieldRef = useRef<string | null>(null);
@@ -656,8 +688,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
   const participants = roomRoster?.participants ?? [];
   const targetSet = useMemo(
-    () => new Set(duelConfig.targets.map((t) => t.toLowerCase())),
-    [duelConfig.targets]
+    () => new Set(localTargets.map((t) => t.toLowerCase())),
+    [localTargets]
   );
   const kickedSet = useMemo(
     () => new Set((snapshot.kickedTargets ?? []).map((t) => t.toLowerCase())),
@@ -683,28 +715,69 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     return serverRoom;
   }
 
+  function canSyncFieldFromServer(field: string, minAgeMs = 2000): boolean {
+    if (focusedFieldRef.current === field) return false;
+    if (field in debouncedPatchRef.current) return false;
+    if (field in queuedPatchRef.current) return false;
+    if ((inFlightCountsRef.current[field] ?? 0) > 0) return false;
+    const editedAt = lastLocalEditAtRef.current[field] ?? 0;
+    return Date.now() - editedAt > minAgeMs;
+  }
+
+  async function flushPatchQueue(): Promise<void> {
+    if (flushInFlightRef.current) {
+      await new Promise<void>((resolve) => {
+        flushWaitersRef.current.push(resolve);
+      });
+      return;
+    }
+    flushInFlightRef.current = true;
+    try {
+      while (Object.keys(queuedPatchRef.current).length > 0) {
+        const batch = queuedPatchRef.current;
+        queuedPatchRef.current = {};
+        const keys = Object.keys(batch);
+        const sentAt = Date.now();
+        for (const k of keys) {
+          inFlightCountsRef.current[k] = (inFlightCountsRef.current[k] ?? 0) + 1;
+          lastLocalEditAtRef.current[k] = sentAt;
+        }
+        try {
+          await apiRequest('/api/duel/config', 'POST', batch);
+        } catch (err) {
+          onNotifyRef.current('error', (err as Error).message);
+        } finally {
+          const doneAt = Date.now();
+          for (const k of keys) {
+            inFlightCountsRef.current[k] = Math.max(0, (inFlightCountsRef.current[k] ?? 1) - 1);
+            lastLocalEditAtRef.current[k] = doneAt;
+          }
+        }
+      }
+    } finally {
+      flushInFlightRef.current = false;
+      const waiters = flushWaitersRef.current;
+      flushWaitersRef.current = [];
+      for (const resolve of waiters) {
+        resolve();
+      }
+    }
+  }
+
   async function patchConfig(partial: Record<string, unknown>) {
-    if (syncTimerRef.current) {
+    const keys = Object.keys(partial);
+    if (keys.length === 0) return;
+    const now = Date.now();
+    for (const k of keys) {
+      delete debouncedPatchRef.current[k];
+      lastLocalEditAtRef.current[k] = now;
+    }
+    if (Object.keys(debouncedPatchRef.current).length === 0 && syncTimerRef.current) {
       clearTimeout(syncTimerRef.current);
       syncTimerRef.current = null;
     }
-    const merged = { ...pendingPatchRef.current, ...partial };
-    pendingPatchRef.current = {};
-    const keys = Object.keys(merged);
-    const now = Date.now();
-    for (const k of keys) {
-      inFlightCountsRef.current[k] = (inFlightCountsRef.current[k] ?? 0) + 1;
-      lastLocalEditAtRef.current[k] = now;
-    }
-    try {
-      await apiRequest('/api/duel/config', 'POST', merged);
-    } catch (err) {
-      onNotify('error', (err as Error).message);
-    } finally {
-      for (const k of keys) {
-        inFlightCountsRef.current[k] = Math.max(0, (inFlightCountsRef.current[k] ?? 1) - 1);
-      }
-    }
+    queuedPatchRef.current = { ...queuedPatchRef.current, ...partial };
+    await flushPatchQueue();
   }
 
   async function runBusy(key: string, fn: () => Promise<void>) {
@@ -734,6 +807,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
   async function handleLeaveAll() {
     const targetRoom = resolveLiveRoom();
+    delete debouncedPatchRef.current.targets;
+    delete queuedPatchRef.current.targets;
+    lastLocalEditAtRef.current.targets = 0;
+    localTargetsRef.current = [];
+    setLocalTargets([]);
+    lastSyncedServerConfigRef.current.targetsKey = '';
     await runBusy('leave', async () => {
       const res = await apiRequest<{ dispatched: number }>('/api/rooms/leave', 'POST', {
         room: targetRoom,
@@ -747,14 +826,21 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     });
   }
 
-  function schedulePatch(partial: Record<string, unknown>, debounceMs = 120) {
-    pendingPatchRef.current = { ...pendingPatchRef.current, ...partial };
+  function schedulePatch(partial: Record<string, unknown>, debounceMs = 450) {
+    const now = Date.now();
+    for (const k of Object.keys(partial)) {
+      lastLocalEditAtRef.current[k] = now;
+    }
+    debouncedPatchRef.current = { ...debouncedPatchRef.current, ...partial };
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(() => {
       syncTimerRef.current = null;
-      const merged = pendingPatchRef.current;
-      pendingPatchRef.current = {};
-      void patchConfig(merged);
+      const merged = debouncedPatchRef.current;
+      debouncedPatchRef.current = {};
+      if (Object.keys(merged).length > 0) {
+        queuedPatchRef.current = { ...queuedPatchRef.current, ...merged };
+        void flushPatchQueue();
+      }
     }, debounceMs);
   }
 
@@ -777,23 +863,42 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         clearTimeout(syncTimerRef.current);
         syncTimerRef.current = null;
       }
-      const leftover = pendingPatchRef.current;
+      const leftover = { ...queuedPatchRef.current, ...debouncedPatchRef.current };
+      debouncedPatchRef.current = {};
+      queuedPatchRef.current = {};
       if (Object.keys(leftover).length > 0) {
-        pendingPatchRef.current = {};
         void apiRequest('/api/duel/config', 'POST', leftover).catch(() => {});
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const localFormRef = useRef({
+    timerKickAllMs,
+    kickLimit,
+    delaySocketMs,
+    delayTargetMs,
+    loopCount,
+    targetOrder,
+    kickMethod,
+    socketDelayApply,
+    targetDelayApply,
+  });
+  localFormRef.current = {
+    timerKickAllMs,
+    kickLimit,
+    delaySocketMs,
+    delayTargetMs,
+    loopCount,
+    targetOrder,
+    kickMethod,
+    socketDelayApply,
+    targetDelayApply,
+  };
+
   useEffect(() => {
-    const canSyncFromServer = (field: string, minAgeMs = 1500) => {
-      if (focusedFieldRef.current === field) return false;
-      if (field in pendingPatchRef.current) return false;
-      if ((inFlightCountsRef.current[field] ?? 0) > 0) return false;
-      const editedAt = lastLocalEditAtRef.current[field] ?? 0;
-      return Date.now() - editedAt > minAgeMs;
-    };
+    const prevSynced = lastSyncedServerConfigRef.current;
+    const localForm = localFormRef.current;
 
     const nextServerRoom = duelConfig.arenaRoom.trim();
     if (nextServerRoom !== lastSyncedServerRoomRef.current) {
@@ -801,47 +906,118 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       if (
         nextServerRoom &&
         !roomClearedByUserRef.current &&
-        canSyncFromServer('arenaRoom', 3000)
+        canSyncFieldFromServer('arenaRoom', 3000)
       ) {
         setRoomInput((prev) => (prev.trim() === nextServerRoom ? prev : duelConfig.arenaRoom));
         localStorage.setItem('migsock_arena_room', nextServerRoom);
       }
     }
-    if (canSyncFromServer('timerKickAllMs')) {
-      const nextVal = String(duelConfig.timerKickAllMs ?? 100);
-      setTimerKickAllMs((prev) => (prev === nextVal ? prev : nextVal));
+
+    const nextTimerKick = duelConfig.timerKickAllMs ?? 100;
+    if (nextTimerKick !== prevSynced.timerKickAllMs) {
+      if (canSyncFieldFromServer('timerKickAllMs')) {
+        prevSynced.timerKickAllMs = nextTimerKick;
+        const nextVal = String(nextTimerKick);
+        setTimerKickAllMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.timerKickAllMs === String(nextTimerKick)) {
+        prevSynced.timerKickAllMs = nextTimerKick;
+      }
     }
-    if (canSyncFromServer('kickLimit')) {
-      const nextVal = String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)));
-      setKickLimit((prev) => (prev === nextVal ? prev : nextVal));
+
+    const nextKickLimit = Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49));
+    if (nextKickLimit !== prevSynced.kickLimit) {
+      if (canSyncFieldFromServer('kickLimit')) {
+        prevSynced.kickLimit = nextKickLimit;
+        const nextVal = String(nextKickLimit);
+        setKickLimit((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.kickLimit === String(nextKickLimit)) {
+        prevSynced.kickLimit = nextKickLimit;
+      }
     }
-    if (canSyncFromServer('delaySocketMs')) {
-      const nextVal = String(duelConfig.delaySocketMs ?? 10);
-      setDelaySocketMs((prev) => (prev === nextVal ? prev : nextVal));
+
+    const nextDelaySocket = duelConfig.delaySocketMs ?? 10;
+    if (nextDelaySocket !== prevSynced.delaySocketMs) {
+      if (canSyncFieldFromServer('delaySocketMs')) {
+        prevSynced.delaySocketMs = nextDelaySocket;
+        const nextVal = String(nextDelaySocket);
+        setDelaySocketMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.delaySocketMs === String(nextDelaySocket)) {
+        prevSynced.delaySocketMs = nextDelaySocket;
+      }
     }
-    if (canSyncFromServer('delayTargetMs')) {
-      const nextVal = String(duelConfig.delayTargetMs ?? 10);
-      setDelayTargetMs((prev) => (prev === nextVal ? prev : nextVal));
+
+    const nextDelayTarget = duelConfig.delayTargetMs ?? 10;
+    if (nextDelayTarget !== prevSynced.delayTargetMs) {
+      if (canSyncFieldFromServer('delayTargetMs')) {
+        prevSynced.delayTargetMs = nextDelayTarget;
+        const nextVal = String(nextDelayTarget);
+        setDelayTargetMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.delayTargetMs === String(nextDelayTarget)) {
+        prevSynced.delayTargetMs = nextDelayTarget;
+      }
     }
-    if (canSyncFromServer('loopCount')) {
-      const nextVal = String(duelConfig.loopCount ?? 50);
-      setLoopCount((prev) => (prev === nextVal ? prev : nextVal));
+
+    const nextLoopCount = duelConfig.loopCount ?? 50;
+    if (nextLoopCount !== prevSynced.loopCount) {
+      if (canSyncFieldFromServer('loopCount')) {
+        prevSynced.loopCount = nextLoopCount;
+        const nextVal = String(nextLoopCount);
+        setLoopCount((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.loopCount === String(nextLoopCount)) {
+        prevSynced.loopCount = nextLoopCount;
+      }
     }
-    if (canSyncFromServer('targetOrder')) {
-      const nextOrder = duelConfig.targetOrder || 'ascending';
-      setTargetOrder((prev) => (prev === nextOrder ? prev : nextOrder));
+
+    const nextOrder = duelConfig.targetOrder || 'ascending';
+    if (nextOrder !== prevSynced.targetOrder) {
+      if (canSyncFieldFromServer('targetOrder')) {
+        prevSynced.targetOrder = nextOrder;
+        setTargetOrder((prev) => (prev === nextOrder ? prev : nextOrder));
+      } else if (localForm.targetOrder === nextOrder) {
+        prevSynced.targetOrder = nextOrder;
+      }
     }
-    if (canSyncFromServer('kickMethod')) {
-      const nextMethod: KickMethod = duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel';
-      setKickMethod((prev) => (prev === nextMethod ? prev : nextMethod));
+
+    const nextMethod: KickMethod = duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+    if (nextMethod !== prevSynced.kickMethod) {
+      if (canSyncFieldFromServer('kickMethod')) {
+        prevSynced.kickMethod = nextMethod;
+        setKickMethod((prev) => (prev === nextMethod ? prev : nextMethod));
+      } else if (localForm.kickMethod === nextMethod) {
+        prevSynced.kickMethod = nextMethod;
+      }
     }
-    if (canSyncFromServer('socketDelayApply')) {
-      const nextApply = Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1)));
-      setSocketDelayApply((prev) => (prev === nextApply ? prev : nextApply));
+
+    const nextSocketApply = Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1)));
+    if (nextSocketApply !== prevSynced.socketDelayApply) {
+      if (canSyncFieldFromServer('socketDelayApply')) {
+        prevSynced.socketDelayApply = nextSocketApply;
+        setSocketDelayApply((prev) => (prev === nextSocketApply ? prev : nextSocketApply));
+      } else if (localForm.socketDelayApply === nextSocketApply) {
+        prevSynced.socketDelayApply = nextSocketApply;
+      }
     }
-    if (canSyncFromServer('targetDelayApply')) {
-      const nextApply = Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)));
-      setTargetDelayApply((prev) => (prev === nextApply ? prev : nextApply));
+
+    const nextTargetApply = Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)));
+    if (nextTargetApply !== prevSynced.targetDelayApply) {
+      if (canSyncFieldFromServer('targetDelayApply')) {
+        prevSynced.targetDelayApply = nextTargetApply;
+        setTargetDelayApply((prev) => (prev === nextTargetApply ? prev : nextTargetApply));
+      } else if (localForm.targetDelayApply === nextTargetApply) {
+        prevSynced.targetDelayApply = nextTargetApply;
+      }
+    }
+
+    const nextTargetsKey = duelConfig.targets.join('\n');
+    if (nextTargetsKey !== prevSynced.targetsKey) {
+      if (canSyncFieldFromServer('targets')) {
+        prevSynced.targetsKey = nextTargetsKey;
+        const copy = [...duelConfig.targets];
+        localTargetsRef.current = copy;
+        setLocalTargets(copy);
+      } else if (localTargetsRef.current.join('\n') === nextTargetsKey) {
+        prevSynced.targetsKey = nextTargetsKey;
+      }
     }
   }, [
     duelConfig.arenaRoom,
@@ -854,6 +1030,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.kickMethod,
     duelConfig.socketDelayApply,
     duelConfig.targetDelayApply,
+    duelConfig.targets,
   ]);
 
   const lastAppliedCalibrationFinishRef = useRef<number | null>(null);
@@ -868,6 +1045,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     ) {
       lastAppliedCalibrationFinishRef.current = cal.finishedAtMs;
       const clamped = Math.min(200, Math.max(1, cal.appliedLimit));
+      lastSyncedServerConfigRef.current.kickLimit = clamped;
       setKickLimit(String(clamped));
       onNotifyRef.current(
         'success',
@@ -922,11 +1100,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         const nextVal =
           kickCountdown.remainingMs === 0 ? '0' : String(duelConfig.autoListMs || 60000);
         setAutoListMs((prev) => (prev === nextVal ? prev : nextVal));
-      } else if (kickCountdown.remainingMs === 0 && focusedFieldRef.current !== 'autoListMs') {
+      } else if (kickCountdown.remainingMs === 0 && canSyncFieldFromServer('autoListMs')) {
         setAutoListMs((prev) => (prev === '0' ? prev : '0'));
-      } else if (focusedFieldRef.current !== 'autoListMs' && duelConfig.autoListMs) {
+      } else if (
+        duelConfig.autoListMs &&
+        duelConfig.autoListMs !== lastSyncedServerConfigRef.current.autoListMs &&
+        canSyncFieldFromServer('autoListMs')
+      ) {
+        lastSyncedServerConfigRef.current.autoListMs = duelConfig.autoListMs;
         const nextVal = String(duelConfig.autoListMs);
         setAutoListMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (duelConfig.autoListMs && autoListMs === String(duelConfig.autoListMs)) {
+        lastSyncedServerConfigRef.current.autoListMs = duelConfig.autoListMs;
       }
       return;
     }
@@ -981,7 +1166,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
   // Smooth ~20fps display-only countdown ticker updating DOM input directly (resilient to minimize/sleep)
   useEffect(() => {
-    if (!kickCountdown.active) {
+    if (!isActive || !kickCountdown.active) {
       return;
     }
     const key = String(kickCountdown.startedAtMs);
@@ -1050,6 +1235,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       window.removeEventListener('focus', onVisChange);
     };
   }, [
+    isActive,
     kickCountdown.active,
     kickCountdown.startedAtMs,
     resetGuardTick,
@@ -1083,10 +1269,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       onNotify('error', 'Nama room wajib diisi.');
       return;
     }
+    delete debouncedPatchRef.current.targets;
+    delete queuedPatchRef.current.targets;
+    lastLocalEditAtRef.current.targets = 0;
     await runBusy('list', async () => {
       listTriggerRef.current = {
         awaiting: true,
-        prevTargetCount: duelConfig.targets.length,
+        prevTargetCount: 0,
         prevUpdatedAt: roomRoster?.updatedAt,
       };
       await apiRequest('/api/rooms/participants', 'POST', {
@@ -1123,6 +1312,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
     wasCountdownActiveRef.current = false;
     syncedCountdownKeyRef.current = '';
+    lastLocalEditAtRef.current.autoListMs = Date.now();
     setAutoListMs('60000');
     if (autoListInputRef.current) {
       autoListInputRef.current.value = '60000';
@@ -1144,21 +1334,24 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   async function handleAddTarget(username: string) {
     const clean = username.trim();
     if (!clean) return;
-    if (botUserSet.has(clean.toLowerCase())) {
+    const cleanLower = clean.toLowerCase();
+    if (botUserSet.has(cleanLower)) {
       onNotify('error', `"${clean}" adalah akun skuad sendiri (dilindungi).`);
       return;
     }
-    if (
-      duelConfig.targets.length >= 10 &&
-      !duelConfig.targets.some((t) => t.toLowerCase() === clean.toLowerCase())
-    ) {
+    const current = localTargetsRef.current;
+    const alreadyExists = current.some((t) => t.toLowerCase() === cleanLower);
+    if (current.length >= 10 && !alreadyExists) {
       onNotify('error', 'List TARGET maksimal 10 username.');
       return;
     }
-    if (kickedSet.has(clean.toLowerCase())) {
-      await apiRequest('/api/duel/targets/unkick', 'POST', { username: clean });
+    const next = alreadyExists ? current : [...current, clean].slice(0, 10);
+    localTargetsRef.current = next;
+    setLocalTargets(next);
+    lastLocalEditAtRef.current.targets = Date.now();
+    if (kickedSet.has(cleanLower)) {
+      void apiRequest('/api/duel/targets/unkick', 'POST', { username: clean }).catch(() => {});
     }
-    const next = Array.from(new Set([...duelConfig.targets, clean])).slice(0, 10);
     await patchConfig({ targets: next });
   }
 
@@ -1171,12 +1364,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }
 
   async function handleRemoveTarget(username: string) {
-    await patchConfig({
-      targets: duelConfig.targets.filter((t) => t.toLowerCase() !== username.toLowerCase()),
-    });
+    const cleanLower = username.toLowerCase();
+    const next = localTargetsRef.current.filter((t) => t.toLowerCase() !== cleanLower);
+    localTargetsRef.current = next;
+    setLocalTargets(next);
+    lastLocalEditAtRef.current.targets = Date.now();
+    await patchConfig({ targets: next });
   }
 
   async function handleClearTargets() {
+    localTargetsRef.current = [];
+    setLocalTargets([]);
+    lastLocalEditAtRef.current.targets = Date.now();
     await patchConfig({ targets: [] });
     onNotify('success', 'Daftar TARGET dikosongkan.');
   }
@@ -1226,12 +1425,16 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       clearTimeout(syncTimerRef.current);
       syncTimerRef.current = null;
     }
-    pendingPatchRef.current = {};
+    debouncedPatchRef.current = {};
+    queuedPatchRef.current = {};
     await runBusy('kickall', async () => {
-      await apiRequest('/api/duel/kick-all', 'POST', currentKickPayload());
+      await apiRequest('/api/duel/kick-all', 'POST', {
+        ...currentKickPayload(),
+        targets: localTargetsRef.current,
+      });
       onNotify(
         'success',
-        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${duelConfig.targets.length} target · ${readyBots.length} socket).`
+        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${localTargetsRef.current.length} target · ${readyBots.length} socket).`
       );
     });
   }
@@ -1240,7 +1443,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     const rawName = presetName.trim().replace(/\.json$/i, '').trim() || 'kickset1';
     const data = {
       ...currentKickPayload(),
-      targets: duelConfig.targets,
+      targets: localTargetsRef.current,
     };
     writeStoredPreset('migsock_kick_presets', rawName, data);
     setSavedPresetNames(Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets')));
@@ -1262,11 +1465,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }
 
   function applyLoadedSet(data: Record<string, unknown>) {
+    const now = Date.now();
     const payload: Record<string, unknown> = { ...data };
     if (typeof data.arenaRoom === 'string') {
       const trimmedRoom = data.arenaRoom.trim();
       if (trimmedRoom.length > 0) {
-        lastLocalEditAtRef.current.arenaRoom = Date.now();
+        lastLocalEditAtRef.current.arenaRoom = now;
         lastSyncedServerRoomRef.current = trimmedRoom;
         roomClearedByUserRef.current = false;
         setRoomInput(data.arenaRoom);
@@ -1276,36 +1480,65 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         delete payload.arenaRoom;
       }
     }
-    if (typeof data.autoListMs === 'number') setAutoListMs(String(data.autoListMs));
-    if (typeof data.timerKickAllMs === 'number') setTimerKickAllMs(String(data.timerKickAllMs));
+    if (typeof data.autoListMs === 'number') {
+      lastLocalEditAtRef.current.autoListMs = now;
+      setAutoListMs(String(data.autoListMs));
+    }
+    if (typeof data.timerKickAllMs === 'number') {
+      lastLocalEditAtRef.current.timerKickAllMs = now;
+      setTimerKickAllMs(String(data.timerKickAllMs));
+    }
     if (typeof data.kickLimit === 'number') {
+      lastLocalEditAtRef.current.kickLimit = now;
       setKickLimit(String(Math.min(200, Math.max(1, Math.floor(data.kickLimit)))));
     }
-    if (typeof data.delaySocketMs === 'number') setDelaySocketMs(String(data.delaySocketMs));
-    if (typeof data.delayTargetMs === 'number') setDelayTargetMs(String(data.delayTargetMs));
-    if (typeof data.loopCount === 'number') setLoopCount(String(data.loopCount));
+    if (typeof data.delaySocketMs === 'number') {
+      lastLocalEditAtRef.current.delaySocketMs = now;
+      setDelaySocketMs(String(data.delaySocketMs));
+    }
+    if (typeof data.delayTargetMs === 'number') {
+      lastLocalEditAtRef.current.delayTargetMs = now;
+      setDelayTargetMs(String(data.delayTargetMs));
+    }
+    if (typeof data.loopCount === 'number') {
+      lastLocalEditAtRef.current.loopCount = now;
+      setLoopCount(String(data.loopCount));
+    }
     if (
       data.targetOrder === 'ascending' ||
       data.targetOrder === 'descending' ||
       data.targetOrder === 'random'
     ) {
+      lastLocalEditAtRef.current.targetOrder = now;
       setTargetOrder(data.targetOrder);
     }
     if (data.kickMethod === 'parallel' || data.kickMethod === 'rotary') {
-      lastLocalEditAtRef.current.kickMethod = Date.now();
+      lastLocalEditAtRef.current.kickMethod = now;
       setKickMethod(data.kickMethod);
     }
     if (typeof data.socketDelayApply === 'number' && Number.isFinite(data.socketDelayApply)) {
-      lastLocalEditAtRef.current.socketDelayApply = Date.now();
+      lastLocalEditAtRef.current.socketDelayApply = now;
       setSocketDelayApply(Math.max(1, Math.min(5, Math.floor(data.socketDelayApply))));
     }
     if (typeof data.targetDelayApply === 'number' && Number.isFinite(data.targetDelayApply)) {
-      lastLocalEditAtRef.current.targetDelayApply = Date.now();
+      lastLocalEditAtRef.current.targetDelayApply = now;
       setTargetDelayApply(Math.max(1, Math.min(5, Math.floor(data.targetDelayApply))));
     }
-    const patched = Array.isArray(data.targets)
-      ? { ...payload, targets: data.targets.slice(0, 10) }
-      : payload;
+    let patched = payload;
+    if (Array.isArray(data.targets)) {
+      const nextTargets = Array.from(
+        new Set(
+          data.targets
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim())
+            .filter(Boolean)
+        )
+      ).slice(0, 10);
+      lastLocalEditAtRef.current.targets = now;
+      localTargetsRef.current = nextTargets;
+      setLocalTargets(nextTargets);
+      patched = { ...payload, targets: nextTargets };
+    }
     void patchConfig(patched);
   }
 
@@ -1446,7 +1679,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-purple-600/85 px-2 font-mono text-[11px] font-bold text-white tabular-nums">
-                      {duelConfig.targets.length}
+                      {localTargets.length}
                     </span>
                     <button
                       type="button"
@@ -1460,12 +1693,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 </div>
 
                 <div className="h-52 space-y-1 overflow-y-auto pr-0.5">
-                  {duelConfig.targets.length === 0 ? (
+                  {localTargets.length === 0 ? (
                     <p className={`pt-16 text-center text-[11px] ${theme.textMuted}`}>
                       Tap user di daftar USER
                     </p>
                   ) : (
-                    duelConfig.targets.map((t) => {
+                    localTargets.map((t) => {
                       const isKicked = kickedSet.has(t.toLowerCase());
                       return (
                         <div
@@ -1532,15 +1765,23 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     const trimmed = next.trim();
                     roomClearedByUserRef.current = trimmed.length === 0;
                     localStorage.setItem('migsock_arena_room', trimmed);
-                    schedulePatch({ arenaRoom: trimmed }, 220);
+                    schedulePatch({ arenaRoom: trimmed }, 450);
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
-                    lastLocalEditAtRef.current.arenaRoom = Date.now();
+                    if (focusedFieldRef.current === 'arenaRoom') {
+                      focusedFieldRef.current = null;
+                    }
                     const trimmed = (roomInputRef.current?.value ?? roomInput).trim();
                     roomClearedByUserRef.current = trimmed.length === 0;
                     localStorage.setItem('migsock_arena_room', trimmed);
-                    void patchConfig({ arenaRoom: trimmed });
+                    if (
+                      trimmed !== duelConfig.arenaRoom.trim() ||
+                      'arenaRoom' in debouncedPatchRef.current ||
+                      'arenaRoom' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.arenaRoom = Date.now();
+                      void patchConfig({ arenaRoom: trimmed });
+                    }
                   }}
                   placeholder="Nama room"
                   className={`min-w-0 w-full sm:flex-1 rounded-xl border px-3.5 py-2.5 text-sm font-mono focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
@@ -1603,16 +1844,26 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   }}
                   onChange={(e) => {
                     if (!kickCountdown.active) {
+                      lastLocalEditAtRef.current.autoListMs = Date.now();
                       setAutoListMs(e.target.value);
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'autoListMs') {
+                      focusedFieldRef.current = null;
+                    }
                     if (!kickCountdown.active) {
                       const raw = autoListInputRef.current?.value ?? autoListMs;
-                      void patchConfig({
-                        autoListMs: Math.max(1500, Number.parseInt(raw, 10) || 60000),
-                      });
+                      const val = Math.max(1500, Number.parseInt(raw, 10) || 60000);
+                      setAutoListMs(String(val));
+                      if (
+                        val !== (duelConfig.autoListMs || 60000) ||
+                        'autoListMs' in debouncedPatchRef.current ||
+                        'autoListMs' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.autoListMs = Date.now();
+                        void patchConfig({ autoListMs: val });
+                      }
                     }
                   }}
                   aria-label="Timer Countdown (ms)"
@@ -1708,6 +1959,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     focusedFieldRef.current = 'timerKickAllMs';
                   }}
                   onChange={(e) => {
+                    lastLocalEditAtRef.current.timerKickAllMs = Date.now();
                     setTimerKickAllMs(e.target.value);
                     const parsed = Number.parseInt(e.target.value, 10);
                     if (Number.isFinite(parsed) && parsed >= 0) {
@@ -1715,10 +1967,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'timerKickAllMs') {
+                      focusedFieldRef.current = null;
+                    }
                     const val = parseNumOrDefault(timerKickAllMs, 100, 0);
                     setTimerKickAllMs(String(val));
-                    void patchConfig({ timerKickAllMs: val });
+                    if (
+                      val !== (duelConfig.timerKickAllMs ?? 100) ||
+                      'timerKickAllMs' in debouncedPatchRef.current ||
+                      'timerKickAllMs' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.timerKickAllMs = Date.now();
+                      void patchConfig({ timerKickAllMs: val });
+                    }
                   }}
                   className={`w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
@@ -1737,6 +1998,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     focusedFieldRef.current = 'kickLimit';
                   }}
                   onChange={(e) => {
+                    lastLocalEditAtRef.current.kickLimit = Date.now();
                     setKickLimit(e.target.value);
                     const parsed = Number.parseInt(e.target.value, 10);
                     if (Number.isFinite(parsed) && parsed >= 1) {
@@ -1744,10 +2006,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'kickLimit') {
+                      focusedFieldRef.current = null;
+                    }
                     const val = parseNumOrDefault(kickLimit, 49, 1, 200);
                     setKickLimit(String(val));
-                    void patchConfig({ kickLimit: val });
+                    if (
+                      val !== Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)) ||
+                      'kickLimit' in debouncedPatchRef.current ||
+                      'kickLimit' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.kickLimit = Date.now();
+                      void patchConfig({ kickLimit: val });
+                    }
                   }}
                   className={`w-full rounded-xl border px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
@@ -1766,6 +2037,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     focusedFieldRef.current = 'delaySocketMs';
                   }}
                   onChange={(e) => {
+                    lastLocalEditAtRef.current.delaySocketMs = Date.now();
                     const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
                     const firstDot = raw.indexOf('.');
                     const cleaned =
@@ -1781,10 +2053,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'delaySocketMs') {
+                      focusedFieldRef.current = null;
+                    }
                     const val = parseDecimalOrDefault(delaySocketMs, 10, 0);
                     setDelaySocketMs(String(val));
-                    void patchConfig({ delaySocketMs: val });
+                    if (
+                      val !== (duelConfig.delaySocketMs ?? 10) ||
+                      'delaySocketMs' in debouncedPatchRef.current ||
+                      'delaySocketMs' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.delaySocketMs = Date.now();
+                      void patchConfig({ delaySocketMs: val });
+                    }
                   }}
                   className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
@@ -1803,6 +2084,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     focusedFieldRef.current = 'delayTargetMs';
                   }}
                   onChange={(e) => {
+                    lastLocalEditAtRef.current.delayTargetMs = Date.now();
                     const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
                     const firstDot = raw.indexOf('.');
                     const cleaned =
@@ -1818,10 +2100,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'delayTargetMs') {
+                      focusedFieldRef.current = null;
+                    }
                     const val = parseDecimalOrDefault(delayTargetMs, 10, 0);
                     setDelayTargetMs(String(val));
-                    void patchConfig({ delayTargetMs: val });
+                    if (
+                      val !== (duelConfig.delayTargetMs ?? 10) ||
+                      'delayTargetMs' in debouncedPatchRef.current ||
+                      'delayTargetMs' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.delayTargetMs = Date.now();
+                      void patchConfig({ delayTargetMs: val });
+                    }
                   }}
                   className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
@@ -1838,6 +2129,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     focusedFieldRef.current = 'loopCount';
                   }}
                   onChange={(e) => {
+                    lastLocalEditAtRef.current.loopCount = Date.now();
                     setLoopCount(e.target.value);
                     const parsed = Number.parseInt(e.target.value, 10);
                     if (Number.isFinite(parsed) && parsed >= 1) {
@@ -1845,10 +2137,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     }
                   }}
                   onBlur={() => {
-                    focusedFieldRef.current = null;
+                    if (focusedFieldRef.current === 'loopCount') {
+                      focusedFieldRef.current = null;
+                    }
                     const val = parseNumOrDefault(loopCount, 50, 1);
                     setLoopCount(String(val));
-                    void patchConfig({ loopCount: val });
+                    if (
+                      val !== (duelConfig.loopCount ?? 50) ||
+                      'loopCount' in debouncedPatchRef.current ||
+                      'loopCount' in queuedPatchRef.current
+                    ) {
+                      lastLocalEditAtRef.current.loopCount = Date.now();
+                      void patchConfig({ loopCount: val });
+                    }
                   }}
                   className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
                 />
@@ -2173,12 +2474,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   const tVal = parseDecimalOrDefault(delayTargetMs, 10, 0);
                   const lVal = parseNumOrDefault(kickLimit, 49, 1, 200);
                   const loopVal = parseNumOrDefault(loopCount, 50, 1, 1000);
-                  const activeTargets = duelConfig.targets.filter(
+                  const activeTargets = localTargetsRef.current.filter(
                     (t) => !kickedSet.has(t.toLowerCase()) && !botUserSet.has(t.toLowerCase())
                   );
                   const tgtCountVal = Math.max(
                     1,
-                    activeTargets.length || duelConfig.targets.length || 10
+                    activeTargets.length || localTargetsRef.current.length || 10
                   );
                   const netInfo = computeLiveNetworkMetrics(snapshot);
                   setSandboxSockInput(String(sVal));
@@ -2340,6 +2641,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
         const applyRecommendedSettings = async () => {
           if (!rec) return;
+          const now = Date.now();
+          lastLocalEditAtRef.current.timerKickAllMs = now;
+          lastLocalEditAtRef.current.delaySocketMs = now;
+          lastLocalEditAtRef.current.delayTargetMs = now;
           setTimerKickAllMs(String(rec.timerKickAllMs));
           setDelaySocketMs(String(rec.delaySocketMs));
           setDelayTargetMs(String(rec.delayTargetMs));
@@ -3265,6 +3570,14 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
                       const liveNet = computeLiveNetworkMetrics(snapshot);
                       const jitVal = parseNumOrDefault(sandboxJitterInput, liveNet.jitterMs, 0, 300);
+                      const now = Date.now();
+                      lastLocalEditAtRef.current.delaySocketMs = now;
+                      lastLocalEditAtRef.current.delayTargetMs = now;
+                      lastLocalEditAtRef.current.kickLimit = now;
+                      lastLocalEditAtRef.current.loopCount = now;
+                      lastLocalEditAtRef.current.kickMethod = now;
+                      lastLocalEditAtRef.current.socketDelayApply = now;
+                      lastLocalEditAtRef.current.targetDelayApply = now;
                       setDelaySocketMs(String(sVal));
                       setDelayTargetMs(String(tVal));
                       setKickLimit(String(lVal));
@@ -3553,5 +3866,15 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         );
       })()}
     </div>
+  );
+}, (prev, next) => {
+  if (prev.isActive === false && next.isActive === false) return true;
+  return (
+    prev.isActive === next.isActive &&
+    prev.theme === next.theme &&
+    prev.snapshot === next.snapshot &&
+    prev.snapshotReceivedAtPerf === next.snapshotReceivedAtPerf &&
+    prev.snapshotReceivedAtWall === next.snapshotReceivedAtWall &&
+    prev.onNotify === next.onNotify
   );
 });

@@ -48,9 +48,9 @@ const KICK_RATE_LIMIT_MAX = 200;
 const KICK_RATE_LIMIT_DEFAULT = 49;
 const MAX_RTT_PREFIRE_SPREAD_MS = 100;
 const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
-const MAX_LOGS = 60;
+const MAX_LOGS = 20;
 const MAX_JOBS = 30;
-const MAX_ROOM_EVENTS = 25;
+const MAX_ROOM_EVENTS = 12;
 
 interface InternalBotSession {
   id: string;
@@ -415,6 +415,9 @@ export class MigBotEngine {
     { room: string; participants: RoomParticipant[]; updatedAt: string; queriedBy: string }
   >();
 
+  private readonly engineInstanceId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  private snapshotSeq = 0;
+
   private duelConfig: DuelKickSettings = {
     arenaRoom: '',
     autoListMs: 60_000,
@@ -687,7 +690,7 @@ export class MigBotEngine {
     if (this.broadcastTimer) return;
     this.broadcastTimer = setTimeout(() => {
       this.broadcastNow();
-    }, 120);
+    }, 180);
   }
 
   private toPublicBot(b: InternalBotSession): BotPublicState {
@@ -775,7 +778,6 @@ export class MigBotEngine {
     if (this.logs.length > MAX_LOGS) {
       this.logs.length = MAX_LOGS;
     }
-    this.scheduleBroadcast();
   }
 
   private flushDeferredBurstWork(schedulePolls: boolean): void {
@@ -822,13 +824,9 @@ export class MigBotEngine {
       participantsObj[k] = v;
     }
 
-    const jobsList: TrackedJob[] = [];
-    for (const jid of this.jobOrder) {
-      const job = this.jobs.get(jid);
-      if (job) jobsList.push(job);
-    }
-
     return {
+      engineInstanceId: this.engineInstanceId,
+      snapshotSeq: ++this.snapshotSeq,
       bots,
       bankBot: this.bankBot ? this.toPublicBot(this.bankBot) : null,
       duelConfig: {
@@ -860,8 +858,8 @@ export class MigBotEngine {
       },
       participantsByRoom: participantsObj,
       roomEvents: [...this.roomEvents],
-      jobs: jobsList,
-      logs: [...this.logs],
+      jobs: [],
+      logs: [],
     };
   }
 
@@ -2467,6 +2465,7 @@ export class MigBotEngine {
     }
 
     if (type === 'pong') {
+      const prevLatencyMs = bot.latencyMs;
       bot.lastPongAt = typeof data.time === 'string' ? data.time : nowIso();
       let rttMs: number | undefined;
       if (bot.lastPingSentPerfMs !== null) {
@@ -2501,7 +2500,9 @@ export class MigBotEngine {
         this.recordServerTimeSample(pongServerMs, (rttMs ?? 0) / 2, rttMs);
       }
       this.handleCheckpointPong(bot, rttMs, pongServerMs);
-      this.scheduleBroadcast();
+      if (prevLatencyMs === null || prevLatencyMs !== bot.latencyMs) {
+        this.scheduleBroadcast();
+      }
       return;
     }
 
@@ -3549,7 +3550,9 @@ export class MigBotEngine {
         }
       }
 
-      this.scheduleBroadcast();
+      if (!isDup) {
+        this.scheduleBroadcast();
+      }
       return;
     }
 
@@ -5511,6 +5514,7 @@ export class MigBotEngine {
       }
     }
     if (Array.isArray(partial.targets)) {
+      this.pendingAutoTargetRooms.clear();
       const nextTargets = Array.from(
         new Set(partial.targets.map((s) => s.trim()).filter(Boolean))
       ).slice(0, 10);

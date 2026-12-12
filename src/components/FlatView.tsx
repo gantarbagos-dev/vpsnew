@@ -18,6 +18,7 @@ export interface FlatDraft {
 }
 
 interface FlatViewProps {
+  isActive?: boolean;
   theme: UiThemeTokens;
   snapshot: EngineSnapshot;
   draft: FlatDraft;
@@ -357,5 +358,15 @@ export const FlatView: React.FC<FlatViewProps> = React.memo(({
         </section>
       </div>
     </div>
+  );
+}, (prev, next) => {
+  if (prev.isActive === false && next.isActive === false) return true;
+  return (
+    prev.isActive === next.isActive &&
+    prev.theme === next.theme &&
+    prev.snapshot === next.snapshot &&
+    prev.draft === next.draft &&
+    prev.onChangeDraft === next.onChangeDraft &&
+    prev.onNotify === next.onNotify
   );
 });

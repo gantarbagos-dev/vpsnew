@@ -285,6 +285,8 @@ export interface CalibrationState {
 }
 
 export interface EngineSnapshot {
+  engineInstanceId?: string;
+  snapshotSeq?: number;
   bots: BotPublicState[];
   bankBot: BotPublicState | null;
   duelConfig: DuelKickSettings;

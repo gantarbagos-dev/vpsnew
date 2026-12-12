@@ -518,6 +518,7 @@ function MigSockAppInner() {
         <main>
           <div className={activeTab === 'setting' ? '' : 'hidden'}>
             <SettingView
+              isActive={activeTab === 'setting'}
               theme={theme}
               themeId={themeId}
               onChangeTheme={setThemeId}
@@ -532,6 +533,7 @@ function MigSockAppInner() {
 
           <div className={activeTab === 'duel' ? '' : 'hidden'}>
             <DuelView
+              isActive={activeTab === 'duel'}
               theme={theme}
               snapshot={snapshot}
               snapshotReceivedAtPerf={snapshotReceivedAtPerf}
@@ -542,6 +544,7 @@ function MigSockAppInner() {
 
           <div className={activeTab === 'flat' ? '' : 'hidden'}>
             <FlatView
+              isActive={activeTab === 'flat'}
               theme={theme}
               snapshot={snapshot}
               draft={flatDraft}

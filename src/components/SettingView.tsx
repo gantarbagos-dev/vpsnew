@@ -29,6 +29,7 @@ export interface TroopSlotDraft {
 }
 
 interface SettingViewProps {
+  isActive?: boolean;
   theme: UiThemeTokens;
   themeId: UiThemeId;
   onChangeTheme: (id: UiThemeId) => void;
@@ -728,5 +729,19 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
         </div>
       )}
     </div>
+  );
+}, (prev, next) => {
+  if (prev.isActive === false && next.isActive === false) return true;
+  return (
+    prev.isActive === next.isActive &&
+    prev.theme === next.theme &&
+    prev.themeId === next.themeId &&
+    prev.slots === next.slots &&
+    prev.bots === next.bots &&
+    prev.isOwner === next.isOwner &&
+    prev.onChangeTheme === next.onChangeTheme &&
+    prev.onChangeSlots === next.onChangeSlots &&
+    prev.onNotify === next.onNotify &&
+    prev.onOpenAccessManager === next.onOpenAccessManager
   );
 });
