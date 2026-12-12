@@ -222,7 +222,7 @@ function computeSandboxKickRate(params: {
   const wave = Math.max(0, Number.isFinite(params.delayTargetMs) ? params.delayTargetMs : 0);
   const limit = Math.max(
     1,
-    Math.min(200, Math.floor(Number.isFinite(params.kickLimit) ? params.kickLimit : 49))
+    Math.min(200, Math.floor(Number.isFinite(params.kickLimit) ? params.kickLimit : 200))
   );
   const targets = Math.max(
     1,
@@ -550,7 +550,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   });
   const [timerKickAllMs, setTimerKickAllMs] = useState(String(duelConfig.timerKickAllMs ?? 100));
   const [kickLimit, setKickLimit] = useState(
-    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)))
+    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
@@ -631,7 +631,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }>({
     autoListMs: duelConfig.autoListMs || 60000,
     timerKickAllMs: duelConfig.timerKickAllMs ?? 100,
-    kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)),
+    kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)),
     delaySocketMs: duelConfig.delaySocketMs ?? 10,
     delayTargetMs: duelConfig.delayTargetMs ?? 10,
     loopCount: duelConfig.loopCount ?? 50,
@@ -924,7 +924,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextKickLimit = Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49));
+    const nextKickLimit = Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200));
     if (nextKickLimit !== prevSynced.kickLimit) {
       if (canSyncFieldFromServer('kickLimit')) {
         prevSynced.kickLimit = nextKickLimit;
@@ -1402,7 +1402,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       arenaRoom: resolveLiveRoom(),
       autoListMs: parseNumOrDefault(rawAutoList, 60000, 1500),
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 100, 0),
-      kickLimit: parseNumOrDefault(kickLimit, 49, 1, 200),
+      kickLimit: parseNumOrDefault(kickLimit, 200, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
@@ -2009,10 +2009,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     if (focusedFieldRef.current === 'kickLimit') {
                       focusedFieldRef.current = null;
                     }
-                    const val = parseNumOrDefault(kickLimit, 49, 1, 200);
+                    const val = parseNumOrDefault(kickLimit, 200, 1, 200);
                     setKickLimit(String(val));
                     if (
-                      val !== Math.min(200, Math.max(1, duelConfig.kickLimit ?? 49)) ||
+                      val !== Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)) ||
                       'kickLimit' in debouncedPatchRef.current ||
                       'kickLimit' in queuedPatchRef.current
                     ) {
@@ -2472,7 +2472,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 onClick={() => {
                   const sVal = parseDecimalOrDefault(delaySocketMs, 10, 0);
                   const tVal = parseDecimalOrDefault(delayTargetMs, 10, 0);
-                  const lVal = parseNumOrDefault(kickLimit, 49, 1, 200);
+                  const lVal = parseNumOrDefault(kickLimit, 200, 1, 200);
                   const loopVal = parseNumOrDefault(loopCount, 50, 1, 1000);
                   const activeTargets = localTargetsRef.current.filter(
                     (t) => !kickedSet.has(t.toLowerCase()) && !botUserSet.has(t.toLowerCase())
@@ -3339,7 +3339,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       setSandboxJitterInput(String(liveNet.jitterMs));
                       const sVal = parseDecimalOrDefault(sandboxSockInput, 10, 0);
                       const tVal = parseDecimalOrDefault(sandboxTargetInput, 10, 0);
-                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 200, 1, 200);
                       const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
                       const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
                       setSandboxResult(
@@ -3528,7 +3528,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     onClick={() => {
                       const sVal = parseDecimalOrDefault(sandboxSockInput, 0, 0);
                       const tVal = parseDecimalOrDefault(sandboxTargetInput, 0, 0);
-                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 200, 1, 200);
                       const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
                       const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
                       const liveNet = computeLiveNetworkMetrics(snapshot);
@@ -3565,7 +3565,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     onClick={async () => {
                       const sVal = parseDecimalOrDefault(sandboxSockInput, 10, 0);
                       const tVal = parseDecimalOrDefault(sandboxTargetInput, 10, 0);
-                      const lVal = parseNumOrDefault(sandboxLimitInput, 49, 1, 200);
+                      const lVal = parseNumOrDefault(sandboxLimitInput, 200, 1, 200);
                       const loopVal = parseNumOrDefault(sandboxLoopInput, 50, 1, 1000);
                       const tgtVal = parseNumOrDefault(sandboxTargetCountInput, 10, 1, 50);
                       const liveNet = computeLiveNetworkMetrics(snapshot);

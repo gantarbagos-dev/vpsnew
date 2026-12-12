@@ -855,6 +855,22 @@ class AuthManager {
     return this.deviceLockEnabled;
   }
 
+  public hasManagedUser(username: string): boolean {
+    return this.allowedUsers.includes(username);
+  }
+
+  public getWorkspaceKeysForUser(username: string): string[] {
+    const clean = username.trim().toLowerCase();
+    const now = Date.now();
+    const keys = new Set<string>();
+    for (const s of this.sessions.values()) {
+      if (s.user === clean && s.expiresAt > now) {
+        keys.add(s.workspaceKey);
+      }
+    }
+    return Array.from(keys);
+  }
+
   public listManagedUsers(): ManagedUserAccessRow[] {
     return this.allowedUsers.map((username) => {
       let activeSessions = 0;
@@ -1214,6 +1230,62 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  const getUserEngines = (username: string): MigBotEngine[] => {
+    const clean = username.trim().toLowerCase();
+    const seen = new Set<MigBotEngine>();
+    for (const wk of authManager.getWorkspaceKeysForUser(clean)) {
+      const eng = engines.get(wk);
+      if (eng) seen.add(eng);
+    }
+    const prefix = `${clean}:`;
+    for (const [wk, eng] of engines.entries()) {
+      if (wk.startsWith(prefix)) {
+        seen.add(eng);
+      }
+    }
+    return Array.from(seen);
+  };
+
+  const enrichManagedUsers = (rows: ManagedUserAccessRow[]): ManagedUserAccessRow[] => {
+    return rows.map((row) => {
+      let loggedInSquadCount = 0;
+      let connectingSquadCount = 0;
+      let totalSquadBots = 0;
+      let bankBotActive = false;
+      let bankUsername: string | null = null;
+      const squadUsernames: string[] = [];
+      const seenUsernames = new Set<string>();
+      for (const eng of getUserEngines(row.username)) {
+        const summary = eng.getSquadSocketSummary();
+        loggedInSquadCount += summary.readyCount;
+        connectingSquadCount += summary.connectingCount;
+        totalSquadBots += summary.totalBots;
+        if (summary.bankBotActive) {
+          bankBotActive = true;
+          if (!bankUsername && summary.bankUsername) {
+            bankUsername = summary.bankUsername;
+          }
+        }
+        for (const u of summary.readyUsernames) {
+          const key = u.toLowerCase();
+          if (!seenUsernames.has(key)) {
+            seenUsernames.add(key);
+            squadUsernames.push(u);
+          }
+        }
+      }
+      return {
+        ...row,
+        loggedInSquadCount,
+        connectingSquadCount,
+        totalSquadBots,
+        squadUsernames,
+        bankBotActive,
+        bankUsername,
+      };
+    });
+  };
+
   app.get('/api/auth/users', (req, res) => {
     const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
     if (authUser !== OWNER_AUTH_USER) {
@@ -1222,7 +1294,7 @@ async function startServer(): Promise<void> {
     }
     res.json({
       ok: true,
-      users: authManager.listManagedUsers(),
+      users: enrichManagedUsers(authManager.listManagedUsers()),
       devices: authManager.listManagedDevices(),
       deviceLockEnabled: authManager.getDeviceLockEnabled(),
     });
@@ -1299,7 +1371,7 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const users = authManager.addManagedUser((req.body ?? {})?.username);
+      const users = enrichManagedUsers(authManager.addManagedUser((req.body ?? {})?.username));
       res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -1313,7 +1385,7 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const users = authManager.removeManagedUser((req.body ?? {})?.username);
+      const users = enrichManagedUsers(authManager.removeManagedUser((req.body ?? {})?.username));
       res.json({
         ok: true,
         users,
@@ -1332,11 +1404,13 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const users = authManager.updateManagedUser((req.body ?? {}) as {
-        username?: unknown;
-        enabled?: unknown;
-        bypassDeviceLock?: unknown;
-      });
+      const users = enrichManagedUsers(
+        authManager.updateManagedUser((req.body ?? {}) as {
+          username?: unknown;
+          enabled?: unknown;
+          bypassDeviceLock?: unknown;
+        })
+      );
       res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -1350,11 +1424,56 @@ async function startServer(): Promise<void> {
       return;
     }
     try {
-      const users = authManager.syncManagedUsers((req.body ?? {})?.users);
+      const users = enrichManagedUsers(authManager.syncManagedUsers((req.body ?? {})?.users));
       res.json({ ok: true, users, allowedUsers: users.map((u) => u.username) });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
     }
+  });
+
+  app.post('/api/auth/users/clear-squad', (req, res) => {
+    const authUser = (req as express.Request & { authUser?: AllowedAuthUser }).authUser;
+    if (authUser !== OWNER_AUTH_USER) {
+      res.status(403).json({ ok: false, error: 'Hanya owner (gan) yang dapat melakukan clear squad.' });
+      return;
+    }
+    const rawUsername = (req.body ?? {})?.username;
+    if (typeof rawUsername !== 'string') {
+      res.status(400).json({ ok: false, error: 'Username target tidak valid.' });
+      return;
+    }
+    const uname = rawUsername.trim().toLowerCase();
+    if (!USERNAME_PATTERN.test(uname)) {
+      res.status(400).json({ ok: false, error: 'Format username tidak valid.' });
+      return;
+    }
+    const targetEngines = getUserEngines(uname);
+    if (!authManager.hasManagedUser(uname) && targetEngines.length === 0) {
+      res.status(404).json({ ok: false, error: 'Username tidak ditemukan di daftar lock.' });
+      return;
+    }
+
+    let clearedBots = 0;
+    let clearedEngines = 0;
+    for (const eng of targetEngines) {
+      const summary = eng.getSquadSocketSummary();
+      const count = eng.clearSquadWebSockets(
+        `WebSocket squad & bank @${uname} di-logout oleh admin (${OWNER_AUTH_USER}).`
+      );
+      if (count > 0 || summary.totalBots > 0 || summary.bankBotActive) {
+        clearedBots += count;
+        clearedEngines += 1;
+      }
+    }
+
+    const users = enrichManagedUsers(authManager.listManagedUsers());
+    res.json({
+      ok: true,
+      username: uname,
+      clearedBots,
+      clearedEngines,
+      users,
+    });
   });
 
   app.get('/api/state', (req, res) => {

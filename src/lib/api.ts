@@ -184,7 +184,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     autoListMs: 60000,
     autoListEnabled: false,
     timerKickAllMs: 100,
-    kickLimit: 49,
+    kickLimit: 200,
     delaySocketMs: 10,
     delayTargetMs: 10,
     loopCount: 50,
@@ -199,7 +199,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
   duelRun: {
     running: false,
     sent: 0,
-    limit: 49,
+    limit: 200,
     currentLoop: 0,
     totalLoops: 0,
     startedAt: null,

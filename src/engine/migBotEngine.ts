@@ -45,7 +45,7 @@ const WALLET_RATE_LIMIT_MAX = 10;
 const WALLET_RATE_LIMIT_WINDOW_MS = 1000;
 const KICK_RATE_LIMIT_WINDOW_MS = 500;
 const KICK_RATE_LIMIT_MAX = 200;
-const KICK_RATE_LIMIT_DEFAULT = 49;
+const KICK_RATE_LIMIT_DEFAULT = 200;
 const MAX_RTT_PREFIRE_SPREAD_MS = 100;
 const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
 const MAX_LOGS = 20;
@@ -2132,6 +2132,101 @@ export class MigBotEngine {
       if (state.secondaryTimer) clearTimeout(state.secondaryTimer);
     }
     this.participantsFetchState.clear();
+  }
+
+  public getSquadSocketSummary(): {
+    readyCount: number;
+    connectingCount: number;
+    totalBots: number;
+    readyUsernames: string[];
+    bankBotActive: boolean;
+    bankUsername: string | null;
+  } {
+    let readyCount = 0;
+    let connectingCount = 0;
+    const readyUsernames: string[] = [];
+    for (const bot of this.bots.values()) {
+      if (bot.status === 'ready') {
+        readyCount += 1;
+        readyUsernames.push(bot.username);
+      } else if (bot.status === 'connecting' || bot.status === 'authenticating') {
+        connectingCount += 1;
+      }
+    }
+    return {
+      readyCount,
+      connectingCount,
+      totalBots: this.bots.size,
+      readyUsernames,
+      bankBotActive: Boolean(this.bankBot),
+      bankUsername: this.bankBot ? this.bankBot.username : null,
+    };
+  }
+
+  public clearSquadWebSockets(reason = 'Seluruh WebSocket squad & bank di-logout oleh admin.'): number {
+    const clearedBots = this.bots.size + (this.bankBot ? 1 : 0);
+    this.finalizeActiveDuelSession();
+    this.stopKickAll(false);
+    this.stopKickLimitCalibration(false);
+    this.clearKickCountdownTimers();
+    this.clearParticipantsFetchState();
+    this.countdownEndsAtPerfMs = 0;
+    this.countdownAnchorPerfMs = 0;
+    this.countdownAnchorWallMs = 0;
+    this.countdownAccumulatedDelayMs = 0;
+    this.lastTriggeredCountdownEndsAtMs = 0;
+    this.kickCountdownHasExplicitMs = false;
+    this.kickCountdown = {
+      active: false,
+      room: '',
+      durationMs: 0,
+      startedAtMs: 0,
+      endsAtMs: 0,
+      remainingMs: null,
+      statusMessage: '',
+      kickTriggered: false,
+      serverSynced: this.serverClockOffsetMs !== null,
+      serverClockOffsetMs: this.serverClockOffsetMs ?? 0,
+      accumulatedDelayMs: 0,
+      snapshotSentAtMs: Date.now(),
+    };
+    for (const bot of this.bots.values()) {
+      try {
+        this.disconnectSession(bot, true);
+      } catch {
+        bot.socket = null;
+        bot.status = 'disconnected';
+        bot.joinedRooms.clear();
+        bot.kickedFromRooms.clear();
+      }
+      bot.votesSent = 0;
+      bot.jobsCompleted = 0;
+      bot.jobsFailed = 0;
+    }
+    this.bots.clear();
+    if (this.bankBot) {
+      try {
+        this.disconnectSession(this.bankBot, true);
+      } catch {
+        // ignore
+      }
+      this.bankBot = null;
+    }
+    this.duelRun.sent = 0;
+    this.duelRun.currentLoop = 0;
+    this.duelRun.totalLoops = 0;
+    this.duelRun.startedAt = null;
+    this.kickedTargets.clear();
+    this.participantsByRoom.clear();
+    this.pendingAutoTargetRooms.clear();
+    this.clearPreviousDuelArtifacts(true);
+    if (clearedBots > 0) {
+      this.addLog('system', { id: 'admin-clear', username: 'admin' }, 'squad.cleared', {
+        message: reason,
+      });
+    }
+    this.broadcastNow();
+    return clearedBots;
   }
 
   public disconnectAll(): void {

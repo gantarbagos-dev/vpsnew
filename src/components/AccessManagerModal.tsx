@@ -11,6 +11,7 @@ import {
   Users,
   CheckCircle2,
   RefreshCw,
+  LogOut,
 } from 'lucide-react';
 import type {
   AllowedAuthUser,
@@ -64,15 +65,19 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
 
   const onAllowlistChangedRef = useRef(onAllowlistChanged);
   const onNotifyRef = useRef(onNotify);
+  const busyRef = useRef(false);
   useEffect(() => {
     onAllowlistChangedRef.current = onAllowlistChanged;
   }, [onAllowlistChanged]);
   useEffect(() => {
     onNotifyRef.current = onNotify;
   }, [onNotify]);
+  useEffect(() => {
+    busyRef.current = adding || busyKey !== null;
+  }, [adding, busyKey]);
 
-  const loadAllData = useCallback(async () => {
-    setLoading(true);
+  const loadAllData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await apiRequest<{
         ok: boolean;
@@ -104,15 +109,23 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
         onAllowlistChangedRef.current(names);
       }
     } catch (err) {
-      onNotifyRef.current('error', (err as Error).message);
+      if (!silent) {
+        onNotifyRef.current('error', (err as Error).message);
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!open) return;
-    void loadAllData();
+    void loadAllData(false);
+    const timer = window.setInterval(() => {
+      if (!busyRef.current) {
+        void loadAllData(true);
+      }
+    }, 4500);
+    return () => window.clearInterval(timer);
   }, [open, loadAllData]);
 
   if (!open) return null;
@@ -223,6 +236,31 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
       syncCachedAllowedUsers(res.allowedUsers);
       onAllowlistChanged(res.allowedUsers);
       onNotify('success', `Username "${username}" dihapus dari daftar lock.`);
+    } catch (err) {
+      onNotify('error', (err as Error).message);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleClearUserSquad(username: string) {
+    if (anyUserActionBusy) return;
+    setBusyKey(`clear:${username}`);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        username: string;
+        clearedBots: number;
+        clearedEngines: number;
+        users: ManagedUserAccessRow[];
+      }>('/api/auth/users/clear-squad', 'POST', { username });
+      setUsers(res.users);
+      onNotify(
+        'success',
+        res.clearedBots > 0
+          ? `${res.clearedBots} WebSocket (squad/bank) @${username} berhasil di-logout (CLEAR).`
+          : `WebSocket squad & bank @${username} sudah bersih (0 aktif).`
+      );
     } catch (err) {
       onNotify('error', (err as Error).message);
     } finally {
@@ -548,88 +586,162 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
                   users.map((row) => {
                     const isOwnerRow = row.isOwner || row.username === OWNER_MIG_USER;
                     const bypass = Boolean(row.bypassDeviceLock);
+                    const loggedInSquad = row.loggedInSquadCount ?? 0;
+                    const connectingSquad = row.connectingSquadCount ?? 0;
+                    const totalSquadBots = row.totalSquadBots ?? 0;
+                    const squadNames = row.squadUsernames ?? [];
+                    const bankBotActive = Boolean(row.bankBotActive);
+                    const bankName = row.bankUsername ?? null;
+                    const hasSquadSockets =
+                      loggedInSquad > 0 ||
+                      connectingSquad > 0 ||
+                      totalSquadBots > 0 ||
+                      bankBotActive;
+                    const isClearing = busyKey === `clear:${row.username}`;
                     return (
                       <div
                         key={row.username}
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 ${theme.inputBg} ${theme.cardBorder}`}
+                        className={`flex flex-col gap-2 rounded-xl border px-3.5 py-2.5 ${theme.inputBg} ${theme.cardBorder}`}
                       >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                          <span className="truncate font-mono text-sm font-bold">{row.username}</span>
-                          {isOwnerRow && (
-                            <span
-                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
-                                theme.isDark
-                                  ? 'bg-sky-500/20 text-sky-300'
-                                  : 'bg-sky-100 text-sky-800'
-                              }`}
-                            >
-                              ADMIN
-                            </span>
-                          )}
-                          <span
-                            className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
-                              row.enabled
-                                ? theme.isDark
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-emerald-100 text-emerald-800'
-                                : theme.isDark
-                                  ? 'bg-rose-500/20 text-rose-300'
-                                  : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {row.enabled ? 'AKTIF' : 'BLOKIR'}
-                          </span>
-                          {bypass && (
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0 ${
-                                theme.isDark
-                                  ? 'bg-amber-500/20 text-amber-300'
-                                  : 'bg-amber-100 text-amber-800'
-                              }`}
-                            >
-                              BEBAS HP
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {!isOwnerRow && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={anyUserActionBusy}
-                                onClick={() => void handleToggleUserBypassDevice(row.username, bypass)}
-                                className={`rounded-lg px-2 py-1 text-[9px] font-bold uppercase disabled:opacity-45 ${theme.darkBtn}`}
-                              >
-                                {bypass ? 'Wajib HP' : 'Bebas HP'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={anyUserActionBusy}
-                                onClick={() => void handleToggleUserEnabled(row.username, row.enabled)}
-                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold uppercase disabled:opacity-45 ${
-                                  row.enabled ? theme.coralBtn : theme.emeraldBtn
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                            <span className="truncate font-mono text-sm font-bold">{row.username}</span>
+                            {isOwnerRow && (
+                              <span
+                                className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
+                                  theme.isDark
+                                    ? 'bg-sky-500/20 text-sky-300'
+                                    : 'bg-sky-100 text-sky-800'
                                 }`}
                               >
-                                {row.enabled ? (
-                                  <Ban className="h-3 w-3" />
-                                ) : (
-                                  <Check className="h-3 w-3" />
-                                )}
-                                <span>{row.enabled ? 'Blokir' : 'Izinkan'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={anyUserActionBusy}
-                                onClick={() => void handleRemoveUser(row.username)}
-                                aria-label={`Hapus ${row.username}`}
-                                className={`inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-45 ${theme.darkBtn}`}
+                                ADMIN
+                              </span>
+                            )}
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
+                                row.enabled
+                                  ? theme.isDark
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                  : theme.isDark
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {row.enabled ? 'AKTIF' : 'BLOKIR'}
+                            </span>
+                            {bypass && (
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0 ${
+                                  theme.isDark
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
                               >
-                                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                              </button>
-                            </>
-                          )}
+                                BEBAS HP
+                              </span>
+                            )}
+                            <span
+                              title={
+                                squadNames.length > 0
+                                  ? `ID Squad Login: ${squadNames.join(', ')}`
+                                  : 'Belum ada ID squad login'
+                              }
+                              className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase shrink-0 ${
+                                loggedInSquad > 0
+                                  ? theme.isDark
+                                    ? 'bg-[#D6F943]/20 text-[#D6F943] border border-[#D6F943]/35'
+                                    : 'bg-lime-200 text-lime-950 border border-lime-400'
+                                  : connectingSquad > 0 || totalSquadBots > 0
+                                    ? theme.isDark
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-amber-100 text-amber-800'
+                                    : theme.isDark
+                                      ? 'bg-slate-800/80 text-slate-400'
+                                      : 'bg-slate-200/80 text-slate-600'
+                              }`}
+                            >
+                              SQUAD: {loggedInSquad} ID
+                              {connectingSquad > 0 ? ` (+${connectingSquad})` : ''}
+                            </span>
+                            {bankBotActive && (
+                              <span
+                                className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase shrink-0 ${
+                                  theme.isDark
+                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                                    : 'bg-sky-100 text-sky-800 border border-sky-300'
+                                }`}
+                              >
+                                BANK{bankName ? `: @${bankName}` : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                            <button
+                              type="button"
+                              disabled={anyUserActionBusy || !hasSquadSockets}
+                              onClick={() => void handleClearUserSquad(row.username)}
+                              title={`Logout seluruh WebSocket squad & bank @${row.username}`}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-extrabold uppercase disabled:opacity-40 ${
+                                hasSquadSockets ? theme.coralBtn : theme.darkBtn
+                              }`}
+                            >
+                              {isClearing ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <LogOut className="h-3 w-3" />
+                              )}
+                              <span>CLEAR</span>
+                            </button>
+                            {!isOwnerRow && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={anyUserActionBusy}
+                                  onClick={() => void handleToggleUserBypassDevice(row.username, bypass)}
+                                  className={`rounded-lg px-2 py-1 text-[9px] font-bold uppercase disabled:opacity-45 ${theme.darkBtn}`}
+                                >
+                                  {bypass ? 'Wajib HP' : 'Bebas HP'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={anyUserActionBusy}
+                                  onClick={() => void handleToggleUserEnabled(row.username, row.enabled)}
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[10px] font-bold uppercase disabled:opacity-45 ${
+                                    row.enabled ? theme.coralBtn : theme.emeraldBtn
+                                  }`}
+                                >
+                                  {row.enabled ? (
+                                    <Ban className="h-3 w-3" />
+                                  ) : (
+                                    <Check className="h-3 w-3" />
+                                  )}
+                                  <span>{row.enabled ? 'Blokir' : 'Izinkan'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={anyUserActionBusy}
+                                  onClick={() => void handleRemoveUser(row.username)}
+                                  aria-label={`Hapus ${row.username}`}
+                                  className={`inline-flex items-center justify-center rounded-lg p-1.5 disabled:opacity-45 ${theme.darkBtn}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
+
+                        {squadNames.length > 0 && (
+                          <div
+                            className={`truncate font-mono text-[10px] ${
+                              theme.isDark ? 'text-emerald-300/85' : 'text-emerald-700'
+                            }`}
+                          >
+                            ID Online: {squadNames.join(', ')}
+                          </div>
+                        )}
                       </div>
                     );
                   })

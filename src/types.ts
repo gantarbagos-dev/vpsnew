@@ -344,6 +344,12 @@ export interface ManagedUserAccessRow {
   enabled: boolean;
   bypassDeviceLock?: boolean;
   activeSessions: number;
+  loggedInSquadCount?: number;
+  connectingSquadCount?: number;
+  totalSquadBots?: number;
+  squadUsernames?: string[];
+  bankBotActive?: boolean;
+  bankUsername?: string | null;
 }
 
 

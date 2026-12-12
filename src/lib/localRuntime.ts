@@ -1060,13 +1060,38 @@ export async function localApiRequest<T = unknown>(
     throw new Error(LOGIN_REJECT_MESSAGE);
   }
 
+  const enrichLocalUsers = (rows: ManagedUserAccessRow[]): ManagedUserAccessRow[] => {
+    const summary = engine.getSquadSocketSummary();
+    return rows.map((row) =>
+      row.username === session.user
+        ? {
+            ...row,
+            loggedInSquadCount: summary.readyCount,
+            connectingSquadCount: summary.connectingCount,
+            totalSquadBots: summary.totalBots,
+            squadUsernames: summary.readyUsernames,
+            bankBotActive: summary.bankBotActive,
+            bankUsername: summary.bankUsername,
+          }
+        : {
+            ...row,
+            loggedInSquadCount: 0,
+            connectingSquadCount: 0,
+            totalSquadBots: 0,
+            squadUsernames: [],
+            bankBotActive: false,
+            bankUsername: null,
+          }
+    );
+  };
+
   if (pathname === '/api/auth/users' && method === 'GET') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat mengakses menu ini.');
     }
     return {
       ok: true,
-      users: auth.listManagedUsers(),
+      users: enrichLocalUsers(auth.listManagedUsers()),
       devices: auth.listManagedDevices(),
       deviceLockEnabled: auth.getDeviceLockEnabled(),
     } as T;
@@ -1112,14 +1137,14 @@ export async function localApiRequest<T = unknown>(
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya admin/owner (gan) yang dapat menambahkan username.');
     }
-    const users = auth.addManagedUser(rec.username);
+    const users = enrichLocalUsers(auth.addManagedUser(rec.username));
     return { ok: true, users, allowedUsers: users.map((u) => u.username) } as T;
   }
   if (pathname === '/api/auth/users/remove' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya admin/owner (gan) yang dapat menghapus username.');
     }
-    const users = auth.removeManagedUser(rec.username);
+    const users = enrichLocalUsers(auth.removeManagedUser(rec.username));
     return {
       ok: true,
       users,
@@ -1131,19 +1156,43 @@ export async function localApiRequest<T = unknown>(
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat mengubah akses.');
     }
-    const users = auth.updateManagedUser({
-      username: rec.username,
-      enabled: rec.enabled,
-      bypassDeviceLock: rec.bypassDeviceLock,
-    });
+    const users = enrichLocalUsers(
+      auth.updateManagedUser({
+        username: rec.username,
+        enabled: rec.enabled,
+        bypassDeviceLock: rec.bypassDeviceLock,
+      })
+    );
     return { ok: true, users } as T;
   }
   if (pathname === '/api/auth/users/sync' && method === 'POST') {
     if (session.user !== OWNER_AUTH_USER) {
       throw new Error('Hanya owner (gan) yang dapat menyinkronkan akses.');
     }
-    const users = auth.syncManagedUsers(rec.users);
+    const users = enrichLocalUsers(auth.syncManagedUsers(rec.users));
     return { ok: true, users, allowedUsers: users.map((u) => u.username) } as T;
+  }
+  if (pathname === '/api/auth/users/clear-squad' && method === 'POST') {
+    if (session.user !== OWNER_AUTH_USER) {
+      throw new Error('Hanya owner (gan) yang dapat melakukan clear squad.');
+    }
+    if (typeof rec.username !== 'string') {
+      throw new Error('Username target tidak valid.');
+    }
+    const uname = rec.username.trim().toLowerCase();
+    if (!USERNAME_PATTERN.test(uname)) {
+      throw new Error('Format username tidak valid.');
+    }
+    let clearedBots = 0;
+    let clearedEngines = 0;
+    if (uname === session.user) {
+      clearedBots = engine.clearSquadWebSockets(
+        `WebSocket squad & bank @${uname} di-logout oleh admin (${OWNER_AUTH_USER}).`
+      );
+      if (clearedBots > 0) clearedEngines = 1;
+    }
+    const users = enrichLocalUsers(auth.listManagedUsers());
+    return { ok: true, username: uname, clearedBots, clearedEngines, users } as T;
   }
 
   if (pathname === '/api/state' && method === 'GET') {
