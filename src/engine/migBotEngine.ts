@@ -41,7 +41,7 @@ const MIG33_WS_URL = 'wss://developer.mig33.id/developer/ws';
 const PING_INTERVAL_MS = 25_000;
 const WALLET_RATE_LIMIT_MAX = 10;
 const WALLET_RATE_LIMIT_WINDOW_MS = 1000;
-const KICK_RATE_LIMIT_WINDOW_MS = 500;
+const KICK_RATE_LIMIT_WINDOW_MS = 1000;
 const KICK_RATE_LIMIT_MAX = 200;
 const KICK_RATE_LIMIT_DEFAULT = 200;
 const MAX_RTT_PREFIRE_SPREAD_MS = 45;
@@ -426,7 +426,9 @@ export class MigBotEngine {
     delayTargetMs: 10,
     loopCount: 50,
     targetOrder: 'ascending',
-    kickMethod: 'parallel',
+    kickMethod: 'loop_tail',
+    loopTailBurstLoops: 10,
+    loopTailDelayMs: 200,
     socketDelayApply: 1,
     targetDelayApply: 1,
     autoRejoin: false,
@@ -577,6 +579,8 @@ export class MigBotEngine {
       delayTargetMs: number;
       loopCount: number;
       kickMethod?: KickMethod;
+      loopTailBurstLoops?: number;
+      loopTailDelayMs?: number;
       socketDelayApply?: number;
       targetDelayApply?: number;
     };
@@ -975,7 +979,15 @@ export class MigBotEngine {
         delaySocketMs: Math.max(0, this.duelConfig.delaySocketMs || 0),
         delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
         loopCount: Math.max(1, this.duelConfig.loopCount || 1),
-        kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel',
+        kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail',
+        loopTailBurstLoops: Math.max(
+          1,
+          Math.min(500, Math.floor(this.duelConfig.loopTailBurstLoops || 10))
+        ),
+        loopTailDelayMs: Math.max(
+          0,
+          Math.min(3_000, this.roundTenths(this.duelConfig.loopTailDelayMs ?? 200))
+        ),
         socketDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.socketDelayApply || 1))),
         targetDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.targetDelayApply || 1))),
       },
@@ -1339,7 +1351,21 @@ export class MigBotEngine {
     const kickMethod: KickMethod =
       (session.usedConfig.kickMethod ?? this.duelConfig.kickMethod) === 'rotary'
         ? 'rotary'
-        : 'parallel';
+        : 'loop_tail';
+    const tailBurstLoops = Math.max(
+      1,
+      Math.min(
+        500,
+        Math.floor(session.usedConfig.loopTailBurstLoops ?? this.duelConfig.loopTailBurstLoops ?? 10)
+      )
+    );
+    const tailDelayMs = Math.max(
+      0,
+      Math.min(
+        3_000,
+        this.roundTenths(session.usedConfig.loopTailDelayMs ?? this.duelConfig.loopTailDelayMs ?? 200)
+      )
+    );
     const socketApplyEvery = Math.max(
       1,
       Math.min(
@@ -1354,7 +1380,8 @@ export class MigBotEngine {
         Math.floor(session.usedConfig.targetDelayApply ?? this.duelConfig.targetDelayApply ?? 1)
       )
     );
-    const isRotary = kickMethod === 'rotary';
+    const isRotary = true;
+    const isLoopTail = kickMethod === 'loop_tail';
     const totalLoopsConfigured = Math.max(1, Math.round(session.usedConfig.loopCount || 50));
     const estimatedLoopsFromVotes =
       totalVotesSent > 0
@@ -1372,7 +1399,7 @@ export class MigBotEngine {
     const firstBurstVotes = kickLimitUsed * readySockets;
     const firstBurstLoops = this.roundTenths(kickLimitUsed / enemyTargets);
 
-    // Batas matematis minimum per kick agar TIDAK PERNAH melebihi kickLimit / 500ms (sisakan 12% margin aman)
+    // Batas matematis minimum per kick agar TIDAK PERNAH melebihi kickLimit / detik (sisakan 12% margin aman)
     const totalKicksPerSocket = enemyTargets * totalLoopsConfigured;
     const safeMicroBurstCap = Math.min(Math.max(1, Math.floor(kickLimitUsed * 0.5)), 25);
     const fitsInSingleBurst = totalKicksPerSocket <= safeMicroBurstCap;
@@ -1433,9 +1460,9 @@ export class MigBotEngine {
           avgEnemyKickIntervalMs !== null &&
           avgSquadKickIntervalMs < avgEnemyKickIntervalMs;
 
-    const rotaryModeDesc = isRotary
-      ? `Mode Rotary (/${socketApplyEvery} socket · /${targetApplyEvery} target · ${readySockets} socket aktif)`
-      : `Mode rotasi paralel`;
+    const rotaryModeDesc = isLoopTail
+      ? `Mode Loop-Tail Rotary (Burst ${tailBurstLoops}L · +${tailDelayMs}ms · /${socketApplyEvery} socket · /${targetApplyEvery} target)`
+      : `Mode Rotary (/${socketApplyEvery} socket · /${targetApplyEvery} target · ${readySockets} socket aktif)`;
 
     // 1. Optimasi DELAY SOCKET & DELAY TARGET supaya SELALU lebih bagus / lebih cepat dari set yang dipakai
     // (tidak memaksa memperlambat ke safeBalancedSockMs jika burst aman / 0 limit rejection)
@@ -1453,16 +1480,16 @@ export class MigBotEngine {
         `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${totalLoopsConfigured} loop; naikkan jeda ke ${recSock}/${recTarget} ms agar bebas reject.`
       );
     } else if (fitsInSingleBurst) {
-      // Total vote per socket <= kickLimit (default 200): seluruh duel muat di 1 burst 500ms, 0ms tidak mungkin kena limit!
+      // Total vote per socket <= safeMicroBurstCap (limit /s): seluruh duel muat di 1 burst instan, bebas limit!
       recSock = 0;
       recTarget = 0;
       if (currSock > 0 || currTarget > 0) {
         reasons.push(
-          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: pangkas DELAY SOCKET (${currSock}→0 ms) & DELAY TARGET (${currTarget}→0 ms) agar Loop 1 tembak instan.`
+          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/s: pangkas DELAY SOCKET (${currSock}→0 ms) & DELAY TARGET (${currTarget}→0 ms) agar Loop 1 tembak instan.`
         );
       } else {
         reasons.push(
-          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: jeda 0/0 ms sudah kecepatan maksimal bebas limit.`
+          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/s: jeda 0/0 ms sudah kecepatan maksimal bebas limit.`
         );
       }
     } else if (rateLimitWaitsCount === 0) {
@@ -1501,13 +1528,13 @@ export class MigBotEngine {
         reasons.push(
           recSock < currSock || recTarget < currTarget
             ? `Skuad menang bersih tanpa limit pause; rapatkan jeda (${currSock}/${currTarget} → ${recSock}/${recTarget} ms) untuk Loop 1 lebih kencang.`
-            : `Skuad menang bersih dengan jeda cepat (${recSock}/${recTarget} ms, ${isRotary ? 'Rotary' : 'Pararel'}); pertahankan jeda optimal ini.`
+            : `Skuad menang bersih dengan jeda cepat (${recSock}/${recTarget} ms, ${isLoopTail ? 'Loop-Tail Rotary' : 'Rotary'}); pertahankan jeda optimal ini.`
         );
       } else {
         recSock = currSock > 0 ? Math.min(currSock, safeFastSockMs) : 0;
         recTarget = currTarget > 0 ? Math.min(currTarget, this.ceilTenths(Math.max(recSock, recSock * 1.05))) : 0;
         reasons.push(
-          `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/500ms.`
+          `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/s.`
         );
       }
     } else if (enemyStruckFirst || outcome === 'loss') {
@@ -1521,11 +1548,11 @@ export class MigBotEngine {
       recSock = currSock > safeFastSockMs ? safeFastSockMs : Math.min(safeBalancedSockMs, Math.max(currSock, safeFastSockMs));
       recTarget = this.ceilTenths(Math.max(recSock, recSock * 1.05));
       reasons.push(
-        `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): haluskan jeda ke ${recSock}/${recTarget} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/500ms.`
+        `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): haluskan jeda ke ${recSock}/${recTarget} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/s.`
       );
     }
 
-    const calcLoop1AndRate = (sockMs: number, targetMs: number): { loop1Ms: number; ratePer500Ms: number } => {
+    const calcLoop1AndRate = (sockMs: number, targetMs: number): { loop1Ms: number; ratePerSec: number } => {
       const effSock = sockMs > 0 ? Math.max(0.12, sockMs) : 0.03;
       const effTarget = targetMs > 0 ? Math.max(0.12, targetMs) : 0.03;
       if (isRotary) {
@@ -1543,10 +1570,10 @@ export class MigBotEngine {
           0.03,
           Math.max(0, readySockets - 1) * sockStepAvg + boundaryAvgMs
         );
-        const ratePer500Ms = fitsInSingleBurst
+        const ratePerSec = fitsInSingleBurst
           ? totalKicksPerSocket
           : this.roundTenths(Math.min(totalKicksPerSocket, effectiveWindowMs / perSockInterval));
-        return { loop1Ms, ratePer500Ms };
+        return { loop1Ms, ratePerSec };
       }
       const waveGapsInLoop1 = Math.floor(Math.max(0, enemyTargets - 1) / WAVE_TARGET_COUNT);
       const sockGapsInLoop1 = Math.max(0, enemyTargets - 1) - waveGapsInLoop1;
@@ -1554,17 +1581,17 @@ export class MigBotEngine {
         Math.max(0.1, sockGapsInLoop1 * effSock + waveGapsInLoop1 * effTarget)
       );
       const perSockInterval = Math.max(0.03, 0.9 * effSock + 0.1 * effTarget);
-      const ratePer500Ms = fitsInSingleBurst
+      const ratePerSec = fitsInSingleBurst
         ? totalKicksPerSocket
         : this.roundTenths(Math.min(totalKicksPerSocket, effectiveWindowMs / perSockInterval));
-      return { loop1Ms, ratePer500Ms };
+      return { loop1Ms, ratePerSec };
     };
 
     const usedPerf = calcLoop1AndRate(currSock, currTarget);
     const recPerf = calcLoop1AndRate(recSock, recTarget);
     const usedEstimatedLoop1Ms = usedPerf.loop1Ms;
     const estimatedLoop1Ms = recPerf.loop1Ms;
-    const estKicksPer500ms = recPerf.ratePer500Ms;
+    const estKicksPerSec = recPerf.ratePerSec;
 
     // 2. Kalibrasi TIMER KICKALL (MS) lebih akurat & TIDAK PERNAH merekomendasikan 0ms (min 1ms)
     const MIN_RECOMMENDED_TIMER_KICKALL_MS = 1;
@@ -1955,11 +1982,14 @@ export class MigBotEngine {
       estimatedLoop1Ms,
       usedEstimatedLoop1Ms,
       sustainableDelaySocketMs,
-      estKicksPer500ms,
+      estKicksPerSec,
+      estKicksPer500ms: estKicksPerSec,
       rateLimitWaitsCount,
       rateLimitTotalWaitMs,
       rateLimitRejections,
       kickMethod,
+      loopTailBurstLoops: tailBurstLoops,
+      loopTailDelayMs: tailDelayMs,
       socketDelayApply: socketApplyEvery,
       targetDelayApply: targetApplyEvery,
     };
@@ -2014,6 +2044,8 @@ export class MigBotEngine {
       this.serverClockOffsetMs ?? '',
       this.lastObservedWakeupLagMs ?? '',
       this.duelConfig.kickMethod ?? '',
+      this.duelConfig.loopTailBurstLoops,
+      this.duelConfig.loopTailDelayMs,
       this.duelConfig.delaySocketMs,
       this.duelConfig.delayTargetMs,
       this.duelConfig.timerKickAllMs,
@@ -4627,7 +4659,7 @@ export class MigBotEngine {
     this.pruneExpiredKickTimestamps(bot.kickTimestamps, preNowPerf, effectiveWindowMs);
     if (bot.kickTimestamps.length >= safeLimit) {
       throw new Error(
-        `Kick limit ${bot.username} (${safeLimit}/500ms) tercapai. Menunggu jeda agar socket tidak suspend.`
+        `Kick limit ${bot.username} (${safeLimit}/s) tercapai. Menunggu jeda agar socket tidak suspend.`
       );
     }
 
@@ -5065,7 +5097,10 @@ export class MigBotEngine {
       };
     }
 
-    if (this.duelConfig.kickMethod === 'rotary' && bots.length > 0) {
+    if (
+      (this.duelConfig.kickMethod === 'rotary' || this.duelConfig.kickMethod === 'loop_tail') &&
+      bots.length > 0
+    ) {
       const starterIdx = this.pickRotaryStarterBotIndex(bots, leadByBotId);
       const starterLeadMs = leadByBotId.get(bots[starterIdx]?.id ?? '') ?? 0;
       return {
@@ -5153,7 +5188,7 @@ export class MigBotEngine {
       this.pruneExpiredKickTimestamps(b.kickTimestamps, kickNowPerfMs, effectiveWinMs);
     }
 
-    // Refresh rolling RTT samples from live ready bots so stale login spikes don't bloat the 500ms guard
+    // Refresh rolling RTT samples from live ready bots so stale login spikes don't bloat the 1s guard
     const freshLiveRtts = readyBots
       .map((b) => b.latencyMs)
       .filter((v): v is number => v !== null && Number.isFinite(v) && v >= 0)
@@ -5212,7 +5247,15 @@ export class MigBotEngine {
       delaySocketMs: Math.max(0, this.duelConfig.delaySocketMs || 0),
       delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
       loopCount: totalLoops,
-      kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel',
+      kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail',
+      loopTailBurstLoops: Math.max(
+        1,
+        Math.min(500, Math.floor(this.duelConfig.loopTailBurstLoops || 10))
+      ),
+      loopTailDelayMs: Math.max(
+        0,
+        Math.min(3_000, this.roundTenths(this.duelConfig.loopTailDelayMs ?? 200))
+      ),
       socketDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.socketDelayApply || 1))),
       targetDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.targetDelayApply || 1))),
     };
@@ -5299,304 +5342,110 @@ export class MigBotEngine {
         return ordered;
       };
 
-      const kickMethod: KickMethod = cfg.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+      const kickMethod: KickMethod = cfg.kickMethod === 'rotary' ? 'rotary' : 'loop_tail';
+      const isLoopTail = kickMethod === 'loop_tail';
+      const tailBurstLoops = isLoopTail
+        ? Math.max(1, Math.min(500, Math.floor(cfg.loopTailBurstLoops || 10)))
+        : totalLoops;
+      const tailDelayMs = isLoopTail
+        ? Math.max(0, Math.min(3_000, this.roundTenths(cfg.loopTailDelayMs ?? 200)))
+        : 0;
 
-      if (kickMethod === 'rotary') {
-        const socketApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.socketDelayApply || 1)));
-        const targetApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.targetDelayApply || 1)));
-        const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
-        const targetDelay = Math.max(0, cfg.delayTargetMs || 0);
+      const socketApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.socketDelayApply || 1)));
+      const targetApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.targetDelayApply || 1)));
+      const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
+      const targetDelay = Math.max(0, cfg.delayTargetMs || 0);
 
-        // Pilih socket tercepat & paling stabil untuk tembakan pertama tepat setelah 0ms
-        const fastestBotIdx = this.pickRotaryStarterBotIndex(readyBots, preFireLeadByBotId);
+      // Pilih socket tercepat & paling stabil untuk tembakan pertama tepat setelah 0ms
+      const fastestBotIdx = this.pickRotaryStarterBotIndex(readyBots, preFireLeadByBotId);
 
-        const initialLeadMs = preFireLeadByBotId.get(readyBots[fastestBotIdx]?.id ?? '') ?? 0;
-        const firstFireAtPerfMs = anchorPerfMs - initialLeadMs;
-        const initialWaitMs = firstFireAtPerfMs - getPerfNow();
-        if (initialWaitMs > 0.15) {
-          await this.cancellableSleep(initialWaitMs, runToken);
-          if (this.cancelKickRun || runToken !== this.kickRunToken) {
-            return;
+      const initialLeadMs = preFireLeadByBotId.get(readyBots[fastestBotIdx]?.id ?? '') ?? 0;
+      const firstFireAtPerfMs = anchorPerfMs - initialLeadMs;
+      const initialWaitMs = firstFireAtPerfMs - getPerfNow();
+      if (initialWaitMs > 0.15) {
+        await this.cancellableSleep(initialWaitMs, runToken);
+        if (this.cancelKickRun || runToken !== this.kickRunToken) {
+          return;
+        }
+      }
+
+      let socketStepCount = 0;
+      let targetStepCount = 0;
+      let rotaryStartIdx = fastestBotIdx;
+      let scheduledServerOffsetMs = 0;
+
+      for (let loop = 1; loop <= totalLoops; loop++) {
+        if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+
+        const activeBotsForLoop = readyBots.filter(
+          (b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower)
+        );
+        const loopBotCount = activeBotsForLoop.length;
+        if (loopBotCount === 0) break;
+
+        const orderedTargets = getOrderedTargetsForLoop(loop);
+        const targetCount = orderedTargets.length;
+        if (targetCount === 0) break;
+
+        if (loop > this.duelRun.currentLoop) {
+          this.duelRun.currentLoop = loop;
+          this.duelRun.limit = this.getEffectiveKickLimit();
+          if (this.activeDuelSession) {
+            this.activeDuelSession.loopsExecuted = Math.max(
+              this.activeDuelSession.loopsExecuted,
+              loop
+            );
           }
+          this.scheduleBroadcast();
         }
 
-        let socketStepCount = 0;
-        let targetStepCount = 0;
-        let rotaryStartIdx = fastestBotIdx;
-        let scheduledServerOffsetMs = 0;
+        let sentAnyInLoop = false;
 
-        for (let loop = 1; loop <= totalLoops; loop++) {
+        for (let tIdx = 0; tIdx < targetCount; tIdx++) {
           if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+          const target = orderedTargets[tIdx];
+          if (!target || this.isTargetKicked(target)) continue;
 
-          const activeBotsForLoop = readyBots.filter(
-            (b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower)
-          );
-          const loopBotCount = activeBotsForLoop.length;
-          if (loopBotCount === 0) break;
+          const startBotIdx = rotaryStartIdx % loopBotCount;
+          rotaryStartIdx = (rotaryStartIdx + 1) % loopBotCount;
 
-          const orderedTargets = getOrderedTargetsForLoop(loop);
-          const targetCount = orderedTargets.length;
-          if (targetCount === 0) break;
-
-          if (loop > this.duelRun.currentLoop) {
-            this.duelRun.currentLoop = loop;
-            this.duelRun.limit = this.getEffectiveKickLimit();
-            if (this.activeDuelSession) {
-              this.activeDuelSession.loopsExecuted = Math.max(
-                this.activeDuelSession.loopsExecuted,
-                loop
-              );
-            }
-            this.scheduleBroadcast();
-          }
-
-          for (let tIdx = 0; tIdx < targetCount; tIdx++) {
-            if (this.cancelKickRun || runToken !== this.kickRunToken) break;
-            const target = orderedTargets[tIdx];
-            if (!target || this.isTargetKicked(target)) continue;
-
-            const startBotIdx = rotaryStartIdx % loopBotCount;
-            rotaryStartIdx = (rotaryStartIdx + 1) % loopBotCount;
-
-            let hasMoreTargetsInLoop = false;
-            for (let nt = tIdx + 1; nt < targetCount; nt++) {
-              const cand = orderedTargets[nt];
-              if (cand && !this.isTargetKicked(cand)) {
-                hasMoreTargetsInLoop = true;
-                break;
-              }
-            }
-            const hasMoreLoops =
-              loop < totalLoops &&
-              rawTargets.some((cand) => !this.isTargetKicked(cand)) &&
-              activeBotsForLoop.some((b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower));
-
-            const prebuiltFrame = prebuiltKickFrames.get(target);
-            let sentAnyForTarget = false;
-            const deferredBots: InternalBotSession[] = [];
-
-            const fireRotaryStep = async (
-              bot: InternalBotSession,
-              hasMoreOnTargetAfterThis: boolean,
-              waitIfRateLimited: boolean
-            ): Promise<void> => {
-              if (
-                this.cancelKickRun ||
-                runToken !== this.kickRunToken ||
-                bot.status !== 'ready' ||
-                bot.kickedFromRooms.has(roomLower) ||
-                this.isTargetKicked(target)
-              ) {
-                return;
-              }
-
-              const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
-              const targetSendPerfMs = anchorPerfMs + scheduledServerOffsetMs - botLeadMs;
-              const stepWaitMs = targetSendPerfMs - getPerfNow();
-              if (stepWaitMs > 0.1) {
-                await this.cancellableSleep(stepWaitMs, runToken);
-                if (
-                  this.cancelKickRun ||
-                  runToken !== this.kickRunToken ||
-                  bot.status !== 'ready' ||
-                  bot.kickedFromRooms.has(roomLower) ||
-                  this.isTargetKicked(target)
-                ) {
-                  return;
-                }
-              }
-
-              if (waitIfRateLimited) {
-                await this.waitForSocketKickRateLimit(bot, runToken);
-                if (
-                  this.cancelKickRun ||
-                  runToken !== this.kickRunToken ||
-                  bot.status !== 'ready' ||
-                  bot.kickedFromRooms.has(roomLower) ||
-                  this.isTargetKicked(target)
-                ) {
-                  return;
-                }
-              }
-
-              let kicked = false;
-              try {
-                this.kickSingle(bot.id, room, target, prebuiltFrame);
-                this.duelRun.sent += 1;
-                kicked = true;
-                sentAnyForTarget = true;
-              } catch {
-                // skip
-              }
-
-              if (!kicked || this.cancelKickRun || runToken !== this.kickRunToken) {
-                return;
-              }
-
-              socketStepCount += 1;
-
-              const actualServerOffset = getPerfNow() + botLeadMs - anchorPerfMs;
-              if (actualServerOffset > scheduledServerOffsetMs + 3) {
-                scheduledServerOffsetMs = actualServerOffset;
-              }
-
-              if (hasMoreOnTargetAfterThis) {
-                const smoothPaceMs = loop > 1 ? this.getSocketSmoothRatePaceMs(bot) : 0;
-                const appliedSockStep =
-                  sockDelay > 0 && socketStepCount % socketApplyEvery === 0 ? sockDelay : 0;
-                const effectiveStepDelay = Math.max(appliedSockStep, smoothPaceMs);
-                if (effectiveStepDelay > 0) {
-                  scheduledServerOffsetMs += effectiveStepDelay;
-                }
-              }
-            };
-
-            for (let sOffset = 0; sOffset < loopBotCount; sOffset++) {
-              if (this.cancelKickRun || runToken !== this.kickRunToken) break;
-              if (this.isTargetKicked(target)) break;
-
-              const bot = activeBotsForLoop[(startBotIdx + sOffset) % loopBotCount];
-              if (!bot || bot.status !== 'ready' || bot.kickedFromRooms.has(roomLower)) {
-                continue;
-              }
-
-              if (this.getSocketRateLimitWaitMs(bot) > 0) {
-                deferredBots.push(bot);
-                continue;
-              }
-
-              let hasRemainingAfterInPass1 = false;
-              if (!this.isTargetKicked(target)) {
-                for (let nextS = sOffset + 1; nextS < loopBotCount; nextS++) {
-                  const cand = activeBotsForLoop[(startBotIdx + nextS) % loopBotCount];
-                  if (cand && cand.status === 'ready' && !cand.kickedFromRooms.has(roomLower)) {
-                    hasRemainingAfterInPass1 = true;
-                    break;
-                  }
-                }
-              }
-
-              await fireRotaryStep(
-                bot,
-                hasRemainingAfterInPass1 || deferredBots.length > 0,
-                false
-              );
-            }
-
-            if (
-              deferredBots.length > 0 &&
-              !this.cancelKickRun &&
-              runToken === this.kickRunToken &&
-              !this.isTargetKicked(target)
-            ) {
-              deferredBots.sort(
-                (a, b) => this.getSocketRateLimitWaitMs(a) - this.getSocketRateLimitWaitMs(b)
-              );
-              for (let dIdx = 0; dIdx < deferredBots.length; dIdx++) {
-                if (this.cancelKickRun || runToken !== this.kickRunToken) break;
-                if (this.isTargetKicked(target)) break;
-                const bot = deferredBots[dIdx];
-                const hasMoreDeferred = dIdx < deferredBots.length - 1;
-                await fireRotaryStep(bot, hasMoreDeferred, true);
-              }
-            }
-
-            if (
-              sentAnyForTarget &&
-              !this.cancelKickRun &&
-              runToken === this.kickRunToken &&
-              (hasMoreTargetsInLoop || hasMoreLoops)
-            ) {
-              targetStepCount += 1;
-              const configuredBoundaryDelay =
-                targetDelay > 0 && targetStepCount % targetApplyEvery === 0
-                  ? targetDelay
-                  : sockDelay > 0 && socketStepCount % socketApplyEvery === 0
-                    ? sockDelay
-                    : 0;
-              let smoothBoundaryDelay = 0;
-              if (loop > 1 && loopBotCount > 0) {
-                for (const b of activeBotsForLoop) {
-                  const p = this.getSocketSmoothRatePaceMs(b);
-                  if (p > smoothBoundaryDelay) smoothBoundaryDelay = p;
-                }
-                smoothBoundaryDelay = smoothBoundaryDelay / loopBotCount;
-              }
-              const finalBoundaryDelay = Math.max(configuredBoundaryDelay, smoothBoundaryDelay);
-              if (finalBoundaryDelay > 0) {
-                scheduledServerOffsetMs += finalBoundaryDelay;
-              }
+          let hasMoreTargetsInLoop = false;
+          for (let nt = tIdx + 1; nt < targetCount; nt++) {
+            const cand = orderedTargets[nt];
+            if (cand && !this.isTargetKicked(cand)) {
+              hasMoreTargetsInLoop = true;
+              break;
             }
           }
-        }
-      } else {
-        const runSocketWorker = async (bot: InternalBotSession, botIdx: number): Promise<void> => {
-          const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
-          const fireAtPerfMs = anchorPerfMs - botLeadMs;
-          const preFireWaitMs = fireAtPerfMs - getPerfNow();
-          if (preFireWaitMs > 0) {
-            await this.cancellableSleep(preFireWaitMs, runToken);
+          const hasMoreLoops =
+            loop < totalLoops &&
+            rawTargets.some((cand) => !this.isTargetKicked(cand)) &&
+            activeBotsForLoop.some((b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower));
+
+          const prebuiltFrame = prebuiltKickFrames.get(target);
+          let sentAnyForTarget = false;
+          const deferredBots: InternalBotSession[] = [];
+
+          const fireRotaryStep = async (
+            bot: InternalBotSession,
+            hasMoreOnTargetAfterThis: boolean,
+            waitIfRateLimited: boolean
+          ): Promise<void> => {
             if (
               this.cancelKickRun ||
               runToken !== this.kickRunToken ||
               bot.status !== 'ready' ||
-              bot.kickedFromRooms.has(roomLower)
+              bot.kickedFromRooms.has(roomLower) ||
+              this.isTargetKicked(target)
             ) {
               return;
             }
-          }
 
-          let targetsInWave = 0;
-
-          for (let loop = 1; loop <= totalLoops; loop++) {
-            if (
-              this.cancelKickRun ||
-              runToken !== this.kickRunToken ||
-              bot.status !== 'ready' ||
-              bot.kickedFromRooms.has(roomLower)
-            ) {
-              if (bot.kickedFromRooms.has(roomLower)) {
-                this.addLog('system', bot, 'duel.socket_stopped_kicked', {
-                  room,
-                  message: `${bot.username} berhenti menembak karena ter-kick dari room ${room}`,
-                });
-              }
-              break;
-            }
-            const orderedTargets = getOrderedTargetsForLoop(loop);
-            const count = orderedTargets.length;
-            if (count === 0) break;
-
-            if (loop > this.duelRun.currentLoop) {
-              this.duelRun.currentLoop = loop;
-              this.duelRun.limit = this.getEffectiveKickLimit();
-              if (this.activeDuelSession) {
-                this.activeDuelSession.loopsExecuted = Math.max(
-                  this.activeDuelSession.loopsExecuted,
-                  loop
-                );
-              }
-              this.scheduleBroadcast();
-            }
-
-            const startOffset = botIdx % count;
-            for (let step = 0; step < count; step++) {
-              if (
-                this.cancelKickRun ||
-                runToken !== this.kickRunToken ||
-                bot.status !== 'ready' ||
-                bot.kickedFromRooms.has(roomLower)
-              ) {
-                break;
-              }
-              const target = orderedTargets[(startOffset + step) % count];
-              if (!target || this.isTargetKicked(target)) {
-                continue;
-              }
-
-              if (this.getSocketRateLimitWaitMs(bot) > 0) {
-                await this.waitForSocketKickRateLimit(bot, runToken);
-              }
+            const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
+            const targetSendPerfMs = anchorPerfMs + scheduledServerOffsetMs - botLeadMs;
+            const stepWaitMs = targetSendPerfMs - getPerfNow();
+            if (stepWaitMs > 0.1) {
+              await this.cancellableSleep(stepWaitMs, runToken);
               if (
                 this.cancelKickRun ||
                 runToken !== this.kickRunToken ||
@@ -5604,72 +5453,157 @@ export class MigBotEngine {
                 bot.kickedFromRooms.has(roomLower) ||
                 this.isTargetKicked(target)
               ) {
-                continue;
+                return;
               }
+            }
 
-              let kicked = false;
-              try {
-                this.kickSingle(bot.id, room, target, prebuiltKickFrames.get(target));
-                this.duelRun.sent += 1;
-                kicked = true;
-              } catch {
-                // skip
-              }
-
+            if (waitIfRateLimited) {
+              await this.waitForSocketKickRateLimit(bot, runToken);
               if (
-                !kicked ||
                 this.cancelKickRun ||
                 runToken !== this.kickRunToken ||
                 bot.status !== 'ready' ||
-                bot.kickedFromRooms.has(roomLower)
+                bot.kickedFromRooms.has(roomLower) ||
+                this.isTargetKicked(target)
               ) {
-                continue;
+                return;
               }
+            }
 
-              targetsInWave += 1;
+            let kicked = false;
+            try {
+              this.kickSingle(bot.id, room, target, prebuiltFrame);
+              this.duelRun.sent += 1;
+              kicked = true;
+              sentAnyForTarget = true;
+              sentAnyInLoop = true;
+            } catch {
+              // skip
+            }
 
-              let hasMoreInLoop = false;
-              for (let nextStep = step + 1; nextStep < count; nextStep++) {
-                const candidate = orderedTargets[(startOffset + nextStep) % count];
-                if (candidate && !this.isTargetKicked(candidate)) {
-                  hasMoreInLoop = true;
+            if (!kicked || this.cancelKickRun || runToken !== this.kickRunToken) {
+              return;
+            }
+
+            socketStepCount += 1;
+
+            const actualServerOffset = getPerfNow() + botLeadMs - anchorPerfMs;
+            if (actualServerOffset > scheduledServerOffsetMs + 3) {
+              scheduledServerOffsetMs = actualServerOffset;
+            }
+
+            if (hasMoreOnTargetAfterThis) {
+              const smoothPaceMs = loop > 1 ? this.getSocketSmoothRatePaceMs(bot) : 0;
+              const appliedSockStep =
+                sockDelay > 0 && socketStepCount % socketApplyEvery === 0 ? sockDelay : 0;
+              const effectiveStepDelay = Math.max(appliedSockStep, smoothPaceMs);
+              if (effectiveStepDelay > 0) {
+                scheduledServerOffsetMs += effectiveStepDelay;
+              }
+            }
+          };
+
+          for (let sOffset = 0; sOffset < loopBotCount; sOffset++) {
+            if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+            if (this.isTargetKicked(target)) break;
+
+            const bot = activeBotsForLoop[(startBotIdx + sOffset) % loopBotCount];
+            if (!bot || bot.status !== 'ready' || bot.kickedFromRooms.has(roomLower)) {
+              continue;
+            }
+
+            if (this.getSocketRateLimitWaitMs(bot) > 0) {
+              deferredBots.push(bot);
+              continue;
+            }
+
+            let hasRemainingAfterInPass1 = false;
+            if (!this.isTargetKicked(target)) {
+              for (let nextS = sOffset + 1; nextS < loopBotCount; nextS++) {
+                const cand = activeBotsForLoop[(startBotIdx + nextS) % loopBotCount];
+                if (cand && cand.status === 'ready' && !cand.kickedFromRooms.has(roomLower)) {
+                  hasRemainingAfterInPass1 = true;
                   break;
                 }
               }
-              const hasMoreLoops =
-                loop < totalLoops && rawTargets.some((t) => !this.isTargetKicked(t));
-              const hasMoreWork = hasMoreInLoop || hasMoreLoops;
-
-              if (hasMoreWork) {
-                const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
-                const waveDelay = Math.max(0, cfg.delayTargetMs || 0);
-                const smoothPaceMs = loop > 1 ? this.getSocketSmoothRatePaceMs(bot) : 0;
-                if (targetsInWave >= WAVE_TARGET_COUNT) {
-                  targetsInWave = 0;
-                  const sleepMs = Math.max(waveDelay, smoothPaceMs);
-                  if (sleepMs > 0) {
-                    await this.cancellableSleep(sleepMs, runToken);
-                  }
-                } else {
-                  const sleepMs = Math.max(sockDelay, smoothPaceMs);
-                  if (sleepMs > 0) {
-                    await this.cancellableSleep(sleepMs, runToken);
-                  }
-                }
-              }
             }
 
-            if (bot.kickedFromRooms.has(roomLower)) {
-              this.addLog('system', bot, 'duel.socket_stopped_kicked', {
-                room,
-                message: `${bot.username} berhenti menembak karena ter-kick dari room ${room}`,
-              });
-              break;
+            await fireRotaryStep(
+              bot,
+              hasRemainingAfterInPass1 || deferredBots.length > 0,
+              false
+            );
+          }
+
+          if (
+            deferredBots.length > 0 &&
+            !this.cancelKickRun &&
+            runToken === this.kickRunToken &&
+            !this.isTargetKicked(target)
+          ) {
+            deferredBots.sort(
+              (a, b) => this.getSocketRateLimitWaitMs(a) - this.getSocketRateLimitWaitMs(b)
+            );
+            for (let dIdx = 0; dIdx < deferredBots.length; dIdx++) {
+              if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+              if (this.isTargetKicked(target)) break;
+              const bot = deferredBots[dIdx];
+              const hasMoreDeferred = dIdx < deferredBots.length - 1;
+              await fireRotaryStep(bot, hasMoreDeferred, true);
             }
           }
-        };
 
-        await Promise.all(readyBots.map((bot, botIdx) => runSocketWorker(bot, botIdx)));
+          const willApplyTailPauseAtEndOfLoop =
+            !hasMoreTargetsInLoop && isLoopTail && loop >= tailBurstLoops && tailDelayMs > 0;
+
+          if (
+            sentAnyForTarget &&
+            !this.cancelKickRun &&
+            runToken === this.kickRunToken &&
+            (hasMoreTargetsInLoop || (hasMoreLoops && !willApplyTailPauseAtEndOfLoop))
+          ) {
+            targetStepCount += 1;
+            const configuredBoundaryDelay =
+              targetDelay > 0 && targetStepCount % targetApplyEvery === 0
+                ? targetDelay
+                : sockDelay > 0 && socketStepCount % socketApplyEvery === 0
+                  ? sockDelay
+                  : 0;
+            let smoothBoundaryDelay = 0;
+            if (loop > 1 && loopBotCount > 0) {
+              for (const b of activeBotsForLoop) {
+                const p = this.getSocketSmoothRatePaceMs(b);
+                if (p > smoothBoundaryDelay) smoothBoundaryDelay = p;
+              }
+              smoothBoundaryDelay = smoothBoundaryDelay / loopBotCount;
+            }
+            const finalBoundaryDelay = Math.max(configuredBoundaryDelay, smoothBoundaryDelay);
+            if (finalBoundaryDelay > 0) {
+              scheduledServerOffsetMs += finalBoundaryDelay;
+            }
+          }
+        }
+
+        if (
+          isLoopTail &&
+          sentAnyInLoop &&
+          loop >= tailBurstLoops &&
+          loop < totalLoops &&
+          tailDelayMs > 0 &&
+          !this.cancelKickRun &&
+          runToken === this.kickRunToken &&
+          rawTargets.some((t) => !this.isTargetKicked(t))
+        ) {
+          let smoothLoopTailMs = 0;
+          if (loopBotCount > 0) {
+            for (const b of activeBotsForLoop) {
+              const p = this.getSocketSmoothRatePaceMs(b);
+              if (p > smoothLoopTailMs) smoothLoopTailMs = p;
+            }
+            smoothLoopTailMs = smoothLoopTailMs / loopBotCount;
+          }
+          scheduledServerOffsetMs += Math.max(tailDelayMs, smoothLoopTailMs);
+        }
       }
     }
 
@@ -6043,11 +5977,27 @@ export class MigBotEngine {
       }
     }
     let kickMethodChanged = false;
-    if (partial.kickMethod === 'parallel' || partial.kickMethod === 'rotary') {
-      if (this.duelConfig.kickMethod !== partial.kickMethod) {
-        this.duelConfig.kickMethod = partial.kickMethod;
+    const rawKickMethod = partial.kickMethod as string | undefined;
+    if (rawKickMethod === 'loop_tail' || rawKickMethod === 'parallel' || rawKickMethod === 'rotary') {
+      const normalizedMethod: KickMethod = rawKickMethod === 'rotary' ? 'rotary' : 'loop_tail';
+      if (this.duelConfig.kickMethod !== normalizedMethod) {
+        this.duelConfig.kickMethod = normalizedMethod;
         changed = true;
         kickMethodChanged = true;
+      }
+    }
+    if (typeof partial.loopTailBurstLoops === 'number' && Number.isFinite(partial.loopTailBurstLoops)) {
+      const nextBurst = Math.max(1, Math.min(500, Math.floor(partial.loopTailBurstLoops)));
+      if (this.duelConfig.loopTailBurstLoops !== nextBurst) {
+        this.duelConfig.loopTailBurstLoops = nextBurst;
+        changed = true;
+      }
+    }
+    if (typeof partial.loopTailDelayMs === 'number' && Number.isFinite(partial.loopTailDelayMs)) {
+      const nextTailDelay = Math.max(0, Math.min(3_000, this.roundTenths(partial.loopTailDelayMs)));
+      if (this.duelConfig.loopTailDelayMs !== nextTailDelay) {
+        this.duelConfig.loopTailDelayMs = nextTailDelay;
+        changed = true;
       }
     }
     if (typeof partial.socketDelayApply === 'number' && Number.isFinite(partial.socketDelayApply)) {
