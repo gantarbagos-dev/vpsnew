@@ -540,6 +540,8 @@ export class MigBotEngine {
   }> = [];
   private deferredJobPolls: Array<{ botId: string; jobId: string }> = [];
   private activeKickSleepCleanups = new Set<() => void>();
+  private activeTailSleepCleanups = new Set<() => void>();
+  private tailThreatEpoch = 0;
   private jobPollTimers = new Set<ReturnType<typeof setTimeout>>();
   private participantsFetchState = new Map<
     string,
@@ -1144,7 +1146,27 @@ export class MigBotEngine {
       observedBy,
       perfMs: kickedPerfMs,
     });
+    if (side === 'squad') {
+      this.wakeTailForThreat(cleanRoom);
+    }
     this.scheduleBroadcast();
+  }
+
+  private wakeTailForThreat(room?: string): void {
+    if (!this.duelRun.running) return;
+    const configuredLower = this.duelConfig.arenaRoom.trim().toLowerCase();
+    const cleanLower = (room ?? '').trim().toLowerCase();
+    if (configuredLower && cleanLower && configuredLower !== cleanLower) {
+      return;
+    }
+    this.tailThreatEpoch += 1;
+    if (this.activeTailSleepCleanups.size > 0) {
+      const wakeups = Array.from(this.activeTailSleepCleanups);
+      this.activeTailSleepCleanups.clear();
+      for (const wake of wakeups) {
+        wake();
+      }
+    }
   }
 
   private matchesExactUsername(text: string, username: string): boolean {
@@ -3308,6 +3330,9 @@ export class MigBotEngine {
       if (!explicitActive) {
         return;
       }
+      if (this.duelRun.running) {
+        this.wakeTailForThreat(room);
+      }
 
       const oneWayNetMs = this.getReliableOneWayNetMs(bot);
       const packetServerTimeMs = extractFrameServerTimeMs(data, inner, kickObj, stateObj, msg);
@@ -3968,6 +3993,17 @@ export class MigBotEngine {
       ) {
         bot.joinedRooms.add(room);
         bot.kickedFromRooms.delete(room.toLowerCase());
+      } else if (eventType === 'room.joined' && username && isConfiguredRoom) {
+        const joinedLower = username.trim().toLowerCase();
+        if (this.kickedTargets.delete(joinedLower)) {
+          this.scheduleBroadcast();
+        }
+        if (
+          this.duelRun.running &&
+          this.duelConfig.targets.some((t) => t.toLowerCase() === joinedLower)
+        ) {
+          this.wakeTailForThreat(room);
+        }
       } else if (
         (eventType === 'room.left' || eventType === 'room.kicked') &&
         ((!username && eventType === 'room.kicked') ||
@@ -4712,7 +4748,11 @@ export class MigBotEngine {
     }
   }
 
-  private cancellableSleep(ms: number, runToken: number): Promise<void> {
+  private cancellableSleep(
+    ms: number,
+    runToken: number,
+    isTailSleep = false
+  ): Promise<void> {
     if (this.cancelKickRun || runToken !== this.kickRunToken) {
       return Promise.resolve();
     }
@@ -4742,9 +4782,11 @@ export class MigBotEngine {
               cancelBgTimer = null;
             }
             this.activeKickSleepCleanups.delete(finish);
+            if (isTailSleep) this.activeTailSleepCleanups.delete(finish);
             resolve();
           };
           this.activeKickSleepCleanups.add(finish);
+          if (isTailSleep) this.activeTailSleepCleanups.add(finish);
           const settlePrecise = () => {
             if (done || this.cancelKickRun || runToken !== this.kickRunToken) {
               finish();
@@ -4782,9 +4824,11 @@ export class MigBotEngine {
           if (done) return;
           done = true;
           this.activeKickSleepCleanups.delete(finish);
+          if (isTailSleep) this.activeTailSleepCleanups.delete(finish);
           resolve();
         };
         this.activeKickSleepCleanups.add(finish);
+        if (isTailSleep) this.activeTailSleepCleanups.add(finish);
         const step = () => {
           if (done || this.cancelKickRun || runToken !== this.kickRunToken) {
             finish();
@@ -4841,9 +4885,11 @@ export class MigBotEngine {
             ch = null;
           }
           this.activeKickSleepCleanups.delete(finish);
+          if (isTailSleep) this.activeTailSleepCleanups.delete(finish);
           resolve();
         };
         this.activeKickSleepCleanups.add(finish);
+        if (isTailSleep) this.activeTailSleepCleanups.add(finish);
 
         const startMicroHops = () => {
           if (done || this.cancelKickRun || runToken !== this.kickRunToken || getPerfNow() >= deadline) {
@@ -4927,9 +4973,11 @@ export class MigBotEngine {
           cancelBgTimer = null;
         }
         this.activeKickSleepCleanups.delete(cleanup);
+        if (isTailSleep) this.activeTailSleepCleanups.delete(cleanup);
         resolve();
       };
       this.activeKickSleepCleanups.add(cleanup);
+      if (isTailSleep) this.activeTailSleepCleanups.add(cleanup);
       cancelBgTimer = scheduleBgSafeTimeout(cleanup, targetMs);
     });
   }
@@ -4991,6 +5039,7 @@ export class MigBotEngine {
       cleanup();
     }
     this.activeKickSleepCleanups.clear();
+    this.activeTailSleepCleanups.clear();
     this.clearAllJobPollTimers();
     this.pendingKickMeta.clear();
     this.finalizeActiveDuelSession();
@@ -5162,6 +5211,8 @@ export class MigBotEngine {
       cleanup();
     }
     this.activeKickSleepCleanups.clear();
+    this.activeTailSleepCleanups.clear();
+    this.tailThreatEpoch = 0;
     this.clearAllJobPollTimers();
     if (this.broadcastTimer) {
       clearTimeout(this.broadcastTimer);
@@ -5373,9 +5424,17 @@ export class MigBotEngine {
       let targetStepCount = 0;
       let rotaryStartIdx = fastestBotIdx;
       let scheduledServerOffsetMs = 0;
+      let tailSurgeUntilLoop = 0;
+      let lastHandledThreatEpoch = this.tailThreatEpoch;
 
       for (let loop = 1; loop <= totalLoops; loop++) {
         if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+
+        if (this.tailThreatEpoch !== lastHandledThreatEpoch) {
+          lastHandledThreatEpoch = this.tailThreatEpoch;
+          tailSurgeUntilLoop = Math.min(totalLoops, Math.max(tailSurgeUntilLoop, loop + 2));
+          scheduledServerOffsetMs = Math.max(0, getPerfNow() - anchorPerfMs);
+        }
 
         const activeBotsForLoop = readyBots.filter(
           (b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower)
@@ -5399,7 +5458,163 @@ export class MigBotEngine {
           this.scheduleBroadcast();
         }
 
-        let sentAnyInLoop = false;
+        const isBurstOrSurge = !isLoopTail || loop <= tailBurstLoops || loop <= tailSurgeUntilLoop;
+        const useStaggeredTailWave =
+          isLoopTail && loop > tailBurstLoops && loop > tailSurgeUntilLoop && tailDelayMs > 0;
+
+        if (useStaggeredTailWave) {
+          const startBotIdx = rotaryStartIdx % loopBotCount;
+          rotaryStartIdx = (rotaryStartIdx + 1) % loopBotCount;
+          const baseTailSliceMs = tailDelayMs / Math.max(1, loopBotCount);
+
+          for (let sOffset = 0; sOffset < loopBotCount; sOffset++) {
+            if (this.cancelKickRun || runToken !== this.kickRunToken) break;
+            if (!rawTargets.some((t) => !this.isTargetKicked(t))) break;
+
+            if (this.tailThreatEpoch !== lastHandledThreatEpoch) {
+              lastHandledThreatEpoch = this.tailThreatEpoch;
+              tailSurgeUntilLoop = Math.min(totalLoops, Math.max(tailSurgeUntilLoop, loop + 2));
+              scheduledServerOffsetMs = Math.max(0, getPerfNow() - anchorPerfMs);
+            }
+
+            const bot = activeBotsForLoop[(startBotIdx + sOffset) % loopBotCount];
+            if (!bot || bot.status !== 'ready' || bot.kickedFromRooms.has(roomLower)) {
+              continue;
+            }
+
+            if (this.getSocketRateLimitWaitMs(bot) > 0) {
+              await this.waitForSocketKickRateLimit(bot, runToken);
+              if (
+                this.cancelKickRun ||
+                runToken !== this.kickRunToken ||
+                bot.status !== 'ready' ||
+                bot.kickedFromRooms.has(roomLower)
+              ) {
+                continue;
+              }
+            }
+
+            const waveTargets = orderedTargets.filter((t) => !this.isTargetKicked(t));
+            if (waveTargets.length === 0) break;
+
+            let sentInBotWave = false;
+            for (let tIdx = 0; tIdx < waveTargets.length; tIdx++) {
+              if (
+                this.cancelKickRun ||
+                runToken !== this.kickRunToken ||
+                bot.status !== 'ready' ||
+                bot.kickedFromRooms.has(roomLower)
+              ) {
+                break;
+              }
+              const target = waveTargets[tIdx];
+              if (!target || this.isTargetKicked(target)) continue;
+
+              const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
+              const targetSendPerfMs = anchorPerfMs + scheduledServerOffsetMs - botLeadMs;
+              const stepWaitMs = targetSendPerfMs - getPerfNow();
+              const isTailPacingWait = loop > tailSurgeUntilLoop;
+              if (stepWaitMs > 0.2) {
+                await this.cancellableSleep(stepWaitMs, runToken, isTailPacingWait);
+                if (this.tailThreatEpoch !== lastHandledThreatEpoch) {
+                  lastHandledThreatEpoch = this.tailThreatEpoch;
+                  scheduledServerOffsetMs = Math.max(0, getPerfNow() - anchorPerfMs);
+                  tailSurgeUntilLoop = Math.min(totalLoops, Math.max(tailSurgeUntilLoop, loop + 2));
+                }
+                if (
+                  this.cancelKickRun ||
+                  runToken !== this.kickRunToken ||
+                  bot.status !== 'ready' ||
+                  bot.kickedFromRooms.has(roomLower) ||
+                  this.isTargetKicked(target)
+                ) {
+                  continue;
+                }
+              }
+
+              if (this.getSocketRateLimitWaitMs(bot) > 0) {
+                await this.waitForSocketKickRateLimit(bot, runToken);
+                if (
+                  this.cancelKickRun ||
+                  runToken !== this.kickRunToken ||
+                  bot.status !== 'ready' ||
+                  bot.kickedFromRooms.has(roomLower) ||
+                  this.isTargetKicked(target)
+                ) {
+                  continue;
+                }
+              }
+
+              let kicked = false;
+              try {
+                this.kickSingle(bot.id, room, target, prebuiltKickFrames.get(target));
+                this.duelRun.sent += 1;
+                kicked = true;
+                sentInBotWave = true;
+              } catch {
+                // skip
+              }
+
+              if (!kicked || this.cancelKickRun || runToken !== this.kickRunToken) {
+                continue;
+              }
+
+              socketStepCount += 1;
+              targetStepCount += 1;
+
+              const actualServerOffset = getPerfNow() + botLeadMs - anchorPerfMs;
+              if (actualServerOffset > scheduledServerOffsetMs + 8) {
+                scheduledServerOffsetMs = actualServerOffset;
+              }
+
+              if (tIdx < waveTargets.length - 1) {
+                const appliedTargetStep =
+                  targetDelay > 0 && targetStepCount % targetApplyEvery === 0 ? targetDelay : 0;
+                const appliedSockStep =
+                  sockDelay > 0 && socketStepCount % socketApplyEvery === 0 ? sockDelay : 0;
+                const intraWaveDelay = Math.max(appliedTargetStep, appliedSockStep);
+                if (intraWaveDelay > 0) {
+                  scheduledServerOffsetMs += intraWaveDelay;
+                }
+              }
+            }
+
+            if (this.tailThreatEpoch !== lastHandledThreatEpoch) {
+              lastHandledThreatEpoch = this.tailThreatEpoch;
+              tailSurgeUntilLoop = Math.min(totalLoops, Math.max(tailSurgeUntilLoop, loop + 2));
+              scheduledServerOffsetMs = Math.max(0, getPerfNow() - anchorPerfMs);
+            }
+
+            if (
+              sentInBotWave &&
+              loop > tailSurgeUntilLoop &&
+              !this.cancelKickRun &&
+              runToken === this.kickRunToken
+            ) {
+              let hasMoreBotsInLoop = false;
+              for (let nextS = sOffset + 1; nextS < loopBotCount; nextS++) {
+                const cand = activeBotsForLoop[(startBotIdx + nextS) % loopBotCount];
+                if (cand && cand.status === 'ready' && !cand.kickedFromRooms.has(roomLower)) {
+                  hasMoreBotsInLoop = true;
+                  break;
+                }
+              }
+              const hasMoreLoopsAfter =
+                loop < totalLoops &&
+                rawTargets.some((cand) => !this.isTargetKicked(cand)) &&
+                activeBotsForLoop.some((b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower));
+
+              if (hasMoreBotsInLoop || hasMoreLoopsAfter) {
+                const smoothPaceMs = this.getSocketSmoothRatePaceMs(bot) / Math.max(1, loopBotCount);
+                const sliceStepMs = Math.max(baseTailSliceMs, smoothPaceMs);
+                if (sliceStepMs > 0) {
+                  scheduledServerOffsetMs += sliceStepMs;
+                }
+              }
+            }
+          }
+          continue;
+        }
 
         for (let tIdx = 0; tIdx < targetCount; tIdx++) {
           if (this.cancelKickRun || runToken !== this.kickRunToken) break;
@@ -5444,7 +5659,7 @@ export class MigBotEngine {
             const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
             const targetSendPerfMs = anchorPerfMs + scheduledServerOffsetMs - botLeadMs;
             const stepWaitMs = targetSendPerfMs - getPerfNow();
-            if (stepWaitMs > 0.1) {
+            if (stepWaitMs > 0.2) {
               await this.cancellableSleep(stepWaitMs, runToken);
               if (
                 this.cancelKickRun ||
@@ -5476,7 +5691,6 @@ export class MigBotEngine {
               this.duelRun.sent += 1;
               kicked = true;
               sentAnyForTarget = true;
-              sentAnyInLoop = true;
             } catch {
               // skip
             }
@@ -5488,12 +5702,14 @@ export class MigBotEngine {
             socketStepCount += 1;
 
             const actualServerOffset = getPerfNow() + botLeadMs - anchorPerfMs;
-            if (actualServerOffset > scheduledServerOffsetMs + 3) {
+            const jitterCatchupTolerance = isBurstOrSurge ? 10 : 3;
+            if (actualServerOffset > scheduledServerOffsetMs + jitterCatchupTolerance) {
               scheduledServerOffsetMs = actualServerOffset;
             }
 
             if (hasMoreOnTargetAfterThis) {
-              const smoothPaceMs = loop > 1 ? this.getSocketSmoothRatePaceMs(bot) : 0;
+              const applySmoothInStep = !isLoopTail && loop > 1;
+              const smoothPaceMs = applySmoothInStep ? this.getSocketSmoothRatePaceMs(bot) : 0;
               const appliedSockStep =
                 sockDelay > 0 && socketStepCount % socketApplyEvery === 0 ? sockDelay : 0;
               const effectiveStepDelay = Math.max(appliedSockStep, smoothPaceMs);
@@ -5553,14 +5769,11 @@ export class MigBotEngine {
             }
           }
 
-          const willApplyTailPauseAtEndOfLoop =
-            !hasMoreTargetsInLoop && isLoopTail && loop >= tailBurstLoops && tailDelayMs > 0;
-
           if (
             sentAnyForTarget &&
             !this.cancelKickRun &&
             runToken === this.kickRunToken &&
-            (hasMoreTargetsInLoop || (hasMoreLoops && !willApplyTailPauseAtEndOfLoop))
+            (hasMoreTargetsInLoop || hasMoreLoops)
           ) {
             targetStepCount += 1;
             const configuredBoundaryDelay =
@@ -5570,7 +5783,7 @@ export class MigBotEngine {
                   ? sockDelay
                   : 0;
             let smoothBoundaryDelay = 0;
-            if (loop > 1 && loopBotCount > 0) {
+            if (!isLoopTail && loop > 1 && loopBotCount > 0) {
               for (const b of activeBotsForLoop) {
                 const p = this.getSocketSmoothRatePaceMs(b);
                 if (p > smoothBoundaryDelay) smoothBoundaryDelay = p;
@@ -5582,27 +5795,6 @@ export class MigBotEngine {
               scheduledServerOffsetMs += finalBoundaryDelay;
             }
           }
-        }
-
-        if (
-          isLoopTail &&
-          sentAnyInLoop &&
-          loop >= tailBurstLoops &&
-          loop < totalLoops &&
-          tailDelayMs > 0 &&
-          !this.cancelKickRun &&
-          runToken === this.kickRunToken &&
-          rawTargets.some((t) => !this.isTargetKicked(t))
-        ) {
-          let smoothLoopTailMs = 0;
-          if (loopBotCount > 0) {
-            for (const b of activeBotsForLoop) {
-              const p = this.getSocketSmoothRatePaceMs(b);
-              if (p > smoothLoopTailMs) smoothLoopTailMs = p;
-            }
-            smoothLoopTailMs = smoothLoopTailMs / loopBotCount;
-          }
-          scheduledServerOffsetMs += Math.max(tailDelayMs, smoothLoopTailMs);
         }
       }
     }
