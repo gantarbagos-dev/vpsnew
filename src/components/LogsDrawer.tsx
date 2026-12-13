@@ -54,8 +54,8 @@ export const LogsDrawer: React.FC<LogsDrawerProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-xs">
-      <div className={`flex h-full w-full max-w-xl flex-col border-l shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}>
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/80">
+      <div className={`flex h-full w-full max-w-xl flex-col border-l shadow-lg ${theme.cardBg} ${theme.cardBorder}`}>
         <div className={`flex items-center justify-between border-b px-5 py-4 ${theme.cardBorder}`}>
           <div className="flex items-center gap-2">
             <button

@@ -48,9 +48,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ theme, fullW
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
             <div
-              className={`w-full max-w-sm rounded-2xl border p-6 shadow-2xl space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
+              className={`w-full max-w-sm rounded-2xl border p-6 shadow-lg space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
             >
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-base font-bold">Install MIGSOCKNEW di iPhone / iPad</h3>

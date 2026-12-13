@@ -297,19 +297,19 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
   return (
     <div
-      className={`min-h-screen flex items-center justify-center px-4 py-8 transition-colors ${theme.pageBg}`}
+      className={`min-h-screen flex items-center justify-center px-4 py-8 ${theme.pageBg}`}
     >
       <div className="w-full max-w-md space-y-5">
         <div
-          className={`rounded-3xl border p-6 sm:p-8 shadow-2xl space-y-6 ${theme.cardBg} ${theme.cardBorder}`}
+          className={`rounded-3xl border p-6 sm:p-8 shadow-lg space-y-6 ${theme.cardBg} ${theme.cardBorder}`}
         >
           {/* Logo Header */}
           <div className="flex flex-col items-center text-center space-y-3">
-            <div className="relative flex h-28 w-28 sm:h-32 sm:w-32 items-center justify-center rounded-3xl border border-sky-500/40 bg-[#070D1A] p-2 shadow-[0_0_35px_rgba(56,189,248,0.2)] overflow-hidden">
+            <div className="relative flex h-28 w-28 sm:h-32 sm:w-32 items-center justify-center rounded-3xl border border-sky-500/40 bg-[#070D1A] p-2 overflow-hidden">
               <img
                 src="/assets/aistudio/logo_e4115f8f.webp"
                 alt="MigSock Logo"
-                className="h-full w-full object-contain drop-shadow-[0_4px_14px_rgba(56,189,248,0.4)]"
+                className="h-full w-full object-contain"
               />
             </div>
             <div>
@@ -370,7 +370,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                     }
                   }
                 }}
-                className={`group flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 disabled:opacity-50 ${
+                className={`group flex min-h-[50px] w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 disabled:opacity-50 ${
                   comboOpen
                     ? 'border-sky-500 ring-2 ring-sky-500/20'
                     : `${theme.inputBorder} hover:border-sky-500/60`
@@ -409,7 +409,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
               {comboOpen && (
                 <div
-                  className={`absolute left-0 right-0 top-full z-30 mt-2 overflow-hidden rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
+                  className={`absolute left-0 right-0 top-full z-30 mt-2 overflow-hidden rounded-2xl border shadow-lg ${theme.cardBg} ${theme.cardBorder}`}
                 >
                   {/* Search Filter */}
                   <div className={`border-b px-2.5 py-2 ${theme.cardBorder}`}>
@@ -640,7 +640,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
             <button
               type="submit"
               disabled={submitting || !password}
-              className={`flex w-full items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-extrabold tracking-wider uppercase transition-all disabled:opacity-45 ${theme.limeBtn}`}
+              className={`flex w-full items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-extrabold tracking-wider uppercase transition-colors disabled:opacity-45 ${theme.limeBtn}`}
             >
               {submitting ? (
                 <>

@@ -407,9 +407,9 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4">
       <div
-        className={`flex max-h-[92vh] w-full max-w-lg flex-col rounded-2xl border shadow-2xl overflow-hidden ${theme.cardBg} ${theme.cardBorder}`}
+        className={`flex max-h-[92vh] w-full max-w-lg flex-col rounded-2xl border shadow-lg overflow-hidden ${theme.cardBg} ${theme.cardBorder}`}
       >
         <div className={`flex shrink-0 items-center justify-between border-b px-4 sm:px-5 py-3.5 sm:py-4 ${theme.cardBorder}`}>
           <div className="flex items-center gap-2 min-w-0">
@@ -514,7 +514,7 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('users')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-all ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-colors ${
                 activeTab === 'users' ? theme.limeBtn : theme.tabInactive
               }`}
             >
@@ -524,7 +524,7 @@ export const AccessManagerModal: React.FC<AccessManagerModalProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('devices')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-all ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider transition-colors ${
                 activeTab === 'devices' ? theme.limeBtn : theme.tabInactive
               }`}
             >

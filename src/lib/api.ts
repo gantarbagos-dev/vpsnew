@@ -162,18 +162,24 @@ export async function apiRequest<T = unknown>(
   return data;
 }
 
+let inFlightRefreshPromise: Promise<EngineSnapshot | null> | null = null;
+
 export async function refreshEngineSnapshot(): Promise<EngineSnapshot | null> {
   if (!inMemoryAuthToken) return null;
-  try {
-    const snap = await apiRequest<EngineSnapshot>('/api/state', 'GET');
-    if (snap && Array.isArray(snap.bots)) {
-      pushEngineSnapshot(snap);
-      return snap;
-    }
-  } catch {
-    // ignore transient refresh failure
-  }
-  return null;
+  if (inFlightRefreshPromise) return inFlightRefreshPromise;
+  inFlightRefreshPromise = apiRequest<EngineSnapshot>('/api/state', 'GET')
+    .then((snap) => {
+      if (snap && Array.isArray(snap.bots)) {
+        pushEngineSnapshot(snap);
+        return snap;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inFlightRefreshPromise = null;
+    });
+  return inFlightRefreshPromise;
 }
 
 const EMPTY_SNAPSHOT: EngineSnapshot = {
@@ -211,24 +217,6 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     targetsKickedObserved: 0,
     squadRejoins: 0,
   },
-  calibration: {
-    running: false,
-    phase: 'idle',
-    statusMessage: '',
-    currentBatchSize: 0,
-    maxCleanBatch: 0,
-    detectedLimit: null,
-    appliedLimit: null,
-    totalSent: 0,
-    totalQueued: 0,
-    rateLimitHits: 0,
-    rttMs: null,
-    socketLoggedOut: true,
-    startedAtMs: null,
-    finishedAtMs: null,
-    error: null,
-    steps: [],
-  },
   kickedTargets: [],
   kickCountdown: {
     active: false,
@@ -263,11 +251,15 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
 };
 
 export function useMigEngine(enabled: boolean, authToken: string | null) {
-  const [snapshot, setSnapshot] = useState<EngineSnapshot>(EMPTY_SNAPSHOT);
-  const [snapshotReceivedAtPerf, setSnapshotReceivedAtPerf] = useState<number>(() =>
-    performance.now()
-  );
-  const [snapshotReceivedAtWall, setSnapshotReceivedAtWall] = useState<number>(() => Date.now());
+  const [snapshotState, setSnapshotState] = useState<{
+    snapshot: EngineSnapshot;
+    receivedAtPerf: number;
+    receivedAtWall: number;
+  }>(() => ({
+    snapshot: EMPTY_SNAPSHOT,
+    receivedAtPerf: performance.now(),
+    receivedAtWall: Date.now(),
+  }));
   const [bridgeConnected, setBridgeConnected] = useState(false);
   const [loading, setLoading] = useState(false);
   const wsOpenRef = useRef(false);
@@ -283,7 +275,11 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       lastWsSnapshotAtWallRef.current = 0;
       lastAppliedInstanceIdRef.current = null;
       lastAppliedSeqRef.current = 0;
-      setSnapshot(EMPTY_SNAPSHOT);
+      setSnapshotState({
+        snapshot: EMPTY_SNAPSHOT,
+        receivedAtPerf: performance.now(),
+        receivedAtWall: Date.now(),
+      });
       setBridgeConnected(false);
       setLoading(false);
       return;
@@ -304,9 +300,11 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
         lastAppliedInstanceIdRef.current = snap.engineInstanceId;
         lastAppliedSeqRef.current = snap.snapshotSeq;
       }
-      setSnapshotReceivedAtPerf(recvPerf);
-      setSnapshotReceivedAtWall(recvWall);
-      setSnapshot(snap);
+      setSnapshotState({
+        snapshot: snap,
+        receivedAtPerf: recvPerf,
+        receivedAtWall: recvWall,
+      });
     };
 
     snapshotListeners.add(applySnapshot);
@@ -554,14 +552,14 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
     };
   }, [enabled, authToken]);
 
+  const snapshot = snapshotState.snapshot;
   const hasPendingTransition =
     snapshot.bots.some((b) => b.status === 'connecting' || b.status === 'authenticating') ||
     snapshot.bankBot?.status === 'connecting' ||
     snapshot.bankBot?.status === 'authenticating' ||
     snapshot.duelRun.running ||
     snapshot.flatRun.running ||
-    snapshot.kickCountdown.active ||
-    Boolean(snapshot.calibration?.running);
+    snapshot.kickCountdown.active;
 
   const hasReadySession =
     snapshot.bots.some((b) => b.status === 'ready') || snapshot.bankBot?.status === 'ready';
@@ -663,8 +661,8 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
 
   return {
     snapshot,
-    snapshotReceivedAtPerf,
-    snapshotReceivedAtWall,
+    snapshotReceivedAtPerf: snapshotState.receivedAtPerf,
+    snapshotReceivedAtWall: snapshotState.receivedAtWall,
     bridgeConnected,
     loading,
   };

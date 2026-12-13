@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Settings,
   Swords,
@@ -309,9 +309,14 @@ function MigSockAppInner() {
     localStorage.setItem('migsock_ui_theme', themeId);
   }, [themeId, theme.isDark]);
 
+  const slotsPopulatedRef = useRef(false);
+  useEffect(() => {
+    slotsPopulatedRef.current = slots.some((s) => s.username.trim().length > 0);
+  }, [slots]);
+
   // Sync slots from already-connected backend bots on initial load
   useEffect(() => {
-    if (snapshot.bots.length === 0) return;
+    if (snapshot.bots.length === 0 || slotsPopulatedRef.current) return;
     setSlots((prev) => {
       const hasAnyInput = prev.some((s) => s.username.trim());
       if (hasAnyInput) return prev;
@@ -419,16 +424,16 @@ function MigSockAppInner() {
   }
 
   return (
-    <div className={`min-h-screen transition-colors ${theme.pageBg}`}>
+    <div className={`min-h-screen ${theme.pageBg}`}>
       <div className="mx-auto w-full max-w-[1100px] px-3 py-4 sm:px-6 sm:py-6 space-y-4">
         {/* Top Brand Header Card */}
         <header className={`flex items-center justify-between gap-2.5 sm:gap-4 rounded-2xl border px-3 py-2.5 sm:px-4 sm:py-3 ${theme.cardBg} ${theme.cardBorder}`}>
           <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
-            <div className="flex h-14 w-14 sm:h-20 sm:w-20 shrink-0 items-center justify-center rounded-2xl border border-sky-500/30 bg-[#0A111F] p-1 shadow-inner overflow-hidden">
+            <div className="flex h-14 w-14 sm:h-20 sm:w-20 shrink-0 items-center justify-center rounded-2xl border border-sky-500/30 bg-[#0A111F] p-1 overflow-hidden">
               <img
                 src="/assets/aistudio/logo_e4115f8f.webp"
                 alt="MigSock Logo"
-                className="h-full w-full object-contain drop-shadow-[0_2px_8px_rgba(56,189,248,0.3)]"
+                className="h-full w-full object-contain"
               />
             </div>
             <div className="min-w-0">
@@ -483,7 +488,7 @@ function MigSockAppInner() {
           <button
             type="button"
             onClick={() => setActiveTab('setting')}
-            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-all whitespace-nowrap shrink-0 ${
+            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'setting' ? theme.limeBtn : theme.tabInactive
             }`}
           >
@@ -494,7 +499,7 @@ function MigSockAppInner() {
           <button
             type="button"
             onClick={() => setActiveTab('duel')}
-            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-all whitespace-nowrap shrink-0 ${
+            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'duel' ? theme.limeBtn : theme.tabInactive
             }`}
           >
@@ -505,7 +510,7 @@ function MigSockAppInner() {
           <button
             type="button"
             onClick={() => setActiveTab('flat')}
-            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-all whitespace-nowrap shrink-0 ${
+            className={`flex items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'flat' ? theme.limeBtn : theme.tabInactive
             }`}
           >
@@ -559,7 +564,7 @@ function MigSockAppInner() {
       {toast && (
         <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-[60] sm:max-w-sm">
           <div
-            className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs shadow-2xl ${
+            className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs shadow-lg ${
               toast.type === 'success'
                 ? 'border-emerald-700/80 bg-[#0D1E19] text-emerald-200'
                 : 'border-rose-700/80 bg-[#231116] text-rose-200'

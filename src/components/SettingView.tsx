@@ -353,7 +353,7 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
           title={bot.status}
           className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-amber-500/40 bg-amber-500/20"
         >
-          <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse" />
+          <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />
         </span>
       );
     }
@@ -567,7 +567,7 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
               </div>
             </div>
 
-            <div className={`max-h-[540px] divide-y overflow-y-auto ${theme.cardBorder}`}>
+            <div className={`max-h-[540px] divide-y overflow-y-auto migsock-list-opt ${theme.cardBorder}`}>
               {slots.map((slot) => {
                 const bot =
                   botBySlotOrUser.map.get(slot.slotIndex) ??
@@ -657,9 +657,9 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
       </div>
 
       {loadModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
+            className={`w-full max-w-md rounded-2xl border p-5 shadow-lg space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-sm font-bold uppercase tracking-wider">

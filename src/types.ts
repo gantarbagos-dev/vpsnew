@@ -202,6 +202,8 @@ export interface DuelAnalysisRecommendation {
   firstBurstVotes?: number;
   firstBurstLoops?: number;
   estimatedLoop1Ms?: number;
+  usedEstimatedLoop1Ms?: number;
+  usedExpectedPostZeroArrivalMs?: number | null;
   sustainableDelaySocketMs?: number;
   estKicksPer500ms?: number;
   rateLimitWaitsCount?: number;
@@ -245,45 +247,6 @@ export interface DuelAnalysisReport {
   recommendation: DuelAnalysisRecommendation;
 }
 
-export type CalibrationPhase =
-  | 'idle'
-  | 'connecting'
-  | 'authenticating'
-  | 'joining_room'
-  | 'probing'
-  | 'completed'
-  | 'cancelled'
-  | 'error';
-
-export interface CalibrationStepResult {
-  step: number;
-  batchSize: number;
-  sent: number;
-  queued: number;
-  rateLimited: number;
-  durationMs: number;
-  status: 'passed' | 'limit_hit' | 'stopped';
-}
-
-export interface CalibrationState {
-  running: boolean;
-  phase: CalibrationPhase;
-  statusMessage: string;
-  currentBatchSize: number;
-  maxCleanBatch: number;
-  detectedLimit: number | null;
-  appliedLimit: number | null;
-  totalSent: number;
-  totalQueued: number;
-  rateLimitHits: number;
-  rttMs: number | null;
-  socketLoggedOut: boolean;
-  startedAtMs: number | null;
-  finishedAtMs: number | null;
-  error: string | null;
-  steps: CalibrationStepResult[];
-}
-
 export interface EngineSnapshot {
   engineInstanceId?: string;
   snapshotSeq?: number;
@@ -292,7 +255,6 @@ export interface EngineSnapshot {
   duelConfig: DuelKickSettings;
   duelRun: DuelRunStatus;
   duelStats: DuelStats;
-  calibration: CalibrationState;
   kickedTargets: string[];
   kickCountdown: KickCountdownState;
   lastDuelAnalysis: DuelAnalysisReport | null;

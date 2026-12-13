@@ -12,6 +12,11 @@
     font-family: var(--font-sans);
     background-color: #0B0F17;
     color: #F1F5F9;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, input, select, textarea, a {
+    touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {
@@ -26,6 +31,15 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.migsock-list-opt {
+  contain: layout style;
+}
+
+.migsock-list-opt > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
 }
 
 /* Subtle slim scrollbar for dense telemetry lists */

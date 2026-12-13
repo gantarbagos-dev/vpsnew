@@ -17,7 +17,6 @@ import {
   CheckCircle2,
   ShieldAlert,
   Clock,
-  Gauge,
   Loader2,
   Wifi,
   ChevronDown,
@@ -100,7 +99,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [analysOpen, setAnalysOpen] = useState(false);
   const [pingRefreshing, setPingRefreshing] = useState(false);
-  const [kalibrasiOpen, setKalibrasiOpen] = useState(false);
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<Record<string, unknown>>('migsock_kick_presets'))
   );
@@ -206,6 +204,51 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const kickedSet = useMemo(
     () => new Set((snapshot.kickedTargets ?? []).map((t) => t.toLowerCase())),
     [snapshot.kickedTargets]
+  );
+
+  const handleAddTargetRef = useRef<(username: string) => Promise<void>>(async () => {});
+  const userListRows = useMemo(
+    () =>
+      participants.map((p) => {
+        const lower = p.username.toLowerCase();
+        const isSelf = botUserSet.has(lower);
+        const alreadyTarget = targetSet.has(lower);
+        const isKicked = kickedSet.has(lower);
+        return (
+          <button
+            key={p.username}
+            type="button"
+            onClick={() => {
+              if (!isSelf && (!alreadyTarget || isKicked)) {
+                void handleAddTargetRef.current(p.username);
+              }
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs font-mono transition-colors ${
+              isSelf
+                ? theme.isDark
+                  ? 'text-emerald-400/80 cursor-default'
+                  : 'text-emerald-700 font-semibold cursor-default'
+                : isKicked
+                  ? theme.isDark
+                    ? 'bg-rose-950/30 text-rose-300/80'
+                    : 'bg-rose-100 text-rose-700'
+                  : alreadyTarget
+                    ? theme.isDark
+                      ? 'bg-purple-950/30 text-purple-300'
+                      : 'bg-purple-100 text-purple-800'
+                    : theme.isDark
+                      ? 'hover:bg-slate-800/70'
+                      : 'hover:bg-slate-200/70'
+            }`}
+          >
+            <span className={`truncate ${isKicked ? 'line-through' : ''}`}>{p.username}</span>
+            <span className="ml-1 shrink-0 text-[10px] opacity-80">
+              {isSelf ? 'SKUAD' : isKicked ? 'KICKED' : alreadyTarget ? '✓' : '+'}
+            </span>
+          </button>
+        );
+      }),
+    [participants, botUserSet, targetSet, kickedSet, theme]
   );
 
   function resolveLiveRoom(): string {
@@ -545,27 +588,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.targets,
   ]);
 
-  const lastAppliedCalibrationFinishRef = useRef<number | null>(null);
-  useEffect(() => {
-    const cal = snapshot.calibration;
-    if (
-      cal &&
-      cal.phase === 'completed' &&
-      cal.appliedLimit !== null &&
-      cal.finishedAtMs !== null &&
-      cal.finishedAtMs !== lastAppliedCalibrationFinishRef.current
-    ) {
-      lastAppliedCalibrationFinishRef.current = cal.finishedAtMs;
-      const clamped = Math.min(200, Math.max(1, cal.appliedLimit));
-      lastSyncedServerConfigRef.current.kickLimit = clamped;
-      setKickLimit(String(clamped));
-      onNotifyRef.current(
-        'success',
-        `Kalibrasi selesai: KICK LIMIT disetel ke ${clamped}/500ms & WebSocket uji telah logout.`
-      );
-    }
-  }, [snapshot.calibration]);
-
   const analysPingedRef = useRef(false);
   useEffect(() => {
     if (!analysOpen) {
@@ -580,21 +602,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     let cancelled = false;
     setPingRefreshing(true);
     const t1 = window.setTimeout(() => {
-      if (!cancelled) void refreshEngineSnapshot();
-    }, 320);
-    const t2 = window.setTimeout(() => {
       if (!cancelled) {
-        void refreshEngineSnapshot();
-        setPingRefreshing(false);
+        void refreshEngineSnapshot().finally(() => {
+          if (!cancelled) setPingRefreshing(false);
+        });
       }
-    }, 850);
+    }, 650);
     void apiRequest('/api/bots/ping', 'POST', {}).catch(() => {
       if (!cancelled) setPingRefreshing(false);
     });
     return () => {
       cancelled = true;
       clearTimeout(t1);
-      clearTimeout(t2);
     };
   }, [analysOpen, readyBots.length, duelRun.running]);
 
@@ -702,6 +721,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
 
     const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       if (resetGuardRef.current.active) {
         const expired = Date.now() - resetGuardRef.current.requestedAtMs > 1500;
         const newVote = key !== resetGuardRef.current.prevKey;
@@ -724,11 +746,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     };
 
     tick();
-    const rafId =
-      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
-        ? window.requestAnimationFrame(tick)
-        : 0;
-    const intervalId = setInterval(tick, 50);
+    const intervalId = setInterval(tick, 90);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
@@ -740,7 +758,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     window.addEventListener('focus', onVisChange);
 
     return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', onVisChange);
       window.removeEventListener('pageshow', onVisChange);
@@ -866,6 +883,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
     await patchConfig({ targets: next });
   }
+  handleAddTargetRef.current = handleAddTarget;
 
   async function handleUnmarkKicked(username: string) {
     try {
@@ -1134,50 +1152,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   </span>
                 </div>
 
-                <div className="h-52 space-y-1 overflow-y-auto pr-0.5">
+                <div className="h-52 space-y-1 overflow-y-auto pr-0.5 migsock-list-opt">
                   {participants.length === 0 ? (
                     <p className={`pt-16 text-center text-[11px] ${theme.textMuted}`}>
                       Klik LIST USER
                     </p>
                   ) : (
-                    participants.map((p) => {
-                      const isSelf = botUserSet.has(p.username.toLowerCase());
-                      const alreadyTarget = targetSet.has(p.username.toLowerCase());
-                      const isKicked = kickedSet.has(p.username.toLowerCase());
-                      return (
-                        <button
-                          key={p.username}
-                          type="button"
-                          onClick={() => {
-                            if (!isSelf && (!alreadyTarget || isKicked)) {
-                              void handleAddTarget(p.username);
-                            }
-                          }}
-                          className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs font-mono transition-colors ${
-                            isSelf
-                              ? theme.isDark
-                                ? 'text-emerald-400/80 cursor-default'
-                                : 'text-emerald-700 font-semibold cursor-default'
-                              : isKicked
-                                ? theme.isDark
-                                  ? 'bg-rose-950/30 text-rose-300/80'
-                                  : 'bg-rose-100 text-rose-700'
-                                : alreadyTarget
-                                  ? theme.isDark
-                                    ? 'bg-purple-950/30 text-purple-300'
-                                    : 'bg-purple-100 text-purple-800'
-                                  : theme.isDark
-                                    ? 'hover:bg-slate-800/70'
-                                    : 'hover:bg-slate-200/70'
-                          }`}
-                        >
-                          <span className={`truncate ${isKicked ? 'line-through' : ''}`}>{p.username}</span>
-                          <span className="ml-1 shrink-0 text-[10px] opacity-80">
-                            {isSelf ? 'SKUAD' : isKicked ? 'KICKED' : alreadyTarget ? '✓' : '+'}
-                          </span>
-                        </button>
-                      );
-                    })
+                    userListRows
                   )}
                 </div>
               </div>
@@ -1344,11 +1325,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     kickCountdown.active ? 'border-emerald-500/60 text-emerald-400' : `${theme.cardBorder} text-sky-400`
                   }`}
                 >
-                  <Timer className={`h-4 w-4 ${kickCountdown.active ? 'animate-pulse' : ''}`} />
+                  <Timer className="h-4 w-4" />
                 </div>
                 <input
                   ref={autoListInputRef}
-                  type="number"
+                  type={kickCountdown.active ? 'text' : 'number'}
+                  inputMode="numeric"
                   defaultValue={autoListMs}
                   readOnly={kickCountdown.active}
                   onFocus={() => {
@@ -1695,11 +1677,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       setTargetOrder('ascending');
                       void patchConfig({ targetOrder: 'ascending' });
                     }}
-                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-colors ${
                       targetOrder === 'ascending'
                         ? theme.isDark
-                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 shadow-sm'
-                          : 'border-emerald-300 bg-emerald-50 text-emerald-800 shadow-sm'
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                          : 'border-emerald-300 bg-emerald-50 text-emerald-800'
                         : `border-transparent ${theme.textMuted} hover:opacity-90`
                     }`}
                   >
@@ -1717,11 +1699,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       setTargetOrder('descending');
                       void patchConfig({ targetOrder: 'descending' });
                     }}
-                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-colors ${
                       targetOrder === 'descending'
                         ? theme.isDark
-                          ? 'border-amber-500/45 bg-amber-500/15 text-amber-300 shadow-sm'
-                          : 'border-amber-300 bg-amber-50 text-amber-800 shadow-sm'
+                          ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                          : 'border-amber-300 bg-amber-50 text-amber-800'
                         : `border-transparent ${theme.textMuted} hover:opacity-90`
                     }`}
                   >
@@ -1739,11 +1721,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       setTargetOrder('random');
                       void patchConfig({ targetOrder: 'random' });
                     }}
-                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-all ${
+                    className={`flex min-w-0 items-center justify-center gap-1 sm:gap-1.5 rounded-lg border px-1.5 sm:px-2.5 py-2.5 text-[11px] sm:text-xs font-bold tracking-wide transition-colors ${
                       targetOrder === 'random'
                         ? theme.isDark
-                          ? 'border-violet-500/45 bg-violet-500/15 text-violet-300 shadow-sm'
-                          : 'border-violet-300 bg-violet-50 text-violet-800 shadow-sm'
+                          ? 'border-violet-500/45 bg-violet-500/15 text-violet-300'
+                          : 'border-violet-300 bg-violet-50 text-violet-800'
                         : `border-transparent ${theme.textMuted} hover:opacity-90`
                     }`}
                   >
@@ -1780,11 +1762,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         setKickMethod('parallel');
                         void patchConfig({ kickMethod: 'parallel' });
                       }}
-                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-all ${
+                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-colors ${
                         kickMethod === 'parallel'
                           ? theme.isDark
-                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300 shadow-sm'
-                            : 'border-emerald-300 bg-emerald-50 text-emerald-800 shadow-sm'
+                            ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-800'
                           : `border-transparent ${theme.textMuted} hover:opacity-90`
                       }`}
                     >
@@ -1802,11 +1784,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         setKickMethod('rotary');
                         void patchConfig({ kickMethod: 'rotary' });
                       }}
-                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-all ${
+                      className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-colors ${
                         kickMethod === 'rotary'
                           ? theme.isDark
-                            ? 'border-sky-500/45 bg-sky-500/15 text-sky-300 shadow-sm'
-                            : 'border-sky-300 bg-sky-50 text-sky-800 shadow-sm'
+                            ? 'border-sky-500/45 bg-sky-500/15 text-sky-300'
+                            : 'border-sky-300 bg-sky-50 text-sky-800'
                           : `border-transparent ${theme.textMuted} hover:opacity-90`
                       }`}
                     >
@@ -1951,45 +1933,33 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
               </div>
             </div>
 
-            {/* Bottom Execution Bar: KICK ALL + ANALYS + KALIBRASI */}
+            {/* Bottom Execution Bar: KICK ALL + ANALYS (1 row) */}
             <div className="grid grid-cols-12 gap-2 pt-1">
               <button
                 type="button"
                 disabled={busyKey === 'kickall' || busyKey === 'stop'}
                 onClick={() => void handleKickAllOrStop()}
-                className={`col-span-12 flex items-center justify-center gap-2 rounded-xl py-3.5 text-xs font-bold tracking-wider uppercase transition-colors disabled:opacity-50 ${theme.coralBtn}`}
+                className={`col-span-8 flex items-center justify-center gap-2 rounded-xl py-3.5 px-3 text-xs font-bold tracking-wider uppercase whitespace-nowrap transition-colors disabled:opacity-50 ${theme.coralBtn}`}
               >
                 {duelRun.running ? (
                   <>
-                    <Square className="h-4 w-4 fill-current" />
-                    STOP ({duelRun.currentLoop}/{duelRun.totalLoops} · {duelRun.sent})
+                    <Square className="h-4 w-4 fill-current shrink-0" />
+                    <span className="truncate">STOP ({duelRun.currentLoop}/{duelRun.totalLoops} · {duelRun.sent})</span>
                   </>
                 ) : (
                   <>
-                    <Zap className="h-4 w-4" />
-                    KICK ALL
+                    <Zap className="h-4 w-4 shrink-0" />
+                    <span>KICK ALL</span>
                   </>
                 )}
               </button>
               <button
                 type="button"
                 onClick={() => setAnalysOpen(true)}
-                className={`col-span-6 flex items-center justify-center gap-1.5 rounded-xl py-3 text-[11px] font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
+                className={`col-span-4 flex items-center justify-center gap-1.5 rounded-xl py-3.5 px-3 text-xs font-bold tracking-wider uppercase whitespace-nowrap transition-colors ${theme.darkBtn}`}
               >
-                <BarChart3 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <BarChart3 className="h-4 w-4 text-sky-400 shrink-0" />
                 <span>ANALYS</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setKalibrasiOpen(true)}
-                className={`col-span-6 flex items-center justify-center gap-1.5 rounded-xl py-3 text-[11px] font-bold tracking-wider uppercase transition-colors ${theme.darkBtn}`}
-              >
-                {snapshot.calibration?.running ? (
-                  <Loader2 className="h-3.5 w-3.5 text-emerald-400 animate-spin shrink-0" />
-                ) : (
-                  <Gauge className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                )}
-                <span>KALIBRASI</span>
               </button>
             </div>
           </section>
@@ -1997,9 +1967,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       </div>
 
       {loadModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
-            className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
+            className={`w-full max-w-md rounded-2xl border p-5 shadow-lg space-y-4 ${theme.cardBg} ${theme.cardBorder}`}
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-sm font-bold uppercase tracking-wider">
@@ -2126,9 +2096,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         };
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4">
             <div
-              className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
+              className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-2xl border shadow-lg ${theme.cardBg} ${theme.cardBorder}`}
             >
               <div className={`flex items-center justify-between border-b px-4 py-3 ${theme.cardBorder}`}>
                 <div className="flex items-center gap-2">
@@ -2341,111 +2311,162 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     </div>
 
                     {/* Recommendation Card */}
-                    {rec && (
-                      <div className={`rounded-xl border border-emerald-500/35 p-3.5 space-y-3 ${theme.inputBg}`}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <span
-                              className={`text-xs font-bold tracking-wider uppercase ${
-                                theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
-                              }`}
-                            >
-                              REKOMENDASI SETTING DUEL{' '}
-                              <span className="font-mono text-[10px] opacity-85">
-                                ({(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'rotary'
-                                  ? `Rotary /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`
-                                  : 'Pararel'})
-                              </span>
-                            </span>
-                            <div className={`font-mono text-[10px] ${theme.textMuted}`}>
-                              Est. Loop 1:{' '}
-                              <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
-                                {rec.estimatedLoop1Ms ?? '-'} ms
-                              </strong>{' '}
-                              · Laju Aman:{' '}
-                              <strong className={theme.textPrimary}>
-                                ~{rec.estKicksPer500ms ?? '-'} / {rec.kickLimitUsed ?? report.usedConfig.kickLimit} per 500ms
-                              </strong> · Drift:{' '}
-                              <strong className={theme.textPrimary}>{rec.countdownDriftMs} ms</strong>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void applyRecommendedSettings()}
-                            className={`rounded-lg px-3 py-1.5 text-[11px] font-bold uppercase tracking-wide ${theme.emeraldBtn}`}
-                          >
-                            TERAPKAN REKOMENDASI
-                          </button>
-                        </div>
+                    {rec && (() => {
+                      const usedLoop1 = rec.usedEstimatedLoop1Ms;
+                      const recLoop1 = rec.estimatedLoop1Ms;
+                      const loop1Delta =
+                        typeof usedLoop1 === 'number' && typeof recLoop1 === 'number'
+                          ? Math.round((usedLoop1 - recLoop1) * 10) / 10
+                          : 0;
+                      const timerChanged = rec.timerKickAllMs !== report.usedConfig.timerKickAllMs;
+                      const sockChanged = rec.delaySocketMs !== report.usedConfig.delaySocketMs;
+                      const targetChanged = rec.delayTargetMs !== report.usedConfig.delayTargetMs;
+                      const expectedArrival =
+                        rec.expectedPostZeroArrivalMs ??
+                        (typeof rec.minRttMs === 'number' && rec.minRttMs > 0
+                          ? Math.round(Math.max(0.5, rec.minRttMs / 2 - rec.timerKickAllMs) * 10) / 10
+                          : null);
+                      const usedArrival = rec.usedExpectedPostZeroArrivalMs;
+                      const hasArrivalGain =
+                        typeof usedArrival === 'number' &&
+                        typeof expectedArrival === 'number' &&
+                        Math.abs(usedArrival - expectedArrival) >= 0.2;
 
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono tabular-nums">
-                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
-                              TIMER KICKALL
-                            </div>
-                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
-                              <span className="opacity-60 line-through">
-                                {report.usedConfig.timerKickAllMs}ms
+                      return (
+                        <div className={`rounded-xl border border-emerald-500/35 p-3.5 space-y-3 ${theme.inputBg}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <span
+                                className={`text-xs font-bold tracking-wider uppercase ${
+                                  theme.isDark ? 'text-emerald-400' : 'text-emerald-700'
+                                }`}
+                              >
+                                REKOMENDASI SETTING DUEL{' '}
+                                <span className="font-mono text-[10px] opacity-85">
+                                  ({(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'rotary'
+                                    ? `Rotary /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`
+                                    : 'Pararel'})
+                                </span>
                               </span>
-                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                                {rec.timerKickAllMs}ms
-                              </span>
+                              <div className={`font-mono text-[10px] ${theme.textMuted}`}>
+                                Est. Loop 1:{' '}
+                                {loop1Delta > 0.05 && typeof usedLoop1 === 'number' ? (
+                                  <>
+                                    <span className="opacity-65 line-through">{usedLoop1} ms</span>{' '}
+                                    <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                      {recLoop1 ?? '-'} ms
+                                    </strong>{' '}
+                                    <span className={theme.isDark ? 'text-emerald-300' : 'text-emerald-700'}>
+                                      (-{loop1Delta} ms)
+                                    </span>
+                                  </>
+                                ) : (
+                                  <strong className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                    {recLoop1 ?? '-'} ms
+                                  </strong>
+                                )}{' '}
+                                · Laju Aman:{' '}
+                                <strong className={theme.textPrimary}>
+                                  ~{rec.estKicksPer500ms ?? '-'} / {rec.kickLimitUsed ?? report.usedConfig.kickLimit} per 500ms
+                                </strong>{' '}
+                                · Drift: <strong className={theme.textPrimary}>{rec.countdownDriftMs} ms</strong>
+                              </div>
                             </div>
-                            {(() => {
-                              const expectedArrival =
-                                rec.expectedPostZeroArrivalMs ??
-                                (typeof rec.minRttMs === 'number' && rec.minRttMs > 0
-                                  ? Math.round(Math.max(0.5, rec.minRttMs / 2 - rec.timerKickAllMs) * 10) / 10
-                                  : null);
-                              if (expectedArrival === null) return null;
-                              return (
+                            <button
+                              type="button"
+                              onClick={() => void applyRecommendedSettings()}
+                              className={`rounded-lg px-3 py-1.5 text-[11px] font-bold uppercase tracking-wide ${theme.emeraldBtn}`}
+                            >
+                              TERAPKAN REKOMENDASI
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono tabular-nums">
+                            <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                              <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                                TIMER KICKALL
+                              </div>
+                              <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                                {timerChanged && (
+                                  <span className="opacity-60 line-through">
+                                    {report.usedConfig.timerKickAllMs}ms
+                                  </span>
+                                )}
+                                <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                                  {rec.timerKickAllMs}ms
+                                </span>
+                                {!timerChanged && (
+                                  <span className={`text-[9px] uppercase ${theme.textMuted}`}>Optimal</span>
+                                )}
+                              </div>
+                              {expectedArrival !== null && (
                                 <div className={`mt-0.5 text-[9px] ${theme.textMuted}`}>
-                                  Tiba ~+{expectedArrival}ms stlh 0ms
+                                  {hasArrivalGain ? (
+                                    <>
+                                      Tiba ~+{usedArrival}ms →{' '}
+                                      <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                        +{expectedArrival}ms
+                                      </span>{' '}
+                                      stlh 0ms
+                                    </>
+                                  ) : (
+                                    <>Tiba ~+{expectedArrival}ms stlh 0ms</>
+                                  )}
                                   {typeof rec.temporalOneWayJitterMs === 'number'
                                     ? ` · jitter ±${rec.temporalOneWayJitterMs}ms`
                                     : ''}
                                   {rec.serverClockSynced ? ' · synced' : ''}
                                 </div>
-                              );
-                            })()}
+                              )}
+                            </div>
+                            <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                              <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                                DELAY SOCKET
+                              </div>
+                              <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                                {sockChanged && (
+                                  <span className="opacity-60 line-through">
+                                    {report.usedConfig.delaySocketMs}ms
+                                  </span>
+                                )}
+                                <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                                  {rec.delaySocketMs}ms
+                                </span>
+                                {!sockChanged && (
+                                  <span className={`text-[9px] uppercase ${theme.textMuted}`}>Optimal</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                              <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
+                                DELAY TARGET
+                              </div>
+                              <div className="mt-1 flex items-baseline gap-1.5 text-xs">
+                                {targetChanged && (
+                                  <span className="opacity-60 line-through">
+                                    {report.usedConfig.delayTargetMs}ms
+                                  </span>
+                                )}
+                                <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                                  {rec.delayTargetMs}ms
+                                </span>
+                                {!targetChanged && (
+                                  <span className={`text-[9px] uppercase ${theme.textMuted}`}>Optimal</span>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
-                              DELAY SOCKET
-                            </div>
-                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
-                              <span className="opacity-60 line-through">
-                                {report.usedConfig.delaySocketMs}ms
-                              </span>
-                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                                {rec.delaySocketMs}ms
-                              </span>
-                            </div>
-                          </div>
-                          <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                            <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
-                              DELAY TARGET
-                            </div>
-                            <div className="mt-1 flex items-baseline gap-1.5 text-xs">
-                              <span className="opacity-60 line-through">
-                                {report.usedConfig.delayTargetMs}ms
-                              </span>
-                              <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                                {rec.delayTargetMs}ms
-                              </span>
-                            </div>
-                          </div>
-                        </div>
 
-                        {rec.reasons.length > 0 && (
-                          <ul className={`space-y-1 text-[11px] ${theme.textMuted}`}>
-                            {rec.reasons.map((r, idx) => (
-                              <li key={idx}>• {r}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    )}
+                          {rec.reasons.length > 0 && (
+                            <ul className={`space-y-1 text-[11px] ${theme.textMuted}`}>
+                              {rec.reasons.map((r, idx) => (
+                                <li key={idx}>• {r}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Squad Kicked vs Enemy Kicked Side by Side */}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2459,7 +2480,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                             {report.squadKicked.length}/{report.squadTotal}
                           </span>
                         </div>
-                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px] migsock-list-opt">
                           {report.squadKicked.length === 0 ? (
                             <p className={`py-4 text-center ${theme.textMuted}`}>
                               Tidak ada squad ter-kick
@@ -2502,7 +2523,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                             {report.enemyKicked.length}/{report.enemyTotal}
                           </span>
                         </div>
-                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5 font-mono text-[11px] migsock-list-opt">
                           {report.enemyKicked.length === 0 ? (
                             <p className={`py-4 text-center ${theme.textMuted}`}>
                               Belum ada musuh ter-kick
@@ -2549,7 +2570,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           Belum ada kejadian kick tercatat pada sesi ini.
                         </p>
                       ) : (
-                        <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px]">
+                        <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px] migsock-list-opt">
                           {combinedTimeline.map((ev, idx) => {
                             const prevEv = idx > 0 ? combinedTimeline[idx - 1] : null;
                             const stepGapMs =
@@ -2621,248 +2642,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         );
       })()}
 
-      {kalibrasiOpen && (() => {
-        const cal = snapshot.calibration;
-        const phaseLabels: Record<string, string> = {
-          idle: 'SIAP UJI',
-          connecting: 'MEMBUKA WEBSOCKET',
-          authenticating: 'AUTENTIKASI TERSEMBUNYI',
-          joining_room: 'MASUK ROOM UJI',
-          probing: 'PENGUJIAN LIMIT',
-          completed: 'SELESAI & DITERAPKAN',
-          cancelled: 'DIBATALKAN',
-          error: 'GAGAL',
-        };
-        const phaseLabel = phaseLabels[cal.phase] || cal.phase.toUpperCase();
-
-        const startCalibration = async () => {
-          await runBusy('kalibrasi', async () => {
-            await apiRequest('/api/duel/calibrate', 'POST', {
-              preferredRoom: resolveLiveRoom(),
-            });
-            onNotify('success', 'Kalibrasi realtime dimulai pada 1 WebSocket terpisah.');
-          });
-        };
-
-        const stopCalibration = async () => {
-          await runBusy('kalibrasi-stop', async () => {
-            await apiRequest('/api/duel/calibrate/stop', 'POST');
-            onNotify('success', 'Kalibrasi dihentikan & WebSocket uji telah logout.');
-          });
-        };
-
-        return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4 backdrop-blur-sm">
-            <div
-              className={`flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border shadow-2xl ${theme.cardBg} ${theme.cardBorder}`}
-            >
-              <div className={`flex items-center justify-between border-b px-4 py-3 ${theme.cardBorder}`}>
-                <div className="flex items-center gap-2">
-                  <Gauge className="h-4 w-4 text-emerald-400" />
-                  <h3 className="font-display text-sm font-bold uppercase tracking-wider">
-                    KALIBRASI LIMIT REALTIME
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setKalibrasiOpen(false)}
-                  className={`rounded-lg p-1 ${
-                    theme.isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                  aria-label="Tutup Kalibrasi"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="flex-1 space-y-4 overflow-y-auto p-4">
-                {/* Status Banner */}
-                <div
-                  className={`rounded-xl border p-4 space-y-2.5 ${
-                    cal.phase === 'error'
-                      ? theme.isDark
-                        ? 'border-rose-500/45 bg-rose-950/35'
-                        : 'border-rose-300 bg-rose-50'
-                      : cal.phase === 'completed'
-                        ? theme.isDark
-                          ? 'border-emerald-500/45 bg-emerald-950/30'
-                          : 'border-emerald-300 bg-emerald-50'
-                        : theme.isDark
-                          ? 'border-sky-500/35 bg-slate-900/60'
-                          : 'border-sky-300 bg-sky-50/70'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] font-bold uppercase tracking-wider ${
-                        cal.phase === 'error'
-                          ? theme.isDark
-                            ? 'border-rose-500/50 bg-rose-500/20 text-rose-300'
-                            : 'border-rose-300 bg-rose-100 text-rose-800'
-                          : cal.phase === 'completed'
-                            ? theme.isDark
-                              ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
-                              : 'border-emerald-300 bg-emerald-100 text-emerald-800'
-                            : theme.isDark
-                              ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
-                              : 'border-sky-300 bg-sky-100 text-sky-800'
-                      }`}
-                    >
-                      {cal.running ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : cal.phase === 'completed' ? (
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                      ) : cal.phase === 'error' ? (
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                      ) : (
-                        <Gauge className="h-3.5 w-3.5" />
-                      )}
-                      {phaseLabel}
-                    </span>
-                    <span className={`font-mono text-[11px] font-semibold ${theme.textMuted}`}>
-                      WebSocket Uji: {cal.socketLoggedOut ? 'LOGOUT' : 'TERHUBUNG'}
-                    </span>
-                  </div>
-
-                  <p className={`text-xs leading-relaxed ${theme.textPrimary}`}>
-                    {cal.statusMessage ||
-                      'Membuka 1 WebSocket terpisah dengan akun uji tersembunyi, mengirim sendkick/500ms bertahap sampai batas limit server terdeteksi, menerapkan hasil ke KICK LIMIT, lalu logout otomatis.'}
-                  </p>
-
-                  {cal.error && (
-                    <p
-                      className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] ${
-                        theme.isDark
-                          ? 'border-rose-500/40 bg-rose-950/50 text-rose-300'
-                          : 'border-rose-300 bg-rose-100 text-rose-800'
-                      }`}
-                    >
-                      {cal.error}
-                    </p>
-                  )}
-                </div>
-
-                {/* Live Calibration Metrics */}
-                <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
-                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT TERDETEKSI</div>
-                    <div className={`text-sm font-extrabold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                      {cal.detectedLimit !== null ? `${cal.detectedLimit} / 500ms` : '-'}
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>TAHAP / MAX AMAN</div>
-                    <div className="text-sm font-bold">
-                      {cal.currentBatchSize || '-'} / {cal.maxCleanBatch || '-'}
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>KIRIM / ANTRE / LIMIT</div>
-                    <div className="font-bold">
-                      {cal.totalSent} / {cal.totalQueued} /{' '}
-                      <span className={cal.rateLimitHits > 0 ? 'text-amber-400' : ''}>
-                        {cal.rateLimitHits}
-                      </span>
-                    </div>
-                  </div>
-                  <div className={`rounded-xl border px-3 py-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                    <div className={`text-[9px] uppercase ${theme.textMuted}`}>RTT &amp; KICK LIMIT</div>
-                    <div className="font-bold">
-                      {cal.rttMs !== null ? `${cal.rttMs} ms` : '-'} ·{' '}
-                      <span className={theme.isDark ? 'text-sky-400' : 'text-sky-700'}>
-                        {cal.appliedLimit ?? duelConfig.kickLimit}/500ms
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Step History */}
-                <div className={`rounded-xl border p-3 space-y-2 ${theme.inputBg} ${theme.cardBorder}`}>
-                  <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider">
-                    <span>RIWAYAT UJI BERTAHAP (500MS)</span>
-                    <span className={`font-mono ${theme.textMuted}`}>{cal.steps.length} tahap</span>
-                  </div>
-                  {cal.steps.length === 0 ? (
-                    <p className={`py-4 text-center font-mono text-[11px] ${theme.textMuted}`}>
-                      Tekan MULAI KALIBRASI untuk mengukur limit realtime dari server.
-                    </p>
-                  ) : (
-                    <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5 font-mono text-[11px] tabular-nums">
-                      {cal.steps.map((st) => (
-                        <div
-                          key={st.step}
-                          className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className={`text-[10px] ${theme.textMuted}`}>#{st.step}</span>
-                            <span className="font-bold">{st.batchSize} kick/500ms</span>
-                            <span className={`text-[10px] ${theme.textMuted}`}>
-                              ({st.queued}/{st.sent} antre · {st.durationMs}ms)
-                            </span>
-                          </div>
-                          <span
-                            className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                              st.status === 'passed'
-                                ? theme.isDark
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-emerald-100 text-emerald-800'
-                                : st.status === 'limit_hit'
-                                  ? theme.isDark
-                                    ? 'bg-amber-500/20 text-amber-300'
-                                    : 'bg-amber-100 text-amber-800'
-                                  : theme.isDark
-                                    ? 'bg-rose-500/20 text-rose-300'
-                                    : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {st.status === 'passed'
-                              ? 'LOLOS'
-                              : st.status === 'limit_hit'
-                                ? 'LIMIT HIT'
-                                : 'STOP'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Action Controls */}
-                <div className="flex items-center gap-2">
-                  {cal.running ? (
-                    <button
-                      type="button"
-                      disabled={busyKey === 'kalibrasi-stop'}
-                      onClick={() => void stopCalibration()}
-                      className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold uppercase tracking-wider disabled:opacity-50 ${theme.coralBtn}`}
-                    >
-                      <Square className="h-3.5 w-3.5 fill-current" />
-                      HENTIKAN &amp; LOGOUT
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busyKey === 'kalibrasi' || duelRun.running}
-                      onClick={() => void startCalibration()}
-                      className={`flex flex-1 items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold uppercase tracking-wider disabled:opacity-50 ${theme.emeraldBtn}`}
-                    >
-                      <Gauge className="h-4 w-4" />
-                      {cal.steps.length > 0 ? 'ULANGI KALIBRASI' : 'MULAI KALIBRASI'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setKalibrasiOpen(false)}
-                    className={`rounded-xl px-4 py-3 text-xs font-bold uppercase tracking-wider ${theme.darkBtn}`}
-                  >
-                    TUTUP
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }, (prev, next) => {
