@@ -1195,17 +1195,7 @@ export class MigBotEngine {
     let candidatePerfMs: number | null = null;
     let candidateWallMs: number | null = null;
 
-    if (session.kickAllTriggeredAtMs !== null) {
-      if (
-        !firstEv ||
-        Math.abs(firstEv.kickedAtMs - session.kickAllTriggeredAtMs) <= 25_000
-      ) {
-        candidatePerfMs = session.kickAllTriggeredAtPerfMs ?? session.kickAllTriggeredAtMs;
-        candidateWallMs = session.kickAllTriggeredAtMs;
-      }
-    }
-
-    if (candidateWallMs === null && session.countdownEndsAtMs !== null) {
+    if (session.countdownEndsAtMs !== null) {
       if (
         !firstEv ||
         Math.abs(firstEv.kickedAtMs - session.countdownEndsAtMs) <= 25_000
@@ -1215,8 +1205,18 @@ export class MigBotEngine {
       }
     }
 
+    if (candidateWallMs === null && session.kickAllTriggeredAtMs !== null) {
+      if (
+        !firstEv ||
+        Math.abs(firstEv.kickedAtMs - session.kickAllTriggeredAtMs) <= 25_000
+      ) {
+        candidatePerfMs = session.kickAllTriggeredAtPerfMs ?? session.kickAllTriggeredAtMs;
+        candidateWallMs = session.kickAllTriggeredAtMs;
+      }
+    }
+
     if (firstEv) {
-      if (candidateWallMs === null || firstEv.kickedAtMs < candidateWallMs) {
+      if (candidateWallMs === null) {
         return {
           zeroPerfMs: firstEv.perfMs ?? null,
           zeroWallMs: firstEv.kickedAtMs,
@@ -1500,12 +1500,10 @@ export class MigBotEngine {
       );
     } else {
       perSockIntervalMs = Math.max(0.4, 0.9 * recSock + 0.1 * recTarget);
+      const waveGapsInLoop1 = Math.floor(Math.max(0, enemyTargets - 1) / WAVE_TARGET_COUNT);
+      const sockGapsInLoop1 = Math.max(0, enemyTargets - 1) - waveGapsInLoop1;
       estimatedLoop1Ms = this.roundTenths(
-        Math.max(
-          1,
-          Math.max(0, enemyTargets - 1) * recSock +
-            (enemyTargets >= WAVE_TARGET_COUNT ? recTarget : 0)
-        )
+        Math.max(1, sockGapsInLoop1 * recSock + waveGapsInLoop1 * recTarget)
       );
     }
     const estKicksPer500ms = this.roundTenths(effectiveWindowMs / perSockIntervalMs);
@@ -1749,9 +1747,9 @@ export class MigBotEngine {
                 : ev.deltaFromKickAllStartMs,
           deltaFromDuelZeroMs:
             perfMs !== undefined && zeroPerfMs !== null
-              ? this.roundTenths(Math.max(0, perfMs - zeroPerfMs))
+              ? this.roundTenths(perfMs - zeroPerfMs)
               : zeroWallMs !== null
-                ? Math.max(0, ev.kickedAtMs - zeroWallMs)
+                ? ev.kickedAtMs - zeroWallMs
                 : 0,
         }))
         .sort((a, b) => a.kickedAtMs - b.kickedAtMs);
@@ -4256,6 +4254,26 @@ export class MigBotEngine {
     return KICK_RATE_LIMIT_WINDOW_MS;
   }
 
+  private pruneExpiredKickTimestamps(
+    timestamps: number[],
+    nowPerf: number,
+    windowMs: number
+  ): void {
+    let drop = 0;
+    const len = timestamps.length;
+    while (drop < len) {
+      const age = nowPerf - timestamps[drop];
+      if (age < 0 || age >= windowMs) {
+        drop += 1;
+      } else {
+        break;
+      }
+    }
+    if (drop > 0) {
+      timestamps.splice(0, drop);
+    }
+  }
+
   public kickSingle(
     botId: string,
     room: string,
@@ -4282,9 +4300,7 @@ export class MigBotEngine {
     const safeLimit = this.getEffectiveKickLimit();
     const effectiveWindowMs = this.getEffectiveKickWindowMs(bot);
     const preNowPerf = getPerfNow();
-    bot.kickTimestamps = bot.kickTimestamps.filter(
-      (ts) => preNowPerf - ts >= 0 && preNowPerf - ts < effectiveWindowMs
-    );
+    this.pruneExpiredKickTimestamps(bot.kickTimestamps, preNowPerf, effectiveWindowMs);
     if (bot.kickTimestamps.length >= safeLimit) {
       throw new Error(
         `Kick limit ${bot.username} (${safeLimit}/500ms) tercapai. Menunggu jeda agar socket tidak suspend.`
@@ -4295,17 +4311,23 @@ export class MigBotEngine {
       throw new Error(`Socket ${bot.username} tidak terbuka.`);
     }
 
-    const q = this.pendingKickMeta.get(bot.id) ?? [];
+    const isBurstMode = prebuiltFrame !== undefined && this.duelRun.running;
+    let q = this.pendingKickMeta.get(bot.id);
+    if (!q) {
+      q = [];
+      this.pendingKickMeta.set(bot.id, q);
+    }
     q.push({ botId: bot.id, room: cleanRoom, targetUsername: cleanTarget, createdAt: Date.now() });
-    this.pendingKickMeta.set(bot.id, q);
 
     if (prebuiltFrame !== undefined) {
       bot.socket.send(prebuiltFrame);
-      this.addLog('send', bot, 'room.kick', {
-        type: 'room.kick',
-        room: cleanRoom,
-        target_username: cleanTarget,
-      });
+      if (!isBurstMode) {
+        this.addLog('send', bot, 'room.kick', {
+          type: 'room.kick',
+          room: cleanRoom,
+          target_username: cleanTarget,
+        });
+      }
     } else {
       const sentOk = this.sendFrame(bot, {
         type: 'room.kick',
@@ -4319,18 +4341,19 @@ export class MigBotEngine {
     }
 
     const sentPerf = getPerfNow();
-    bot.kickTimestamps = bot.kickTimestamps.filter(
-      (ts) => sentPerf - ts >= 0 && sentPerf - ts < effectiveWindowMs
-    );
     bot.kickTimestamps.push(sentPerf);
 
-    this.recentTargetsKickedCheck.set(
-      `${roomLower}:${cleanTarget.toLowerCase()}`,
-      Date.now()
-    );
+    if (!isBurstMode) {
+      this.recentTargetsKickedCheck.set(
+        `${roomLower}:${cleanTarget.toLowerCase()}`,
+        Date.now()
+      );
+    }
     bot.votesSent += 1;
     this.duelStats.totalVotesSent += 1;
-    this.scheduleBroadcast();
+    if (!isBurstMode) {
+      this.scheduleBroadcast();
+    }
   }
 
   private cancellableSleep(ms: number, runToken: number): Promise<void> {
@@ -4342,34 +4365,99 @@ export class MigBotEngine {
       return Promise.resolve();
     }
 
-    const perfNow =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? () => performance.now()
-        : () => Date.now();
-    const deadline = perfNow() + targetMs;
-
+    const deadline = getPerfNow() + targetMs;
     const isNodeRuntime =
       typeof process !== 'undefined' &&
       typeof process.versions === 'object' &&
       Boolean(process.versions?.node);
 
-    // On Node.js, setTimeout has ~1ms precision without browser 4ms clamping, so avoid spinning CPU.
-    if (isNodeRuntime && targetMs >= 1) {
+    // On Node.js: use coarse timeout only for > 3ms, then hybrid setImmediate/micro-slice for sub-ms precision.
+    if (isNodeRuntime) {
+      if (targetMs >= 4) {
+        const coarseMs = Math.floor(targetMs - 2.2);
+        return new Promise((resolve) => {
+          let done = false;
+          let cancelBgTimer: (() => void) | null = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (cancelBgTimer) {
+              cancelBgTimer();
+              cancelBgTimer = null;
+            }
+            this.activeKickSleepCleanups.delete(finish);
+            resolve();
+          };
+          this.activeKickSleepCleanups.add(finish);
+          const settlePrecise = () => {
+            if (done || this.cancelKickRun || runToken !== this.kickRunToken) {
+              finish();
+              return;
+            }
+            const rem = deadline - getPerfNow();
+            if (rem <= 0.15) {
+              finish();
+              return;
+            }
+            if (rem <= 1.2) {
+              while (
+                !done &&
+                !this.cancelKickRun &&
+                runToken === this.kickRunToken &&
+                getPerfNow() < deadline
+              ) {
+                // sub-ms spin slice for exact kick pacing
+              }
+              finish();
+              return;
+            }
+            setImmediate(settlePrecise);
+          };
+          cancelBgTimer = scheduleBgSafeTimeout(() => {
+            cancelBgTimer = null;
+            settlePrecise();
+          }, Math.max(1, coarseMs));
+        });
+      }
+
       return new Promise((resolve) => {
         let done = false;
-        let cancelBgTimer: (() => void) | null = null;
-        const cleanup = () => {
+        const finish = () => {
           if (done) return;
           done = true;
-          if (cancelBgTimer) {
-            cancelBgTimer();
-            cancelBgTimer = null;
-          }
-          this.activeKickSleepCleanups.delete(cleanup);
+          this.activeKickSleepCleanups.delete(finish);
           resolve();
         };
-        this.activeKickSleepCleanups.add(cleanup);
-        cancelBgTimer = scheduleBgSafeTimeout(cleanup, Math.round(targetMs));
+        this.activeKickSleepCleanups.add(finish);
+        const step = () => {
+          if (done || this.cancelKickRun || runToken !== this.kickRunToken) {
+            finish();
+            return;
+          }
+          const rem = deadline - getPerfNow();
+          if (rem <= 0.12) {
+            finish();
+            return;
+          }
+          if (rem <= 1.1) {
+            while (
+              !done &&
+              !this.cancelKickRun &&
+              runToken === this.kickRunToken &&
+              getPerfNow() < deadline
+            ) {
+              // sub-ms spin slice for exact kick pacing
+            }
+            finish();
+            return;
+          }
+          setImmediate(step);
+        };
+        if (targetMs <= 1.1) {
+          step();
+        } else {
+          setImmediate(step);
+        }
       });
     }
 
@@ -4402,7 +4490,7 @@ export class MigBotEngine {
         this.activeKickSleepCleanups.add(finish);
 
         const startMicroHops = () => {
-          if (done || this.cancelKickRun || runToken !== this.kickRunToken || perfNow() >= deadline) {
+          if (done || this.cancelKickRun || runToken !== this.kickRunToken || getPerfNow() >= deadline) {
             finish();
             return;
           }
@@ -4419,7 +4507,7 @@ export class MigBotEngine {
                 done ||
                 this.cancelKickRun ||
                 runToken !== this.kickRunToken ||
-                perfNow() >= deadline ||
+                getPerfNow() >= deadline ||
                 hops >= 64
               ) {
                 finish();
@@ -4436,7 +4524,7 @@ export class MigBotEngine {
             let hops = 0;
             ch.port1.onmessage = () => {
               hops += 1;
-              const rem = deadline - perfNow();
+              const rem = deadline - getPerfNow();
               if (
                 done ||
                 this.cancelKickRun ||
@@ -4458,7 +4546,7 @@ export class MigBotEngine {
             return;
           }
 
-          cancelPreSleep = scheduleBgSafeTimeout(finish, Math.max(1, Math.ceil(deadline - perfNow())));
+          cancelPreSleep = scheduleBgSafeTimeout(finish, Math.max(1, Math.ceil(deadline - getPerfNow())));
         };
 
         if (targetMs >= 5) {
@@ -4493,9 +4581,7 @@ export class MigBotEngine {
   private getSocketRateLimitWaitMs(bot: InternalBotSession, nowPerf = getPerfNow()): number {
     const safeLimit = this.getEffectiveKickLimit();
     const effectiveWindowMs = this.getEffectiveKickWindowMs(bot);
-    bot.kickTimestamps = bot.kickTimestamps.filter(
-      (ts) => nowPerf - ts >= 0 && nowPerf - ts < effectiveWindowMs
-    );
+    this.pruneExpiredKickTimestamps(bot.kickTimestamps, nowPerf, effectiveWindowMs);
     if (bot.kickTimestamps.length < safeLimit) {
       return 0;
     }
@@ -4877,7 +4963,6 @@ export class MigBotEngine {
         let socketStepCount = 0;
         let targetStepCount = 0;
         let rotaryStartIdx = fastestBotIdx;
-        // Jadwal waktu absolut di server (relatif terhadap anchorPerfMs + minOneWayMs) agar bebas drift timer & selisih RTT antar socket
         let scheduledServerOffsetMs = 0;
 
         for (let loop = 1; loop <= totalLoops; loop++) {
@@ -4886,7 +4971,8 @@ export class MigBotEngine {
           const activeBotsForLoop = readyBots.filter(
             (b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower)
           );
-          if (activeBotsForLoop.length === 0) break;
+          const loopBotCount = activeBotsForLoop.length;
+          if (loopBotCount === 0) break;
 
           const orderedTargets = getOrderedTargetsForLoop(loop);
           const targetCount = orderedTargets.length;
@@ -4909,23 +4995,23 @@ export class MigBotEngine {
             const target = orderedTargets[tIdx];
             if (!target || this.isTargetKicked(target)) continue;
 
-            const activeBotsNow = readyBots.filter(
-              (b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower)
-            );
-            const botCount = activeBotsNow.length;
-            if (botCount === 0) break;
+            const startBotIdx = rotaryStartIdx % loopBotCount;
+            rotaryStartIdx = (rotaryStartIdx + 1) % loopBotCount;
 
-            const startBotIdx = rotaryStartIdx % botCount;
-            rotaryStartIdx = (rotaryStartIdx + 1) % botCount;
-
-            const hasMoreTargetsInLoop = orderedTargets
-              .slice(tIdx + 1)
-              .some((cand) => Boolean(cand) && !this.isTargetKicked(cand));
+            let hasMoreTargetsInLoop = false;
+            for (let nt = tIdx + 1; nt < targetCount; nt++) {
+              const cand = orderedTargets[nt];
+              if (cand && !this.isTargetKicked(cand)) {
+                hasMoreTargetsInLoop = true;
+                break;
+              }
+            }
             const hasMoreLoops =
               loop < totalLoops &&
               rawTargets.some((cand) => !this.isTargetKicked(cand)) &&
-              readyBots.some((b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower));
+              activeBotsForLoop.some((b) => b.status === 'ready' && !b.kickedFromRooms.has(roomLower));
 
+            const prebuiltFrame = prebuiltKickFrames.get(target);
             let sentAnyForTarget = false;
             const deferredBots: InternalBotSession[] = [];
 
@@ -4947,7 +5033,7 @@ export class MigBotEngine {
               const botLeadMs = preFireLeadByBotId.get(bot.id) ?? 0;
               const targetSendPerfMs = anchorPerfMs + scheduledServerOffsetMs - botLeadMs;
               const stepWaitMs = targetSendPerfMs - getPerfNow();
-              if (stepWaitMs > 0.15) {
+              if (stepWaitMs > 0.1) {
                 await this.cancellableSleep(stepWaitMs, runToken);
                 if (
                   this.cancelKickRun ||
@@ -4975,7 +5061,7 @@ export class MigBotEngine {
 
               let kicked = false;
               try {
-                this.kickSingle(bot.id, room, target, prebuiltKickFrames.get(target));
+                this.kickSingle(bot.id, room, target, prebuiltFrame);
                 this.duelRun.sent += 1;
                 kicked = true;
                 sentAnyForTarget = true;
@@ -4989,9 +5075,6 @@ export class MigBotEngine {
 
               socketStepCount += 1;
 
-              // Rebase jadwal hanya jika langkah sempat tertahan >3ms (misal karena wait rate-limit / lag OS)
-              // agar keterlambatan kecil <=3ms otomatis terkoreksi tanpa menumpuk drift,
-              // sedangkan jeda panjang tidak menyebabkan burst susulan 0ms.
               const actualServerOffset = getPerfNow() + botLeadMs - anchorPerfMs;
               if (actualServerOffset > scheduledServerOffsetMs + 3) {
                 scheduledServerOffsetMs = actualServerOffset;
@@ -5004,12 +5087,11 @@ export class MigBotEngine {
               }
             };
 
-            // Pass 1: tembak seluruh socket yang bebas rate-limit secara round-robin tanpa macet
-            for (let sOffset = 0; sOffset < botCount; sOffset++) {
+            for (let sOffset = 0; sOffset < loopBotCount; sOffset++) {
               if (this.cancelKickRun || runToken !== this.kickRunToken) break;
               if (this.isTargetKicked(target)) break;
 
-              const bot = activeBotsNow[(startBotIdx + sOffset) % botCount];
+              const bot = activeBotsForLoop[(startBotIdx + sOffset) % loopBotCount];
               if (!bot || bot.status !== 'ready' || bot.kickedFromRooms.has(roomLower)) {
                 continue;
               }
@@ -5021,8 +5103,8 @@ export class MigBotEngine {
 
               let hasRemainingAfterInPass1 = false;
               if (!this.isTargetKicked(target)) {
-                for (let nextS = sOffset + 1; nextS < botCount; nextS++) {
-                  const cand = activeBotsNow[(startBotIdx + nextS) % botCount];
+                for (let nextS = sOffset + 1; nextS < loopBotCount; nextS++) {
+                  const cand = activeBotsForLoop[(startBotIdx + nextS) % loopBotCount];
                   if (cand && cand.status === 'ready' && !cand.kickedFromRooms.has(roomLower)) {
                     hasRemainingAfterInPass1 = true;
                     break;
@@ -5037,7 +5119,6 @@ export class MigBotEngine {
               );
             }
 
-            // Pass 2: jika ada socket yang sempat kena limit dan target belum tumbang, urutkan dari yang paling cepat pulih
             if (
               deferredBots.length > 0 &&
               !this.cancelKickRun &&
@@ -6282,18 +6363,25 @@ export class MigBotEngine {
         Math.round(this.getEffectiveCountdownRemainingMs())
       );
     }
-    this.broadcastNow();
 
-    if (this.duelRun.running) return;
+    if (this.duelRun.running) {
+      this.scheduleBroadcast();
+      return;
+    }
     const threshold = Math.max(0, this.duelConfig.timerKickAllMs || 0);
     const resolvedAnchorPerfMs =
       anchorPerfMs !== undefined ? anchorPerfMs : this.countdownEndsAtPerfMs - threshold;
-    void this.startKickAll(undefined, resolvedAnchorPerfMs).catch((err) => {
-      const firstBot = Array.from(this.bots.values())[0] ?? { id: 'system', username: 'system' };
-      this.addLog('system', firstBot, 'duel.countdown_kick_skipped', {
-        message: (err as Error).message,
+    void this.startKickAll(undefined, resolvedAnchorPerfMs)
+      .then(() => {
+        this.scheduleBroadcast();
+      })
+      .catch((err) => {
+        const firstBot = Array.from(this.bots.values())[0] ?? { id: 'system', username: 'system' };
+        this.addLog('system', firstBot, 'duel.countdown_kick_skipped', {
+          message: (err as Error).message,
+        });
+        this.broadcastNow();
       });
-    });
   }
 
   public checkAndTriggerCountdownKick(overrideTimerKickAllMs?: number): boolean {
