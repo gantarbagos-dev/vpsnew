@@ -12,6 +12,7 @@ import type {
   FlatRunStatus,
   KickCountdownState,
   KickMethod,
+  LoopTailBurstPosition,
   ProtocolLogEntry,
   RoomParticipant,
   RoomTextEvent,
@@ -427,6 +428,7 @@ export class MigBotEngine {
     loopCount: 50,
     targetOrder: 'ascending',
     kickMethod: 'loop_tail',
+    loopTailBurstPosition: 'start',
     loopTailBurstLoops: 10,
     loopTailDelayMs: 200,
     socketDelayApply: 1,
@@ -581,6 +583,7 @@ export class MigBotEngine {
       delayTargetMs: number;
       loopCount: number;
       kickMethod?: KickMethod;
+      loopTailBurstPosition?: LoopTailBurstPosition;
       loopTailBurstLoops?: number;
       loopTailDelayMs?: number;
       socketDelayApply?: number;
@@ -982,6 +985,8 @@ export class MigBotEngine {
         delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
         loopCount: Math.max(1, this.duelConfig.loopCount || 1),
         kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail',
+        loopTailBurstPosition:
+          this.duelConfig.loopTailBurstPosition === 'end' ? 'end' : 'start',
         loopTailBurstLoops: Math.max(
           1,
           Math.min(500, Math.floor(this.duelConfig.loopTailBurstLoops || 10))
@@ -1374,6 +1379,10 @@ export class MigBotEngine {
       (session.usedConfig.kickMethod ?? this.duelConfig.kickMethod) === 'rotary'
         ? 'rotary'
         : 'loop_tail';
+    const tailBurstPosition: LoopTailBurstPosition =
+      (session.usedConfig.loopTailBurstPosition ?? this.duelConfig.loopTailBurstPosition) === 'end'
+        ? 'end'
+        : 'start';
     const tailBurstLoops = Math.max(
       1,
       Math.min(
@@ -1404,6 +1413,7 @@ export class MigBotEngine {
     );
     const isRotary = true;
     const isLoopTail = kickMethod === 'loop_tail';
+    const isBurstEnd = isLoopTail && tailBurstPosition === 'end';
     const totalLoopsConfigured = Math.max(1, Math.round(session.usedConfig.loopCount || 50));
     const estimatedLoopsFromVotes =
       totalVotesSent > 0
@@ -1483,7 +1493,7 @@ export class MigBotEngine {
           avgSquadKickIntervalMs < avgEnemyKickIntervalMs;
 
     const rotaryModeDesc = isLoopTail
-      ? `Mode Loop-Tail Rotary (Burst ${tailBurstLoops}L · +${tailDelayMs}ms · /${socketApplyEvery} socket · /${targetApplyEvery} target)`
+      ? `Mode Loop-Tail Rotary (Burst ${isBurstEnd ? 'Akhir' : 'Awal'} ${tailBurstLoops}L · +${tailDelayMs}ms · /${socketApplyEvery} socket · /${targetApplyEvery} target)`
       : `Mode Rotary (/${socketApplyEvery} socket · /${targetApplyEvery} target · ${readySockets} socket aktif)`;
 
     // 1. Optimasi DELAY SOCKET & DELAY TARGET supaya SELALU lebih bagus / lebih cepat dari set yang dipakai
@@ -1556,7 +1566,7 @@ export class MigBotEngine {
         recSock = currSock > 0 ? Math.min(currSock, safeFastSockMs) : 0;
         recTarget = currTarget > 0 ? Math.min(currTarget, this.ceilTenths(Math.max(recSock, recSock * 1.05))) : 0;
         reasons.push(
-          `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/s.`
+          `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst ${isBurstEnd ? 'akhir' : 'awal'} (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/s.`
         );
       }
     } else if (enemyStruckFirst || outcome === 'loss') {
@@ -2010,6 +2020,7 @@ export class MigBotEngine {
       rateLimitTotalWaitMs,
       rateLimitRejections,
       kickMethod,
+      loopTailBurstPosition: tailBurstPosition,
       loopTailBurstLoops: tailBurstLoops,
       loopTailDelayMs: tailDelayMs,
       socketDelayApply: socketApplyEvery,
@@ -2066,6 +2077,7 @@ export class MigBotEngine {
       this.serverClockOffsetMs ?? '',
       this.lastObservedWakeupLagMs ?? '',
       this.duelConfig.kickMethod ?? '',
+      this.duelConfig.loopTailBurstPosition ?? 'start',
       this.duelConfig.loopTailBurstLoops,
       this.duelConfig.loopTailDelayMs,
       this.duelConfig.delaySocketMs,
@@ -5299,6 +5311,8 @@ export class MigBotEngine {
       delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
       loopCount: totalLoops,
       kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail',
+      loopTailBurstPosition:
+        this.duelConfig.loopTailBurstPosition === 'end' ? 'end' : 'start',
       loopTailBurstLoops: Math.max(
         1,
         Math.min(500, Math.floor(this.duelConfig.loopTailBurstLoops || 10))
@@ -5395,9 +5409,13 @@ export class MigBotEngine {
 
       const kickMethod: KickMethod = cfg.kickMethod === 'rotary' ? 'rotary' : 'loop_tail';
       const isLoopTail = kickMethod === 'loop_tail';
+      const tailBurstPosition: LoopTailBurstPosition =
+        cfg.loopTailBurstPosition === 'end' ? 'end' : 'start';
+      const isBurstEnd = isLoopTail && tailBurstPosition === 'end';
       const tailBurstLoops = isLoopTail
         ? Math.max(1, Math.min(500, Math.floor(cfg.loopTailBurstLoops || 10)))
         : totalLoops;
+      const tailPhaseEndLoop = isBurstEnd ? Math.max(0, totalLoops - tailBurstLoops) : 0;
       const tailDelayMs = isLoopTail
         ? Math.max(0, Math.min(3_000, this.roundTenths(cfg.loopTailDelayMs ?? 200)))
         : 0;
@@ -5458,9 +5476,14 @@ export class MigBotEngine {
           this.scheduleBroadcast();
         }
 
-        const isBurstOrSurge = !isLoopTail || loop <= tailBurstLoops || loop <= tailSurgeUntilLoop;
+        const isBurstLoop = !isLoopTail
+          ? true
+          : isBurstEnd
+            ? loop > tailPhaseEndLoop
+            : loop <= tailBurstLoops;
+        const isBurstOrSurge = isBurstLoop || loop <= tailSurgeUntilLoop;
         const useStaggeredTailWave =
-          isLoopTail && loop > tailBurstLoops && loop > tailSurgeUntilLoop && tailDelayMs > 0;
+          isLoopTail && !isBurstLoop && loop > tailSurgeUntilLoop && tailDelayMs > 0;
 
         if (useStaggeredTailWave) {
           const startBotIdx = rotaryStartIdx % loopBotCount;
@@ -6176,6 +6199,12 @@ export class MigBotEngine {
         this.duelConfig.kickMethod = normalizedMethod;
         changed = true;
         kickMethodChanged = true;
+      }
+    }
+    if (partial.loopTailBurstPosition === 'start' || partial.loopTailBurstPosition === 'end') {
+      if (this.duelConfig.loopTailBurstPosition !== partial.loopTailBurstPosition) {
+        this.duelConfig.loopTailBurstPosition = partial.loopTailBurstPosition;
+        changed = true;
       }
     }
     if (typeof partial.loopTailBurstLoops === 'number' && Number.isFinite(partial.loopTailBurstLoops)) {

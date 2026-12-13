@@ -24,7 +24,7 @@ import {
   ArrowDown10,
   Shuffle,
 } from 'lucide-react';
-import type { EngineSnapshot, KickMethod, TargetOrder } from '../types';
+import type { EngineSnapshot, KickMethod, LoopTailBurstPosition, TargetOrder } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
 import { apiRequest, refreshEngineSnapshot } from '../lib/api';
 import {
@@ -82,6 +82,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   );
   const [kickMethod, setKickMethod] = useState<KickMethod>(
     duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail'
+  );
+  const [loopTailBurstPosition, setLoopTailBurstPosition] = useState<LoopTailBurstPosition>(
+    duelConfig.loopTailBurstPosition === 'end' ? 'end' : 'start'
   );
   const [loopTailBurstLoops, setLoopTailBurstLoops] = useState(
     String(Math.max(1, Math.min(500, Math.floor(duelConfig.loopTailBurstLoops || 10))))
@@ -141,6 +144,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopCount: number;
     targetOrder: TargetOrder;
     kickMethod: KickMethod;
+    loopTailBurstPosition: LoopTailBurstPosition;
     loopTailBurstLoops: number;
     loopTailDelayMs: number;
     socketDelayApply: number;
@@ -155,6 +159,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopCount: duelConfig.loopCount ?? 50,
     targetOrder: duelConfig.targetOrder || 'ascending',
     kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'loop_tail',
+    loopTailBurstPosition: duelConfig.loopTailBurstPosition === 'end' ? 'end' : 'start',
     loopTailBurstLoops: Math.max(1, Math.min(500, Math.floor(duelConfig.loopTailBurstLoops || 10))),
     loopTailDelayMs: Math.max(0, Math.min(3000, duelConfig.loopTailDelayMs ?? 200)),
     socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
@@ -446,6 +451,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopCount,
     targetOrder,
     kickMethod,
+    loopTailBurstPosition,
     loopTailBurstLoops,
     loopTailDelayMs,
     socketDelayApply,
@@ -459,6 +465,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopCount,
     targetOrder,
     kickMethod,
+    loopTailBurstPosition,
     loopTailBurstLoops,
     loopTailDelayMs,
     socketDelayApply,
@@ -557,6 +564,19 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
+    const nextLoopTailBurstPos: LoopTailBurstPosition =
+      duelConfig.loopTailBurstPosition === 'end' ? 'end' : 'start';
+    if (nextLoopTailBurstPos !== prevSynced.loopTailBurstPosition) {
+      if (canSyncFieldFromServer('loopTailBurstPosition')) {
+        prevSynced.loopTailBurstPosition = nextLoopTailBurstPos;
+        setLoopTailBurstPosition((prev) =>
+          prev === nextLoopTailBurstPos ? prev : nextLoopTailBurstPos
+        );
+      } else if (localForm.loopTailBurstPosition === nextLoopTailBurstPos) {
+        prevSynced.loopTailBurstPosition = nextLoopTailBurstPos;
+      }
+    }
+
     const nextLoopTailBurst = Math.max(
       1,
       Math.min(500, Math.floor(duelConfig.loopTailBurstLoops || 10))
@@ -622,6 +642,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.loopCount,
     duelConfig.targetOrder,
     duelConfig.kickMethod,
+    duelConfig.loopTailBurstPosition,
     duelConfig.loopTailBurstLoops,
     duelConfig.loopTailDelayMs,
     duelConfig.socketDelayApply,
@@ -979,6 +1000,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       loopCount: parseNumOrDefault(loopCount, 50, 1),
       targetOrder,
       kickMethod,
+      loopTailBurstPosition,
       loopTailBurstLoops: parseNumOrDefault(loopTailBurstLoops, 10, 1, 500),
       loopTailDelayMs: Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0)),
       socketDelayApply,
@@ -1090,6 +1112,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       lastLocalEditAtRef.current.kickMethod = now;
       setKickMethod(normalizedMethod);
       payload.kickMethod = normalizedMethod;
+    }
+    if (data.loopTailBurstPosition === 'start' || data.loopTailBurstPosition === 'end') {
+      lastLocalEditAtRef.current.loopTailBurstPosition = now;
+      setLoopTailBurstPosition(data.loopTailBurstPosition);
+      payload.loopTailBurstPosition = data.loopTailBurstPosition;
     }
     if (typeof data.loopTailBurstLoops === 'number' && Number.isFinite(data.loopTailBurstLoops)) {
       const clampedBurst = Math.max(1, Math.min(500, Math.floor(data.loopTailBurstLoops)));
@@ -1801,7 +1828,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     <span className={`font-mono text-[10px] ${theme.textMuted}`}>
                       {kickMethod === 'rotary'
                         ? `Rotary · /${socketDelayApply} socket · /${targetDelayApply} target`
-                        : `Loop-Tail Rotary · Burst ${parseNumOrDefault(loopTailBurstLoops, 10, 1, 500)}L · +${Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms · /${socketDelayApply}S · /${targetDelayApply}T`}
+                        : `Loop-Tail Rotary · Burst ${loopTailBurstPosition === 'end' ? 'Akhir' : 'Awal'} ${parseNumOrDefault(loopTailBurstLoops, 10, 1, 500)}L · +${Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms · /${socketDelayApply}S · /${targetDelayApply}T`}
                     </span>
                   </div>
                   <div
@@ -1866,122 +1893,191 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         : 'border-sky-200 bg-sky-50/50'
                   }`}
                 >
-                  {kickMethod === 'loop_tail' && (
-                    <>
-                      <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                  {kickMethod === 'loop_tail' && (() => {
+                    const totalLoopsVal = parseNumOrDefault(loopCount, 50, 1);
+                    const burstLoopsVal = parseNumOrDefault(loopTailBurstLoops, 10, 1, 500);
+                    const isBurstEnd = loopTailBurstPosition === 'end';
+                    const burstStartLoop = isBurstEnd
+                      ? Math.max(1, totalLoopsVal - burstLoopsVal + 1)
+                      : 1;
+                    const burstEndLoop = isBurstEnd
+                      ? totalLoopsVal
+                      : Math.min(totalLoopsVal, burstLoopsVal);
+                    const tailStartLoop = isBurstEnd ? 1 : burstLoopsVal + 1;
+                    const tailEndLoop = isBurstEnd ? totalLoopsVal - burstLoopsVal : totalLoopsVal;
+                    const hasTailLoops = tailEndLoop >= tailStartLoop;
+                    return (
+                      <>
+                        <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                            <label
+                              className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                            >
+                              <Zap className="h-3 w-3 text-emerald-400" />
+                              <span>{isBurstEnd ? 'BURST LOOP AKHIR' : 'BURST LOOP AWAL'}</span>
+                            </label>
+                            <span
+                              className={`font-mono text-[10px] font-semibold ${
+                                theme.isDark ? 'text-emerald-300' : 'text-emerald-700'
+                              }`}
+                            >
+                              Loop {burstStartLoop}–{burstEndLoop}
+                            </span>
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label="POSISI BURST LOOP"
+                            className={`mb-2 grid grid-cols-2 gap-1 rounded-lg border p-0.5 ${theme.inputBg} ${theme.inputBorder}`}
                           >
-                            <Zap className="h-3 w-3 text-emerald-400" />
-                            <span>BURST LOOP AWAL</span>
-                          </label>
-                          <span
-                            className={`font-mono text-[10px] font-semibold ${
-                              theme.isDark ? 'text-emerald-300' : 'text-emerald-700'
-                            }`}
-                          >
-                            Loop 1–{parseNumOrDefault(loopTailBurstLoops, 10, 1, 500)}
-                          </span>
-                        </div>
-                        <input
-                          type="number"
-                          min={1}
-                          max={500}
-                          value={loopTailBurstLoops}
-                          placeholder="10"
-                          onFocus={() => {
-                            focusedFieldRef.current = 'loopTailBurstLoops';
-                          }}
-                          onChange={(e) => {
-                            lastLocalEditAtRef.current.loopTailBurstLoops = Date.now();
-                            setLoopTailBurstLoops(e.target.value);
-                            const parsed = Number.parseInt(e.target.value, 10);
-                            if (Number.isFinite(parsed) && parsed >= 1) {
-                              schedulePatch({ loopTailBurstLoops: Math.min(500, parsed) });
-                            }
-                          }}
-                          onBlur={() => {
-                            if (focusedFieldRef.current === 'loopTailBurstLoops') {
-                              focusedFieldRef.current = null;
-                            }
-                            const val = parseNumOrDefault(loopTailBurstLoops, 10, 1, 500);
-                            setLoopTailBurstLoops(String(val));
-                            if (
-                              val !== Math.max(1, Math.min(500, Math.floor(duelConfig.loopTailBurstLoops || 10))) ||
-                              'loopTailBurstLoops' in debouncedPatchRef.current ||
-                              'loopTailBurstLoops' in queuedPatchRef.current
-                            ) {
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={loopTailBurstPosition === 'start'}
+                              onClick={() => {
+                                if (loopTailBurstPosition === 'start') return;
+                                lastLocalEditAtRef.current.loopTailBurstPosition = Date.now();
+                                setLoopTailBurstPosition('start');
+                                void patchConfig({ loopTailBurstPosition: 'start' });
+                              }}
+                              className={`rounded-md border px-2 py-1 text-[10px] font-bold tracking-wide uppercase transition-colors ${
+                                loopTailBurstPosition === 'start'
+                                  ? theme.isDark
+                                    ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                  : `border-transparent ${theme.textMuted} hover:opacity-90`
+                              }`}
+                            >
+                              Burst Awal
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={loopTailBurstPosition === 'end'}
+                              onClick={() => {
+                                if (loopTailBurstPosition === 'end') return;
+                                lastLocalEditAtRef.current.loopTailBurstPosition = Date.now();
+                                setLoopTailBurstPosition('end');
+                                void patchConfig({ loopTailBurstPosition: 'end' });
+                              }}
+                              className={`rounded-md border px-2 py-1 text-[10px] font-bold tracking-wide uppercase transition-colors ${
+                                loopTailBurstPosition === 'end'
+                                  ? theme.isDark
+                                    ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                  : `border-transparent ${theme.textMuted} hover:opacity-90`
+                              }`}
+                            >
+                              Burst Akhir
+                            </button>
+                          </div>
+                          <input
+                            type="number"
+                            min={1}
+                            max={500}
+                            value={loopTailBurstLoops}
+                            placeholder="10"
+                            onFocus={() => {
+                              focusedFieldRef.current = 'loopTailBurstLoops';
+                            }}
+                            onChange={(e) => {
                               lastLocalEditAtRef.current.loopTailBurstLoops = Date.now();
-                              void patchConfig({ loopTailBurstLoops: val });
-                            }
-                          }}
-                          className={`w-full rounded-lg border px-3 py-2 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
-                        />
-                      </div>
-
-                      <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
-                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
-                          >
-                            <Timer className="h-3 w-3 text-amber-400" />
-                            <span>JEDA EKOR LOOP (MS)</span>
-                          </label>
-                          <span
-                            className={`font-mono text-[10px] font-semibold ${
-                              theme.isDark ? 'text-amber-300' : 'text-amber-700'
-                            }`}
-                          >
-                            +{Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms
-                          </span>
-                        </div>
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={loopTailDelayMs}
-                          placeholder="200"
-                          onFocus={() => {
-                            focusedFieldRef.current = 'loopTailDelayMs';
-                          }}
-                          onChange={(e) => {
-                            lastLocalEditAtRef.current.loopTailDelayMs = Date.now();
-                            const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
-                            const firstDot = raw.indexOf('.');
-                            const cleaned =
-                              firstDot >= 0
-                                ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
-                                : raw;
-                            setLoopTailDelayMs(cleaned);
-                            if (cleaned !== '' && !cleaned.endsWith('.')) {
-                              const parsed = Number.parseFloat(cleaned);
-                              if (Number.isFinite(parsed) && parsed >= 0) {
-                                schedulePatch({
-                                  loopTailDelayMs: Math.min(3000, Math.round(parsed * 10) / 10),
-                                });
+                              setLoopTailBurstLoops(e.target.value);
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              if (Number.isFinite(parsed) && parsed >= 1) {
+                                schedulePatch({ loopTailBurstLoops: Math.min(500, parsed) });
                               }
-                            }
-                          }}
-                          onBlur={() => {
-                            if (focusedFieldRef.current === 'loopTailDelayMs') {
-                              focusedFieldRef.current = null;
-                            }
-                            const val = Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0));
-                            setLoopTailDelayMs(String(val));
-                            if (
-                              val !== Math.max(0, Math.min(3000, duelConfig.loopTailDelayMs ?? 200)) ||
-                              'loopTailDelayMs' in debouncedPatchRef.current ||
-                              'loopTailDelayMs' in queuedPatchRef.current
-                            ) {
-                              lastLocalEditAtRef.current.loopTailDelayMs = Date.now();
-                              void patchConfig({ loopTailDelayMs: val });
-                            }
-                          }}
-                          className={`w-full rounded-lg border px-3 py-2 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
-                        />
-                      </div>
-                    </>
-                  )}
+                            }}
+                            onBlur={() => {
+                              if (focusedFieldRef.current === 'loopTailBurstLoops') {
+                                focusedFieldRef.current = null;
+                              }
+                              const val = parseNumOrDefault(loopTailBurstLoops, 10, 1, 500);
+                              setLoopTailBurstLoops(String(val));
+                              if (
+                                val !== Math.max(1, Math.min(500, Math.floor(duelConfig.loopTailBurstLoops || 10))) ||
+                                'loopTailBurstLoops' in debouncedPatchRef.current ||
+                                'loopTailBurstLoops' in queuedPatchRef.current
+                              ) {
+                                lastLocalEditAtRef.current.loopTailBurstLoops = Date.now();
+                                void patchConfig({ loopTailBurstLoops: val });
+                              }
+                            }}
+                            className={`w-full rounded-lg border px-3 py-2 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                          />
+                        </div>
+
+                        <div className={`rounded-lg border p-2.5 flex flex-col justify-between ${theme.cardBg} ${theme.cardBorder}`}>
+                          <div>
+                            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                              <label
+                                className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                              >
+                                <Timer className="h-3 w-3 text-amber-400" />
+                                <span>JEDA EKOR LOOP (MS)</span>
+                              </label>
+                              <span
+                                className={`font-mono text-[10px] font-semibold ${
+                                  theme.isDark ? 'text-amber-300' : 'text-amber-700'
+                                }`}
+                              >
+                                +{Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms
+                              </span>
+                            </div>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={loopTailDelayMs}
+                              placeholder="200"
+                              onFocus={() => {
+                                focusedFieldRef.current = 'loopTailDelayMs';
+                              }}
+                              onChange={(e) => {
+                                lastLocalEditAtRef.current.loopTailDelayMs = Date.now();
+                                const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                                const firstDot = raw.indexOf('.');
+                                const cleaned =
+                                  firstDot >= 0
+                                    ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                                    : raw;
+                                setLoopTailDelayMs(cleaned);
+                                if (cleaned !== '' && !cleaned.endsWith('.')) {
+                                  const parsed = Number.parseFloat(cleaned);
+                                  if (Number.isFinite(parsed) && parsed >= 0) {
+                                    schedulePatch({
+                                      loopTailDelayMs: Math.min(3000, Math.round(parsed * 10) / 10),
+                                    });
+                                  }
+                                }
+                              }}
+                              onBlur={() => {
+                                if (focusedFieldRef.current === 'loopTailDelayMs') {
+                                  focusedFieldRef.current = null;
+                                }
+                                const val = Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0));
+                                setLoopTailDelayMs(String(val));
+                                if (
+                                  val !== Math.max(0, Math.min(3000, duelConfig.loopTailDelayMs ?? 200)) ||
+                                  'loopTailDelayMs' in debouncedPatchRef.current ||
+                                  'loopTailDelayMs' in queuedPatchRef.current
+                                ) {
+                                  lastLocalEditAtRef.current.loopTailDelayMs = Date.now();
+                                  void patchConfig({ loopTailDelayMs: val });
+                                }
+                              }}
+                              className={`w-full rounded-lg border px-3 py-2 text-xs font-mono font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                            />
+                          </div>
+                          <div className={`mt-1.5 font-mono text-[10px] ${theme.textMuted}`}>
+                            {hasTailLoops
+                              ? isBurstEnd
+                                ? `Ekor Loop ${tailStartLoop}–${tailEndLoop} · Burst Loop ${burstStartLoop}–${burstEndLoop}`
+                                : `Burst Loop ${burstStartLoop}–${burstEndLoop} · Ekor Loop ${tailStartLoop}–${tailEndLoop}`
+                              : `Semua Loop 1–${totalLoopsVal} masuk fase Burst`}
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
 
                   <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                     <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
@@ -2524,7 +2620,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 <span className="font-mono text-[10px] opacity-85">
                                   ({(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'rotary'
                                     ? `Rotary /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`
-                                    : `Loop-Tail Rotary · Burst ${rec.loopTailBurstLoops ?? report.usedConfig.loopTailBurstLoops ?? parseNumOrDefault(loopTailBurstLoops, 10, 1, 500)}L · +${rec.loopTailDelayMs ?? report.usedConfig.loopTailDelayMs ?? Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms · /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`})
+                                    : `Loop-Tail Rotary · Burst ${(rec.loopTailBurstPosition ?? report.usedConfig.loopTailBurstPosition ?? loopTailBurstPosition) === 'end' ? 'Akhir' : 'Awal'} ${rec.loopTailBurstLoops ?? report.usedConfig.loopTailBurstLoops ?? parseNumOrDefault(loopTailBurstLoops, 10, 1, 500)}L · +${rec.loopTailDelayMs ?? report.usedConfig.loopTailDelayMs ?? Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0))}ms · /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`})
                                 </span>
                               </span>
                               <div className={`font-mono text-[10px] ${theme.textMuted}`}>

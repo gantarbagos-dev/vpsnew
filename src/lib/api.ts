@@ -196,6 +196,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     loopCount: 50,
     targetOrder: 'ascending',
     kickMethod: 'loop_tail',
+    loopTailBurstPosition: 'start',
     loopTailBurstLoops: 10,
     loopTailDelayMs: 200,
     socketDelayApply: 1,
