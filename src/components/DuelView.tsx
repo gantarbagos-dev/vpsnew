@@ -70,9 +70,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     if (kickCountdown.remainingMs === 0) return '0';
     return String(duelConfig.autoListMs || 60000);
   });
-  const [timerKickAllMs, setTimerKickAllMs] = useState(String(duelConfig.timerKickAllMs ?? 100));
+  const [timerKickAllMs, setTimerKickAllMs] = useState(String(duelConfig.timerKickAllMs ?? 850));
   const [kickLimit, setKickLimit] = useState(
-    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)))
+    String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
@@ -98,6 +98,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [targetDelayApply, setTargetDelayApply] = useState<number>(
     Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1)))
   );
+  const [rejectIsolationEnabled, setRejectIsolationEnabled] = useState<boolean>(
+    duelConfig.rejectIsolationEnabled !== false
+  );
+  const [rejectCooldownMs, setRejectCooldownMs] = useState<string>(
+    String(Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))))
+  );
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [localTargets, setLocalTargets] = useState<string[]>(() => [...duelConfig.targets]);
   const localTargetsRef = useRef<string[]>([...duelConfig.targets]);
   const [presetName, setPresetName] = useState(
@@ -149,11 +156,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopTailDelayMs: number;
     socketDelayApply: number;
     targetDelayApply: number;
+    rejectIsolationEnabled: boolean;
+    rejectCooldownMs: number;
     targetsKey: string;
   }>({
     autoListMs: duelConfig.autoListMs || 60000,
-    timerKickAllMs: duelConfig.timerKickAllMs ?? 100,
-    kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)),
+    timerKickAllMs: duelConfig.timerKickAllMs ?? 850,
+    kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)),
     delaySocketMs: duelConfig.delaySocketMs ?? 10,
     delayTargetMs: duelConfig.delayTargetMs ?? 10,
     loopCount: duelConfig.loopCount ?? 50,
@@ -164,6 +173,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopTailDelayMs: Math.max(0, Math.min(3000, duelConfig.loopTailDelayMs ?? 200)),
     socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
     targetDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1))),
+    rejectIsolationEnabled: duelConfig.rejectIsolationEnabled !== false,
+    rejectCooldownMs: Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))),
     targetsKey: duelConfig.targets.join('\n'),
   });
   const roomClearedByUserRef = useRef<boolean>(false);
@@ -191,6 +202,33 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }
 
   const readyBots = useMemo(() => bots.filter((b) => b.status === 'ready'), [bots]);
+  const hasActiveBotCooldown = useMemo(
+    () => bots.some((b) => typeof b.kickCooldownUntilMs === 'number' && b.kickCooldownUntilMs > Date.now()),
+    [bots]
+  );
+
+  useEffect(() => {
+    if (!isActive || !hasActiveBotCooldown) return;
+    setCooldownNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setCooldownNowMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isActive, hasActiveBotCooldown]);
+
+  const isolatedBots = useMemo(
+    () =>
+      readyBots
+        .map((b) => ({
+          bot: b,
+          remMs:
+            typeof b.kickCooldownUntilMs === 'number'
+              ? Math.max(0, b.kickCooldownUntilMs - cooldownNowMs)
+              : 0,
+        }))
+        .filter((x) => x.remMs > 0),
+    [readyBots, cooldownNowMs]
+  );
   const botUserSet = useMemo(
     () => new Set(bots.map((b) => b.username.toLowerCase())),
     [bots]
@@ -456,6 +494,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopTailDelayMs,
     socketDelayApply,
     targetDelayApply,
+    rejectIsolationEnabled,
+    rejectCooldownMs,
   });
   localFormRef.current = {
     timerKickAllMs,
@@ -470,6 +510,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopTailDelayMs,
     socketDelayApply,
     targetDelayApply,
+    rejectIsolationEnabled,
+    rejectCooldownMs,
   };
 
   useEffect(() => {
@@ -489,7 +531,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextTimerKick = duelConfig.timerKickAllMs ?? 100;
+    const nextTimerKick = duelConfig.timerKickAllMs ?? 850;
     if (nextTimerKick !== prevSynced.timerKickAllMs) {
       if (canSyncFieldFromServer('timerKickAllMs')) {
         prevSynced.timerKickAllMs = nextTimerKick;
@@ -500,7 +542,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextKickLimit = Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200));
+    const nextKickLimit = Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50));
     if (nextKickLimit !== prevSynced.kickLimit) {
       if (canSyncFieldFromServer('kickLimit')) {
         prevSynced.kickLimit = nextKickLimit;
@@ -622,6 +664,32 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
+    const nextRejectIsolation = duelConfig.rejectIsolationEnabled !== false;
+    if (nextRejectIsolation !== prevSynced.rejectIsolationEnabled) {
+      if (canSyncFieldFromServer('rejectIsolationEnabled')) {
+        prevSynced.rejectIsolationEnabled = nextRejectIsolation;
+        setRejectIsolationEnabled((prev) =>
+          prev === nextRejectIsolation ? prev : nextRejectIsolation
+        );
+      } else if (localForm.rejectIsolationEnabled === nextRejectIsolation) {
+        prevSynced.rejectIsolationEnabled = nextRejectIsolation;
+      }
+    }
+
+    const nextRejectCooldown = Math.max(
+      200,
+      Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))
+    );
+    if (nextRejectCooldown !== prevSynced.rejectCooldownMs) {
+      if (canSyncFieldFromServer('rejectCooldownMs')) {
+        prevSynced.rejectCooldownMs = nextRejectCooldown;
+        const nextVal = String(nextRejectCooldown);
+        setRejectCooldownMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.rejectCooldownMs === String(nextRejectCooldown)) {
+        prevSynced.rejectCooldownMs = nextRejectCooldown;
+      }
+    }
+
     const nextTargetsKey = duelConfig.targets.join('\n');
     if (nextTargetsKey !== prevSynced.targetsKey) {
       if (canSyncFieldFromServer('targets')) {
@@ -647,6 +715,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.loopTailDelayMs,
     duelConfig.socketDelayApply,
     duelConfig.targetDelayApply,
+    duelConfig.rejectIsolationEnabled,
+    duelConfig.rejectCooldownMs,
     duelConfig.targets,
   ]);
 
@@ -993,8 +1063,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     return {
       arenaRoom: resolveLiveRoom(),
       autoListMs: parseNumOrDefault(rawAutoList, 60000, 1500),
-      timerKickAllMs: parseNumOrDefault(timerKickAllMs, 100, 0),
-      kickLimit: parseNumOrDefault(kickLimit, 200, 1, 200),
+      timerKickAllMs: parseNumOrDefault(timerKickAllMs, 850, 0),
+      kickLimit: parseNumOrDefault(kickLimit, 50, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
@@ -1005,6 +1075,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       loopTailDelayMs: Math.min(3000, parseDecimalOrDefault(loopTailDelayMs, 200, 0)),
       socketDelayApply,
       targetDelayApply,
+      rejectIsolationEnabled,
+      rejectCooldownMs: parseNumOrDefault(rejectCooldownMs, 1500, 200, 15000),
     };
   }
 
@@ -1137,6 +1209,17 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     if (typeof data.targetDelayApply === 'number' && Number.isFinite(data.targetDelayApply)) {
       lastLocalEditAtRef.current.targetDelayApply = now;
       setTargetDelayApply(Math.max(1, Math.min(5, Math.floor(data.targetDelayApply))));
+    }
+    if (typeof data.rejectIsolationEnabled === 'boolean') {
+      lastLocalEditAtRef.current.rejectIsolationEnabled = now;
+      setRejectIsolationEnabled(data.rejectIsolationEnabled);
+      payload.rejectIsolationEnabled = data.rejectIsolationEnabled;
+    }
+    if (typeof data.rejectCooldownMs === 'number' && Number.isFinite(data.rejectCooldownMs)) {
+      const clampedCd = Math.max(200, Math.min(15000, Math.round(data.rejectCooldownMs)));
+      lastLocalEditAtRef.current.rejectCooldownMs = now;
+      setRejectCooldownMs(String(clampedCd));
+      payload.rejectCooldownMs = clampedCd;
     }
     let patched = payload;
     if (Array.isArray(data.targets)) {
@@ -1508,6 +1591,28 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 </strong>
               </span>
             </div>
+            {isolatedBots.length > 0 && (
+              <div
+                className={`mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-[10px] ${
+                  theme.isDark
+                    ? 'border-amber-500/35 bg-amber-950/30 text-amber-300'
+                    : 'border-amber-300 bg-amber-50 text-amber-800'
+                }`}
+              >
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span className="font-bold uppercase">
+                  Isolasi ({isolatedBots.length}):
+                </span>
+                <span className="truncate">
+                  {isolatedBots
+                    .map(
+                      ({ bot, remMs }) =>
+                        `${bot.username} (${(remMs / 1000).toFixed(1)}s)`
+                    )
+                    .join(', ')}
+                </span>
+              </div>
+            )}
             {roomEvents.length > 0 && (
               <div className={`mt-2.5 max-h-28 space-y-1 overflow-y-auto border-t pt-2 font-mono text-[11px] ${theme.cardBorder} ${theme.textMuted}`}>
                 {roomEvents.slice(0, 6).map((ev) => (
@@ -1548,10 +1653,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     if (focusedFieldRef.current === 'timerKickAllMs') {
                       focusedFieldRef.current = null;
                     }
-                    const val = parseNumOrDefault(timerKickAllMs, 100, 0);
+                    const val = parseNumOrDefault(timerKickAllMs, 850, 0);
                     setTimerKickAllMs(String(val));
                     if (
-                      val !== (duelConfig.timerKickAllMs ?? 100) ||
+                      val !== (duelConfig.timerKickAllMs ?? 850) ||
                       'timerKickAllMs' in debouncedPatchRef.current ||
                       'timerKickAllMs' in queuedPatchRef.current
                     ) {
@@ -1587,10 +1692,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     if (focusedFieldRef.current === 'kickLimit') {
                       focusedFieldRef.current = null;
                     }
-                    const val = parseNumOrDefault(kickLimit, 200, 1, 200);
+                    const val = parseNumOrDefault(kickLimit, 50, 1, 200);
                     setKickLimit(String(val));
                     if (
-                      val !== Math.min(200, Math.max(1, duelConfig.kickLimit ?? 200)) ||
+                      val !== Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)) ||
                       'kickLimit' in debouncedPatchRef.current ||
                       'kickLimit' in queuedPatchRef.current
                     ) {
@@ -2160,6 +2265,103 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       <ChevronDown
                         className={`pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 ${theme.textMuted}`}
                       />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Per-Socket Reject Isolation Card */}
+                <div
+                  className={`rounded-xl border p-2.5 sm:p-3 ${
+                    rejectIsolationEnabled
+                      ? theme.isDark
+                        ? 'border-amber-500/30 bg-[#080E1A]/80'
+                        : 'border-amber-200 bg-amber-50/50'
+                      : `${theme.inputBg} ${theme.inputBorder}`
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase">
+                        <ShieldAlert
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            rejectIsolationEnabled ? 'text-amber-400' : theme.textMuted
+                          }`}
+                        />
+                        <span>ISOLASI SOCKET REJECT</span>
+                      </div>
+                      <p className={`mt-0.5 font-mono text-[10px] ${theme.textMuted}`}>
+                        {rejectIsolationEnabled
+                          ? 'Istirahatkan socket yg kena limit/reject; socket sehat tetap menembak.'
+                          : 'Nonaktif: semua socket tetap ikut loop meski kena reject.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {rejectIsolationEnabled && (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={200}
+                            max={15000}
+                            step={100}
+                            value={rejectCooldownMs}
+                            aria-label="Cooldown isolasi socket (ms)"
+                            onFocus={() => {
+                              focusedFieldRef.current = 'rejectCooldownMs';
+                            }}
+                            onChange={(e) => {
+                              lastLocalEditAtRef.current.rejectCooldownMs = Date.now();
+                              setRejectCooldownMs(e.target.value);
+                              const parsed = Number.parseInt(e.target.value, 10);
+                              if (Number.isFinite(parsed) && parsed >= 200) {
+                                schedulePatch({
+                                  rejectCooldownMs: Math.min(15000, Math.max(200, parsed)),
+                                });
+                              }
+                            }}
+                            onBlur={() => {
+                              if (focusedFieldRef.current === 'rejectCooldownMs') {
+                                focusedFieldRef.current = null;
+                              }
+                              const val = parseNumOrDefault(rejectCooldownMs, 1500, 200, 15000);
+                              setRejectCooldownMs(String(val));
+                              if (
+                                val !==
+                                  Math.max(
+                                    200,
+                                    Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))
+                                  ) ||
+                                'rejectCooldownMs' in debouncedPatchRef.current ||
+                                'rejectCooldownMs' in queuedPatchRef.current
+                              ) {
+                                lastLocalEditAtRef.current.rejectCooldownMs = Date.now();
+                                void patchConfig({ rejectCooldownMs: val });
+                              }
+                            }}
+                            className={`w-20 rounded-lg border px-2 py-1 text-center font-mono text-xs font-semibold tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                          />
+                          <span className={`font-mono text-[10px] ${theme.textMuted}`}>ms</span>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={rejectIsolationEnabled}
+                        onClick={() => {
+                          const next = !rejectIsolationEnabled;
+                          lastLocalEditAtRef.current.rejectIsolationEnabled = Date.now();
+                          setRejectIsolationEnabled(next);
+                          void patchConfig({ rejectIsolationEnabled: next });
+                        }}
+                        className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider transition-colors ${
+                          rejectIsolationEnabled
+                            ? theme.isDark
+                              ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                              : 'border-amber-300 bg-amber-100 text-amber-800'
+                            : `${theme.cardBorder} ${theme.textMuted}`
+                        }`}
+                      >
+                        {rejectIsolationEnabled ? 'ON' : 'OFF'}
+                      </button>
                     </div>
                   </div>
                 </div>

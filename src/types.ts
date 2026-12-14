@@ -42,6 +42,8 @@ export interface BotPublicState {
   jobsCompleted: number;
   jobsFailed: number;
   connectedAt: string | null;
+  kickCooldownUntilMs?: number | null;
+  kickRejectStreak?: number;
 }
 
 export interface RoomParticipant {
@@ -104,6 +106,8 @@ export interface DuelKickSettings {
   loopTailDelayMs: number;
   socketDelayApply: number;
   targetDelayApply: number;
+  rejectIsolationEnabled: boolean;
+  rejectCooldownMs: number;
   autoRejoin: boolean;
   targets: string[];
   whitelist: string[];

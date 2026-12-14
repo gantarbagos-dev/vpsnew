@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Palette,
   Sun,
@@ -42,6 +42,7 @@ interface SettingViewProps {
 }
 
 export const SettingView: React.FC<SettingViewProps> = React.memo(({
+  isActive = true,
   theme,
   themeId,
   onChangeTheme,
@@ -66,7 +67,22 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
   const [savedPresetNames, setSavedPresetNames] = useState<string[]>(() =>
     Object.keys(readStoredPresetMap<TroopSlotDraft[]>('migsock_troop_presets'))
   );
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasIsolatedBot = useMemo(
+    () => bots.some((b) => typeof b.kickCooldownUntilMs === 'number' && b.kickCooldownUntilMs > Date.now()),
+    [bots]
+  );
+
+  useEffect(() => {
+    if (!isActive || !hasIsolatedBot) return;
+    setCooldownNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setCooldownNowMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isActive, hasIsolatedBot]);
 
   const botBySlotOrUser = useMemo(() => {
     const map = new Map<number, BotPublicState>();
@@ -338,6 +354,20 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
       );
     }
     if (bot.status === 'ready') {
+      const remCdMs =
+        typeof bot.kickCooldownUntilMs === 'number'
+          ? Math.max(0, bot.kickCooldownUntilMs - cooldownNowMs)
+          : 0;
+      if (remCdMs > 0) {
+        return (
+          <span
+            title={`Isolasi reject (${Math.ceil(remCdMs)} ms)`}
+            className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-amber-500/45 bg-amber-500/20"
+          >
+            <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />
+          </span>
+        );
+      }
       return (
         <span
           title={`session.ready (${bot.latencyMs ?? '-'} ms)`}
@@ -606,6 +636,19 @@ export const SettingView: React.FC<SettingViewProps> = React.memo(({
                       </span>
                     </div>
                     <div className="col-span-3 flex items-center justify-end gap-1 sm:gap-1.5">
+                      {bot?.status === 'ready' &&
+                        typeof bot.kickCooldownUntilMs === 'number' &&
+                        bot.kickCooldownUntilMs > cooldownNowMs && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold tabular-nums ${
+                              theme.isDark
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            CD {((bot.kickCooldownUntilMs - cooldownNowMs) / 1000).toFixed(1)}s
+                          </span>
+                        )}
                       {bot?.status === 'ready' && (
                         <button
                           type="button"
