@@ -1591,7 +1591,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
               <div className="col-span-3 flex flex-col justify-end">
                 <label className={`mb-1 block text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
-                  KICK LIMIT (/S)
+                  KICK LIMIT (/500MS)
                 </label>
                 <input
                   type="number"
@@ -2433,9 +2433,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LIMIT GUARD</div>
                           <div className={`font-bold ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
                             {rec?.kickLimitUsed ?? report.usedConfig.kickLimit} /{' '}
-                            {(rec?.effectiveWindowMs ?? 1000) >= 1000
-                              ? `${(rec?.effectiveWindowMs ?? 1000) / 1000}s`
-                              : `${rec?.effectiveWindowMs ?? 1000}ms`}
+                            {(rec?.effectiveWindowMs ?? 500) >= 1000
+                              ? `${(rec?.effectiveWindowMs ?? 500) / 1000}s`
+                              : `${rec?.effectiveWindowMs ?? 500}ms`}
                           </div>
                         </div>
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
@@ -2577,7 +2577,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 )}{' '}
                                 · Laju Aman:{' '}
                                 <strong className={theme.textPrimary}>
-                                  ~{rec.estKicksPerSec ?? rec.estKicksPer500ms ?? '-'} / {rec.kickLimitUsed ?? report.usedConfig.kickLimit} per s
+                                  ~{rec.estKicksPer500ms ?? rec.estKicksPerSec ?? '-'} / {rec.kickLimitUsed ?? report.usedConfig.kickLimit} per 500ms
                                 </strong>{' '}
                                 · Drift: <strong className={theme.textPrimary}>{rec.countdownDriftMs} ms</strong>
                               </div>
