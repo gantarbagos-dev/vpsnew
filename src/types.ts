@@ -10,9 +10,7 @@ export type BotRole = 'troop' | 'bank';
 
 export type TargetOrder = 'ascending' | 'descending' | 'random';
 
-export type KickMethod = 'loop_tail' | 'rotary';
-
-export type LoopTailBurstPosition = 'start' | 'end';
+export type KickMethod = 'parallel' | 'rotary';
 
 export type UiThemeId = 'midnight' | 'obsidian' | 'slate' | 'daylight';
 
@@ -101,9 +99,6 @@ export interface DuelKickSettings {
   loopCount: number;
   targetOrder: TargetOrder;
   kickMethod: KickMethod;
-  loopTailBurstPosition: LoopTailBurstPosition;
-  loopTailBurstLoops: number;
-  loopTailDelayMs: number;
   socketDelayApply: number;
   targetDelayApply: number;
   rejectIsolationEnabled: boolean;
@@ -220,9 +215,6 @@ export interface DuelAnalysisRecommendation {
   rateLimitTotalWaitMs?: number;
   rateLimitRejections?: number;
   kickMethod?: KickMethod;
-  loopTailBurstPosition?: LoopTailBurstPosition;
-  loopTailBurstLoops?: number;
-  loopTailDelayMs?: number;
   socketDelayApply?: number;
   targetDelayApply?: number;
 }
@@ -246,9 +238,6 @@ export interface DuelAnalysisReport {
     delayTargetMs: number;
     loopCount: number;
     kickMethod?: KickMethod;
-    loopTailBurstPosition?: LoopTailBurstPosition;
-    loopTailBurstLoops?: number;
-    loopTailDelayMs?: number;
     socketDelayApply?: number;
     targetDelayApply?: number;
   };
