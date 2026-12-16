@@ -560,6 +560,8 @@ export class MigBotEngine {
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
   private cachedDuelAnalysisKey = '';
   private cachedDuelAnalysisReport: DuelAnalysisReport | null = null;
+  private duelFinalizedListeners = new Set<(report: DuelAnalysisReport) => void>();
+  private lastEmittedDuelSig = '';
 
   private activeDuelSession: {
     sessionId: string;
@@ -612,6 +614,50 @@ export class MigBotEngine {
     };
   }
 
+  public subscribeDuelFinalized(listener: (report: DuelAnalysisReport) => void): () => void {
+    this.duelFinalizedListeners.add(listener);
+    return () => {
+      this.duelFinalizedListeners.delete(listener);
+    };
+  }
+
+  private emitDuelFinalizedReportIfReady(
+    precomputedReport?: DuelAnalysisReport | null
+  ): void {
+    if (this.duelFinalizedListeners.size === 0) return;
+    const s = this.activeDuelSession;
+    if (!s || s.endedAtMs === null) return;
+    const report = precomputedReport ?? this.buildLastDuelAnalysisSnapshot();
+    if (!report) return;
+    const hasActivity =
+      report.kickAllTriggeredAtMs !== null ||
+      report.enemyKicked.length > 0 ||
+      report.squadKicked.length > 0 ||
+      report.totalVotesSent > 0;
+    if (!hasActivity) return;
+    const sig = [
+      report.sessionId,
+      report.endedAtMs ?? '',
+      report.totalVotesSent,
+      report.jobsSucceeded,
+      report.jobsFailed,
+      report.enemyKicked.length,
+      report.squadKicked.length,
+      report.loopsExecuted ?? 0,
+      report.recommendation.outcome,
+      report.recommendation.timerKickAllMs,
+    ].join('|');
+    if (sig === this.lastEmittedDuelSig) return;
+    this.lastEmittedDuelSig = sig;
+    for (const listener of this.duelFinalizedListeners) {
+      try {
+        listener(report);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
   public registerUiClient(ws: EngineSocket): void {
     this.clients.add(ws);
     this.sendSnapshotToClient(ws);
@@ -638,6 +684,9 @@ export class MigBotEngine {
       this.broadcastTimer = null;
     }
     const snap = this.getSnapshot();
+    if (this.activeDuelSession?.endedAtMs !== null) {
+      this.emitDuelFinalizedReportIfReady(snap.lastDuelAnalysis);
+    }
     for (const listener of this.snapshotListeners) {
       try {
         listener(snap);
@@ -957,6 +1006,18 @@ export class MigBotEngine {
   }
 
   private createDuelSession(room: string, startedAtMs = Date.now(), startedAtPerfMs = getPerfNow()) {
+    const prev = this.activeDuelSession;
+    if (prev && prev.endedAtMs === null) {
+      const prevVotes = Math.max(0, this.duelStats.totalVotesSent - prev.baseVotesSent);
+      if (
+        prev.kickAllTriggeredAtMs !== null ||
+        prev.squadKicked.length > 0 ||
+        prev.enemyKicked.length > 0 ||
+        prevVotes > 0
+      ) {
+        this.finalizeActiveDuelSession();
+      }
+    }
     const readyCount = Array.from(this.bots.values()).filter((b) => b.status === 'ready').length;
     const rtts = Array.from(this.bots.values())
       .map((b) => b.latencyExactMs ?? b.latencyMs)
@@ -1060,6 +1121,7 @@ export class MigBotEngine {
     if (rtts.length > 0) {
       s.rttSamplesMs = rtts;
     }
+    this.emitDuelFinalizedReportIfReady();
   }
 
   private roundTenths(val: number): number {
@@ -1141,6 +1203,9 @@ export class MigBotEngine {
       observedBy,
       perfMs: kickedPerfMs,
     });
+    if (session.endedAtMs !== null) {
+      this.emitDuelFinalizedReportIfReady();
+    }
     this.scheduleBroadcast();
   }
 
@@ -1660,7 +1725,14 @@ export class MigBotEngine {
       )
     );
 
-    const estCurrentArrivalMs = this.roundTenths(safeMinOneWayMs - currTimer + localDispatchOverheadMs);
+    const maxAdvanceStepMs =
+      currTimer >= 200
+        ? Math.min(20, Math.max(4, Math.round(currTimer * 0.025)))
+        : Math.min(10, Math.max(2, Math.round(Math.max(8, currTimer) * 0.12)));
+    const maxPullbackStepMs =
+      currTimer >= 200
+        ? Math.min(35, Math.max(5, Math.round(currTimer * 0.04)))
+        : Math.min(18, Math.max(3, Math.round(Math.max(8, currTimer) * 0.18)));
 
     // Gunakan downlink aktual dari bot observer pertama agar margin empiris dari timer yang baru dipakai akurat
     const lookupObserverDownlinkMs = (observerUsername?: string): number => {
@@ -1695,83 +1767,37 @@ export class MigBotEngine {
       session.countdownEndsAtMs !== null && firstSquadOffset !== null
         ? this.roundTenths(firstSquadOffset - squadObserverDownlinkMs - serverKickProcMs)
         : null;
+    const usableSquadMarginMs =
+      rawMeasuredSquadMarginMs !== null &&
+      rawMeasuredSquadMarginMs >= minSafePostZeroFloorMs &&
+      rawMeasuredSquadMarginMs <= 400
+        ? rawMeasuredSquadMarginMs
+        : null;
 
     const actualTriggerLeadFromZeroMs =
       session.countdownEndsAtPerfMs !== null && session.kickAllTriggeredAtPerfMs !== null
         ? this.roundTenths(session.countdownEndsAtPerfMs - session.kickAllTriggeredAtPerfMs)
         : null;
 
-    // Proyeksi kedatangan berbasis hasil aktual timer yang barusan dipakai (bila ada event duel)
-    const calcExpectedArrival = (timerMs: number): number => {
-      if (measuredPostZeroMarginMs !== null) {
-        return this.roundTenths(Math.max(0.5, measuredPostZeroMarginMs + (currTimer - timerMs)));
-      }
-      return this.roundTenths(Math.max(0.5, safeMinOneWayMs - timerMs + localDispatchOverheadMs));
-    };
+    // Cek kondisi AKTUAL keamanan & margin timer yang barusan dipakai pada duel terakhir
+    const hasRateOrSuspendDanger = rateLimitRejections > 0;
+    const measuredTooEarlyOrPreZero =
+      measuredPostZeroMarginMs !== null && measuredPostZeroMarginMs < minSafePostZeroFloorMs;
+    const hasRejectOrEarlyDanger = hasRateOrSuspendDanger || hasEarlyRejects;
 
-    const usedExpectedPostZeroArrivalMs =
-      session.kickAllTriggeredAtMs !== null
-        ? measuredPostZeroMarginMs !== null
-          ? this.roundTenths(Math.max(0.5, measuredPostZeroMarginMs))
-          : calcExpectedArrival(currTimer)
-        : null;
-
-    // Cek kondisi AKTUAL timer yang barusan dipakai pada duel terakhir
-    const hadPreZeroRejection =
-      hasEarlyRejects ||
-      rateLimitRejections > 0 ||
-      (session.countdownEndsAtMs !== null &&
-        session.kickAllTriggeredAtMs !== null &&
-        totalVotesSent > 0 &&
-        enemyCount === 0 &&
-        outcome === 'loss' &&
-        currTimer > maxSafePreZeroCap + 3);
-
-    const currTimerProvenSafe =
-      !hadPreZeroRejection &&
-      session.kickAllTriggeredAtMs !== null &&
-      currTimer > 0 &&
-      ((measuredPostZeroMarginMs !== null && measuredPostZeroMarginMs >= minSafePostZeroFloorMs) ||
-        (enemyCount > 0 && outcome === 'win'));
-
-    // Cap aman efektif mengikuti bukti aktual: jangan pangkas paksa timer yang barusan terbukti aman/menang
     const empiricalSafeCap =
-      measuredPostZeroMarginMs !== null && !hadPreZeroRejection
+      measuredPostZeroMarginMs !== null && !hasRejectOrEarlyDanger
         ? Math.max(
             MIN_RECOMMENDED_TIMER_KICKALL_MS,
             Math.floor(currTimer + measuredPostZeroMarginMs - minSafePostZeroFloorMs)
           )
         : null;
     const effectiveMaxSafeCap =
-      empiricalSafeCap !== null
-        ? Math.max(maxSafePreZeroCap, Math.min(currTimer + 12, empiricalSafeCap))
-        : currTimerProvenSafe
-          ? Math.max(maxSafePreZeroCap, currTimer)
-          : maxSafePreZeroCap;
-
-    const empiricalIdealTimer =
-      measuredPostZeroMarginMs !== null
-        ? Math.min(
-            effectiveMaxSafeCap,
-            Math.max(
-              MIN_RECOMMENDED_TIMER_KICKALL_MS,
-              Math.round(currTimer + (measuredPostZeroMarginMs - desiredPostZeroBufferMs))
-            )
-          )
-        : null;
-
-    const blendedIdealTimer =
-      empiricalIdealTimer !== null
-        ? empiricalIdealTimer
-        : Math.min(effectiveMaxSafeCap, idealPostZeroTimer);
-
-    const measuredMarginTooTightOrEarly =
-      measuredPostZeroMarginMs !== null && measuredPostZeroMarginMs < minSafePostZeroFloorMs;
-    const theoreticalOvershootWithoutProof =
-      !currTimerProvenSafe &&
-      session.countdownEndsAtMs !== null &&
-      session.kickAllTriggeredAtMs !== null &&
-      currTimer > effectiveMaxSafeCap;
+      currTimer === 0
+        ? maxSafePreZeroCap
+        : empiricalSafeCap !== null
+          ? Math.max(currTimer, Math.min(currTimer + maxAdvanceStepMs, empiricalSafeCap))
+          : currTimer + maxAdvanceStepMs;
 
     const netDiagText = `ping ${minRtt}/${avgRtt}/${maxRtt} ms · jitter ±${liveTemporalJitter} ms${
       wakeupLagMs >= 0.5 ? ` · lag timer ${wakeupLagMs} ms` : ''
@@ -1780,141 +1806,164 @@ export class MigBotEngine {
     }`;
 
     if (currTimer === 0) {
-      recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, Math.min(effectiveMaxSafeCap, blendedIdealTimer));
-      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
+      recTimer = Math.max(
+        MIN_RECOMMENDED_TIMER_KICKALL_MS,
+        Math.min(maxSafePreZeroCap, idealPostZeroTimer)
+      );
       reasons.push(
-        `TIMER KICKALL ${currTimer} ms baru menembak sesudah 0ms; majukan ke ${recTimer} ms (${netDiagText}) agar tiba tepat ~+${expectedArrivalAfterZero} ms setelah 0ms.`
+        `TIMER KICKALL ${currTimer} ms baru menembak sesudah 0ms; majukan ke ${recTimer} ms (${netDiagText}) agar kick tiba lebih cepat tepat sesudah 0ms.`
       );
-    } else if (hadPreZeroRejection || measuredMarginTooTightOrEarly || theoreticalOvershootWithoutProof) {
-      if (measuredMarginTooTightOrEarly && measuredPostZeroMarginMs !== null) {
-        const pullBackMs = Math.max(1, Math.ceil(desiredPostZeroBufferMs - measuredPostZeroMarginMs));
-        recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer - pullBackMs);
-        const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
-        reasons.push(
-          `TIMER KICKALL ${currTimer} ms barusan tiba terlalu mepet/awal (margin aktual ${
-            measuredPostZeroMarginMs <= 0
-              ? `${measuredPostZeroMarginMs} ms pre-0ms`
-              : `+${measuredPostZeroMarginMs} ms`
-          }); mundurkan ${currTimer}→${recTimer} ms (${netDiagText}) agar aman ~+${expectedArrivalAfterZero} ms stlh 0ms.`
-        );
-      } else {
-        const stepBackTarget =
-          currTimer > idealPostZeroTimer
-            ? Math.max(
-                MIN_RECOMMENDED_TIMER_KICKALL_MS,
-                Math.min(currTimer - Math.max(1, Math.round((currTimer - idealPostZeroTimer) * 0.7)), idealPostZeroTimer)
-              )
-            : Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer - 2);
-        recTimer = Math.min(effectiveMaxSafeCap, stepBackTarget);
-        const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
-        reasons.push(
-          hadPreZeroRejection
-            ? `Pada TIMER KICKALL ${currTimer} ms terdeteksi ${
-                rateLimitRejections > 0
-                  ? `${rateLimitRejections}x reject/limit`
-                  : hasEarlyRejects
-                    ? `${Math.round(failRatio * 100)}% vote gagal`
-                    : `0 musuh ter-kick (${totalVotesSent} vote terkirim)`
-              }; mundurkan ${currTimer}→${recTimer} ms (${netDiagText}) agar masuk tepat setelah 0ms (~+${expectedArrivalAfterZero} ms).`
-            : `TIMER KICKALL ${currTimer} ms berisiko tiba terlalu awal (${netDiagText}); mundurkan ke ${recTimer} ms agar tiba aman ~+${expectedArrivalAfterZero} ms setelah 0ms.`
-        );
-      }
+    } else if (measuredTooEarlyOrPreZero && measuredPostZeroMarginMs !== null) {
+      const safeTargetBufferMs = Math.max(
+        minSafePostZeroFloorMs + 1.2,
+        Math.min(11, desiredPostZeroBufferMs)
+      );
+      const rawPullBack = Math.max(1, Math.ceil(safeTargetBufferMs - measuredPostZeroMarginMs));
+      const pullBackMs = Math.min(maxPullbackStepMs, rawPullBack);
+      recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer - pullBackMs);
+      reasons.push(
+        `TIMER KICKALL ${currTimer} ms barusan tiba terlalu mepet/pre-0ms (${
+          measuredPostZeroMarginMs <= 0
+            ? `${measuredPostZeroMarginMs} ms`
+            : `+${measuredPostZeroMarginMs} ms`
+        }); mundurkan halus ${currTimer}→${recTimer} ms (${netDiagText}) agar aman dari reject & tetap mendarat sesudah 0ms.`
+      );
+    } else if (hasEarlyRejects || (hasRateOrSuspendDanger && (measuredPostZeroMarginMs === null || measuredPostZeroMarginMs < desiredPostZeroBufferMs + 2 || enemyCount === 0))) {
+      const rejectPullBack = Math.min(
+        maxPullbackStepMs,
+        Math.max(
+          2,
+          Math.round(
+            (hasEarlyRejects ? earlyRejectPadMs : 2) +
+              Math.min(6, liveTemporalJitter * 0.7) +
+              Math.min(5, rateLimitRejections)
+          )
+        )
+      );
+      recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer - rejectPullBack);
+      reasons.push(
+        `Terdeteksi ${
+          rateLimitRejections > 0
+            ? `${rateLimitRejections}x reject/limit`
+            : `${jobsFailed}/${totalJobs} vote gagal`
+        } pada TIMER KICKALL ${currTimer} ms; tarik aman ${currTimer}→${recTimer} ms (${netDiagText}) agar terhindar dari suspend/reject dan tetap masuk sesudah 0ms.`
+      );
+    } else if (hasRateOrSuspendDanger && measuredPostZeroMarginMs !== null) {
+      // Tembakan awal sudah aman di +measuredPostZeroMarginMs setelah 0ms; reject terjadi di loop lanjutan -> jaga timer tetap stabil & aman
+      recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer - 1);
+      reasons.push(
+        `Masuk awal sudah aman (+${measuredPostZeroMarginMs} ms stlh 0ms), namun terjadi ${rateLimitRejections}x reject di loop lanjutan; tahan aman ke ${recTimer} ms & rapikan jeda socket/target.`
+      );
     } else if (enemyStruckFirst || outcome === 'loss') {
-      // Kalah / tertinggal di kick #1 tanpa reject pre-0ms -> rapatkan TIMER KICKALL berdasarkan kondisi aktual currTimer!
-      const tightBufferMs = Math.max(
-        minSafePostZeroFloorMs,
-        this.roundTenths(desiredPostZeroBufferMs * 0.68)
-      );
-      const aggressiveSafeTimer = Math.min(
-        effectiveMaxSafeCap,
-        Math.max(
-          MIN_RECOMMENDED_TIMER_KICKALL_MS,
-          Math.round(safeMinOneWayMs - tightBufferMs + localDispatchOverheadMs)
-        )
-      );
-      const empiricalBumpTimer =
-        measuredPostZeroMarginMs !== null && measuredPostZeroMarginMs > minSafePostZeroFloorMs + 1.5
-          ? Math.min(
-              effectiveMaxSafeCap,
-              Math.round(
-                currTimer +
-                  Math.min(10, Math.max(1, (measuredPostZeroMarginMs - minSafePostZeroFloorMs) * 0.65))
-              )
-            )
-          : rawMeasuredSquadMarginMs !== null &&
-              estCurrentArrivalMs > Math.max(minSafePostZeroFloorMs + 1.5, rawMeasuredSquadMarginMs)
-            ? Math.min(
-                effectiveMaxSafeCap,
-                Math.round(
-                  currTimer +
-                    Math.min(
-                      8,
-                      Math.max(1, (estCurrentArrivalMs - Math.max(minSafePostZeroFloorMs, rawMeasuredSquadMarginMs)) * 0.7)
-                    )
-                )
-              )
-            : Math.min(effectiveMaxSafeCap, currTimer + 2);
-      recTimer = Math.min(
-        effectiveMaxSafeCap,
-        Math.max(
-          MIN_RECOMMENDED_TIMER_KICKALL_MS,
-          currTimer,
-          blendedIdealTimer,
-          aggressiveSafeTimer,
-          empiricalBumpTimer
-        )
-      );
-      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
+      let advanceMs = 0;
+      if (measuredPostZeroMarginMs !== null) {
+        const headroom = Math.max(0, measuredPostZeroMarginMs - minSafePostZeroFloorMs);
+        advanceMs = headroom >= 0.8 ? Math.max(1, Math.round(headroom * 0.72)) : 0;
+      } else if (usableSquadMarginMs !== null) {
+        const inferredHeadroom = Math.max(0, usableSquadMarginMs - minSafePostZeroFloorMs);
+        advanceMs =
+          inferredHeadroom >= 1.2
+            ? Math.min(12, Math.max(2, Math.round(inferredHeadroom * 0.45)))
+            : 2;
+      } else if (currTimer < maxSafePreZeroCap) {
+        advanceMs = Math.max(2, Math.round((maxSafePreZeroCap - currTimer) * 0.65));
+      } else {
+        advanceMs = Math.max(3, Math.round(4 + Math.min(6, liveTemporalJitter * 0.8)));
+      }
+      advanceMs = Math.min(maxAdvanceStepMs, advanceMs);
+      recTimer = Math.min(effectiveMaxSafeCap, currTimer + advanceMs);
       reasons.push(
         recTimer > currTimer
           ? `${
               enemyStruckFirst ? 'Lawan lebih dulu di kick #1' : 'Duel kalah'
-            } pada TIMER KICKALL ${currTimer} ms${
-              measuredPostZeroMarginMs !== null ? ` (margin aktual +${measuredPostZeroMarginMs} ms)` : ''
-            }; majukan ${currTimer}→${recTimer} ms (${netDiagText}) agar tiba lebih cepat ~+${expectedArrivalAfterZero} ms sesudah 0ms.`
-          : `TIMER KICKALL ${currTimer} ms sudah pada batas agresif teraman (${netDiagText}) untuk tiba ~+${expectedArrivalAfterZero} ms sesudah 0ms.`
+            } tanpa reject pada TIMER KICKALL ${currTimer} ms${
+              measuredPostZeroMarginMs !== null ? ` (tiba +${measuredPostZeroMarginMs} ms stlh 0ms)` : ''
+            }; majukan ${currTimer}→${recTimer} ms (${netDiagText}) agar kick lebih cepat sampai sesudah 0ms & tetap aman.`
+          : `TIMER KICKALL ${currTimer} ms sudah di batas agresif teraman (+${measuredPostZeroMarginMs} ms stlh 0ms, ${netDiagText}); percepat lewat DELAY SOCKET/TARGET.`
       );
-    } else if (outcome === 'win') {
-      const empiricalAdvanceTimer =
-        measuredPostZeroMarginMs !== null &&
-        measuredPostZeroMarginMs > desiredPostZeroBufferMs + 2 &&
-        currTimer < effectiveMaxSafeCap
-          ? Math.min(
-              effectiveMaxSafeCap,
-              Math.round(currTimer + Math.min(6, Math.max(1, (measuredPostZeroMarginMs - desiredPostZeroBufferMs) * 0.5)))
-            )
-          : currTimer;
-      recTimer = Math.min(
-        effectiveMaxSafeCap,
-        Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, currTimer, blendedIdealTimer, empiricalAdvanceTimer)
-      );
-      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
+    } else if (outcome === 'win' || outcome === 'draw') {
+      let advanceMs = 0;
+      if (measuredPostZeroMarginMs !== null) {
+        const headroom = Math.max(0, measuredPostZeroMarginMs - minSafePostZeroFloorMs);
+        advanceMs = headroom >= 1.0 ? Math.max(1, Math.round(headroom * 0.55)) : 0;
+      } else if (usableSquadMarginMs !== null) {
+        const inferredHeadroom = Math.max(0, usableSquadMarginMs - minSafePostZeroFloorMs);
+        advanceMs =
+          inferredHeadroom >= 1.5
+            ? Math.min(8, Math.max(2, Math.round(inferredHeadroom * 0.35)))
+            : 2;
+      } else if (currTimer < maxSafePreZeroCap) {
+        advanceMs = Math.max(2, Math.round((maxSafePreZeroCap - currTimer) * 0.45));
+      } else {
+        advanceMs = Math.max(2, Math.round(2 + Math.min(4, liveTemporalJitter * 0.5)));
+      }
+      advanceMs = Math.min(maxAdvanceStepMs, advanceMs);
+      recTimer = Math.min(effectiveMaxSafeCap, currTimer + advanceMs);
       reasons.push(
         recTimer > currTimer
-          ? `Menang dengan TIMER KICKALL ${currTimer} ms${
-              measuredPostZeroMarginMs !== null
-                ? ` (margin aktual +${measuredPostZeroMarginMs} ms stlh 0ms)`
-                : ''
-            }; rapatkan ${currTimer}→${recTimer} ms agar tiba lebih cepat ~+${expectedArrivalAfterZero} ms stlh 0ms.`
-          : `TIMER KICKALL ${currTimer} ms barusan terbukti optimal (${
-              measuredPostZeroMarginMs !== null ? `aktual +${measuredPostZeroMarginMs} ms stlh 0ms · ` : ''
+          ? `${outcome === 'win' ? 'Menang bersih' : 'Duel imbang'} bebas reject pada TIMER KICKALL ${currTimer} ms${
+              measuredPostZeroMarginMs !== null ? ` (tiba +${measuredPostZeroMarginMs} ms stlh 0ms)` : ''
+            }; rapatkan sedikit ${currTimer}→${recTimer} ms (${netDiagText}) agar tembakan tiba lebih cepat sesudah 0ms & tetap aman.`
+          : `TIMER KICKALL ${currTimer} ms sudah di batas tercepat paling aman (${
+              measuredPostZeroMarginMs !== null ? `tiba +${measuredPostZeroMarginMs} ms stlh 0ms · ` : ''
             }${netDiagText}).`
       );
     } else {
-      recTimer = Math.min(
-        effectiveMaxSafeCap,
-        Math.max(
-          MIN_RECOMMENDED_TIMER_KICKALL_MS,
-          currTimer <= effectiveMaxSafeCap ? Math.max(currTimer, blendedIdealTimer) : blendedIdealTimer
-        )
-      );
-      const expectedArrivalAfterZero = calcExpectedArrival(recTimer);
+      // Sesi idle / countdown tanpa hasil win/loss penuh
+      let advanceMs = 0;
+      if (measuredPostZeroMarginMs !== null) {
+        const headroom = Math.max(0, measuredPostZeroMarginMs - minSafePostZeroFloorMs);
+        advanceMs = headroom >= 1.2 ? Math.max(1, Math.round(headroom * 0.45)) : 0;
+      } else if (totalVotesSent > 0) {
+        advanceMs = Math.max(2, Math.round(2 + Math.min(3, liveTemporalJitter * 0.4)));
+      } else if (currTimer < maxSafePreZeroCap) {
+        advanceMs = Math.max(1, Math.round((maxSafePreZeroCap - currTimer) * 0.4));
+      }
+      advanceMs = Math.min(maxAdvanceStepMs, advanceMs);
+      recTimer = Math.min(effectiveMaxSafeCap, currTimer + advanceMs);
       reasons.push(
-        `Kalibrasi berdasar sesi ${currTimer} ms (${netDiagText}): setel TIMER KICKALL ${recTimer} ms agar tiba cepat ~+${expectedArrivalAfterZero} ms setelah 0ms.`
+        recTimer > currTimer
+          ? `Kalibrasi aman dari set ${currTimer}→${recTimer} ms (${netDiagText}) agar kick tiba lebih cepat sesudah 0ms dan bebas reject.`
+          : `TIMER KICKALL ${currTimer} ms dipertahankan (${netDiagText}); jalankan 1 duel lagi untuk kalibrasi tembakan lanjutan.`
       );
     }
 
     recTimer = Math.max(MIN_RECOMMENDED_TIMER_KICKALL_MS, Math.round(recTimer));
+
+    const usesPhysicalRttAnchor =
+      measuredPostZeroMarginMs === null &&
+      (currTimer === 0 ||
+        currTimer <= safeMinOneWayMs + localDispatchOverheadMs - minSafePostZeroFloorMs);
+
+    const baselineArrivalAtCurrMs =
+      measuredPostZeroMarginMs !== null
+        ? measuredPostZeroMarginMs
+        : usesPhysicalRttAnchor
+          ? safeMinOneWayMs - currTimer + localDispatchOverheadMs
+          : usableSquadMarginMs !== null
+            ? usableSquadMarginMs
+            : Math.max(
+                desiredPostZeroBufferMs + 2,
+                minSafePostZeroFloorMs +
+                  (recTimer > currTimer ? recTimer - currTimer : 0) +
+                  3
+              );
+
+    const calcExpectedArrival = (timerMs: number): number => {
+      if (measuredPostZeroMarginMs !== null || usesPhysicalRttAnchor) {
+        return this.roundTenths(Math.max(0.5, baselineArrivalAtCurrMs + (currTimer - timerMs)));
+      }
+      return this.roundTenths(
+        Math.max(minSafePostZeroFloorMs, baselineArrivalAtCurrMs + (currTimer - timerMs))
+      );
+    };
+
+    const usedExpectedPostZeroArrivalMs =
+      session.kickAllTriggeredAtMs !== null
+        ? measuredPostZeroMarginMs !== null
+          ? this.roundTenths(measuredPostZeroMarginMs)
+          : this.roundTenths(Math.max(0.5, baselineArrivalAtCurrMs))
+        : null;
     const expectedPostZeroArrivalMs = calcExpectedArrival(recTimer);
 
     if (totalVotesSent === 0 && session.kickAllTriggeredAtMs !== null) {
@@ -7232,5 +7281,6 @@ export class MigBotEngine {
     }
     this.clients.clear();
     this.snapshotListeners.clear();
+    this.duelFinalizedListeners.clear();
   }
 }

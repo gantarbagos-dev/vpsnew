@@ -319,4 +319,85 @@ export interface ManagedUserAccessRow {
   bankUsername?: string | null;
 }
 
+export type TeamJournalOutcome = 'win' | 'loss' | 'draw' | 'idle';
+
+export interface TeamJournalEntry {
+  id: string;
+  sessionId: string;
+  username: AllowedAuthUser;
+  room: string;
+  outcome: TeamJournalOutcome;
+  headline: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  recordedAtMs: number;
+  updatedAtMs: number;
+  squadTotal: number;
+  squadKickedCount: number;
+  enemyTotal: number;
+  enemyKickedCount: number;
+  squadKickedNames: string[];
+  enemyKickedNames: string[];
+  squadKickedOffsetsMs?: number[];
+  enemyKickedOffsetsMs?: number[];
+  totalVotesSent: number;
+  jobsSucceeded: number;
+  jobsFailed: number;
+  loopsExecuted: number;
+  rateLimitRejections: number;
+  rateLimitWaitsCount: number;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  firstKickGapMs: number | null;
+  firstEnemyKickedOffsetMs: number | null;
+  firstSquadKickedOffsetMs: number | null;
+  usedConfig: {
+    timerKickAllMs: number;
+    kickLimit: number;
+    delaySocketMs: number;
+    delayTargetMs: number;
+    loopCount: number;
+    kickMethod: KickMethod;
+    socketDelayApply: number;
+    targetDelayApply: number;
+  };
+  recommendedConfig: {
+    timerKickAllMs: number;
+    delaySocketMs: number;
+    delayTargetMs: number;
+  };
+  reasons: string[];
+  note?: string;
+}
+
+export interface TeamJournalUserStats {
+  username: AllowedAuthUser;
+  totalMatches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  idleMatches: number;
+  winRatePct: number;
+  totalEnemyKicked: number;
+  totalSquadKicked: number;
+  totalVotesSent: number;
+  avgTimerKickAllMs: number | null;
+  lastMatchAtMs: number | null;
+}
+
+export interface TeamJournalResponse {
+  ok: boolean;
+  entries: TeamJournalEntry[];
+  userStats: TeamJournalUserStats[];
+  teamTotals: {
+    totalMatches: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    activeUsers: number;
+    totalEnemyKicked: number;
+    totalSquadKicked: number;
+  };
+}
+
 

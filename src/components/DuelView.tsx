@@ -2613,14 +2613,16 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 <div className={`mt-0.5 text-[9px] ${theme.textMuted}`}>
                                   {hasArrivalGain ? (
                                     <>
-                                      Tiba ~+{usedArrival}ms →{' '}
+                                      Tiba ~{usedArrival >= 0 ? `+${usedArrival}` : `${usedArrival}`}ms →{' '}
                                       <span className={theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}>
-                                        +{expectedArrival}ms
+                                        {expectedArrival >= 0 ? `+${expectedArrival}` : `${expectedArrival}`}ms
                                       </span>{' '}
                                       stlh 0ms
                                     </>
                                   ) : (
-                                    <>Tiba ~+{expectedArrival}ms stlh 0ms</>
+                                    <>
+                                      Tiba ~{expectedArrival >= 0 ? `+${expectedArrival}` : `${expectedArrival}`}ms stlh 0ms
+                                    </>
                                   )}
                                   {typeof rec.temporalOneWayJitterMs === 'number'
                                     ? ` · jitter ±${rec.temporalOneWayJitterMs}ms`

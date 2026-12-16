@@ -7,11 +7,19 @@ import type {
   AllowedAuthUser,
   AuthStatusResponse,
   DeviceLockStatus,
+  DuelAnalysisReport,
   DuelKickSettings,
   EngineSnapshot,
   ManagedDeviceLockRow,
   ManagedUserAccessRow,
+  TeamJournalEntry,
 } from '../types';
+import {
+  MAX_TEAM_JOURNAL_ENTRIES,
+  buildTeamJournalEntryFromReport,
+  computeTeamJournalResponse,
+  sanitizeTeamJournalEntries,
+} from './teamJournal';
 import {
   enforcePostLoginDeviceLock,
   fetchCloudLockDevice,
@@ -36,6 +44,7 @@ const LOGIN_REJECT_MESSAGE = 'Akses login ditolak, silahkan hubungi gantar';
 const ALLOWLIST_STORAGE_KEY = 'migsock_local_allowlist_v1';
 const DEVICES_STORAGE_KEY = 'migsock_local_devices_v1';
 const SESSIONS_STORAGE_KEY = 'migsock_local_sessions_v1';
+const TEAM_JOURNAL_STORAGE_KEY = 'migsock_local_team_journal_v1';
 const AUTH_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 export function isApkLocalMode(): boolean {
@@ -988,6 +997,65 @@ class LocalAuthManager {
 
 let singletonAuth: LocalAuthManager | null = null;
 let singletonEngine: MigBotEngine | null = null;
+let activeLocalSessionUser: AllowedAuthUser | null = null;
+const localJournalUpdateListeners = new Set<() => void>();
+
+function notifyLocalJournalUpdated(): void {
+  for (const listener of localJournalUpdateListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function subscribeLocalJournalUpdates(listener: () => void): () => void {
+  localJournalUpdateListeners.add(listener);
+  return () => {
+    localJournalUpdateListeners.delete(listener);
+  };
+}
+
+function loadLocalJournalEntries(): TeamJournalEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(TEAM_JOURNAL_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeTeamJournalEntries(JSON.parse(raw) as unknown);
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalJournalEntries(entries: TeamJournalEntry[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TEAM_JOURNAL_STORAGE_KEY, JSON.stringify(entries));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function upsertLocalJournalFromReport(username: string, report: DuelAnalysisReport): void {
+  const cleanUser = username.trim().toLowerCase() || 'unknown';
+  const entries = loadLocalJournalEntries();
+  const targetId = `${cleanUser}:${report.sessionId}`;
+  const idx = entries.findIndex((e) => e.id === targetId);
+  const prev = idx >= 0 ? entries[idx] : undefined;
+  const next = buildTeamJournalEntryFromReport(cleanUser, report, prev);
+  if (idx >= 0) {
+    entries[idx] = next;
+  } else {
+    entries.unshift(next);
+  }
+  entries.sort((a, b) => (b.endedAtMs || b.recordedAtMs) - (a.endedAtMs || a.recordedAtMs));
+  if (entries.length > MAX_TEAM_JOURNAL_ENTRIES) {
+    entries.length = MAX_TEAM_JOURNAL_ENTRIES;
+  }
+  saveLocalJournalEntries(entries);
+  notifyLocalJournalUpdated();
+}
 
 function getLocalAuth(): LocalAuthManager {
   if (!singletonAuth) singletonAuth = new LocalAuthManager();
@@ -995,7 +1063,14 @@ function getLocalAuth(): LocalAuthManager {
 }
 
 export function getLocalEngine(): MigBotEngine {
-  if (!singletonEngine) singletonEngine = new MigBotEngine(createRelaySocket);
+  if (!singletonEngine) {
+    singletonEngine = new MigBotEngine(createRelaySocket);
+    singletonEngine.subscribeDuelFinalized((report) => {
+      if (activeLocalSessionUser) {
+        upsertLocalJournalFromReport(activeLocalSessionUser, report);
+      }
+    });
+  }
   return singletonEngine;
 }
 
@@ -1037,19 +1112,26 @@ export async function localApiRequest<T = unknown>(
     return { ok: true, mode: 'apk-localhost' } as T;
   }
   if (pathname === '/api/auth/status' && method === 'GET') {
-    return (await auth.getStatusAsync(authToken, parsedUrl.searchParams.get('deviceId'))) as T;
+    const status = await auth.getStatusAsync(authToken, parsedUrl.searchParams.get('deviceId'));
+    if (status.authenticated && status.user) {
+      activeLocalSessionUser = status.user;
+    }
+    return status as T;
   }
   if (pathname === '/api/auth/login' && method === 'POST') {
-    return (await auth.login(rec.username, rec.password, {
+    const res = await auth.login(rec.username, rec.password, {
       deviceId: typeof rec.deviceId === 'string' ? rec.deviceId : undefined,
       label: typeof rec.deviceLabel === 'string' ? rec.deviceLabel : undefined,
       platform:
         rec.platform === 'android-apk' || rec.platform === 'web' ? rec.platform : undefined,
-    })) as T;
+    });
+    activeLocalSessionUser = res.user;
+    return res as T;
   }
   if (pathname === '/api/auth/logout' && method === 'POST') {
     engine.disconnectAll();
     engine.logoutBank();
+    activeLocalSessionUser = null;
     auth.logout(authToken);
     return { ok: true } as T;
   }
@@ -1059,6 +1141,7 @@ export async function localApiRequest<T = unknown>(
     onUnauthorized?.();
     throw new Error(LOGIN_REJECT_MESSAGE);
   }
+  activeLocalSessionUser = session.user;
 
   const enrichLocalUsers = (rows: ManagedUserAccessRow[]): ManagedUserAccessRow[] => {
     const summary = engine.getSquadSocketSummary();
@@ -1360,6 +1443,69 @@ export async function localApiRequest<T = unknown>(
   if (pathname === '/api/stats/reset' && method === 'POST') {
     engine.resetStats();
     return { ok: true } as T;
+  }
+
+  if (pathname === '/api/journal' && method === 'GET') {
+    const knownUsers = auth.listManagedUsers().map((u) => u.username);
+    return computeTeamJournalResponse(loadLocalJournalEntries(), knownUsers) as T;
+  }
+  if (pathname === '/api/journal/note' && method === 'POST') {
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const note = typeof rec.note === 'string' ? rec.note.trim().slice(0, 240) : '';
+    if (!id) throw new Error('ID pertandingan tidak valid.');
+    const entries = loadLocalJournalEntries();
+    const idx = entries.findIndex((e) => e.id === id);
+    if (idx < 0) throw new Error('Catatan pertandingan tidak ditemukan.');
+    if (session.user !== OWNER_AUTH_USER && entries[idx].username !== session.user) {
+      throw new Error('Anda hanya dapat mengubah catatan pertandingan milik Anda sendiri.');
+    }
+    const updated: TeamJournalEntry = {
+      ...entries[idx],
+      note: note || undefined,
+      updatedAtMs: Date.now(),
+    };
+    entries[idx] = updated;
+    saveLocalJournalEntries(entries);
+    notifyLocalJournalUpdated();
+    return { ok: true, entry: updated } as T;
+  }
+  const journalDeleteMatch = /^\/api\/journal\/([^/]+)$/.exec(pathname);
+  if (journalDeleteMatch && method === 'DELETE') {
+    const id = decodeURIComponent(journalDeleteMatch[1] || '').trim();
+    const entries = loadLocalJournalEntries();
+    const idx = entries.findIndex((e) => e.id === id);
+    if (idx < 0) throw new Error('Riwayat pertandingan tidak ditemukan.');
+    if (session.user !== OWNER_AUTH_USER && entries[idx].username !== session.user) {
+      throw new Error('Hanya owner (gan) atau pemilik data yang dapat menghapus riwayat ini.');
+    }
+    entries.splice(idx, 1);
+    saveLocalJournalEntries(entries);
+    notifyLocalJournalUpdated();
+    return { ok: true } as T;
+  }
+  if (pathname === '/api/journal/clear' && method === 'POST') {
+    const targetUser =
+      typeof rec.username === 'string' ? rec.username.trim().toLowerCase() : '';
+    const entries = loadLocalJournalEntries();
+    if (session.user !== OWNER_AUTH_USER) {
+      if (targetUser && targetUser !== session.user) {
+        throw new Error('Anda hanya dapat menghapus riwayat pertandingan milik Anda sendiri.');
+      }
+      const next = entries.filter((e) => e.username !== session.user);
+      const removed = entries.length - next.length;
+      if (removed > 0) {
+        saveLocalJournalEntries(next);
+        notifyLocalJournalUpdated();
+      }
+      return { ok: true, removed } as T;
+    }
+    const next = targetUser ? entries.filter((e) => e.username !== targetUser) : [];
+    const removed = entries.length - next.length;
+    if (removed > 0) {
+      saveLocalJournalEntries(next);
+      notifyLocalJournalUpdated();
+    }
+    return { ok: true, removed } as T;
   }
 
   throw new Error(`Endpoint lokal tidak dikenal: ${url}`);
