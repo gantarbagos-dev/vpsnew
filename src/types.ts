@@ -321,6 +321,8 @@ export interface ManagedUserAccessRow {
 
 export type TeamJournalOutcome = 'win' | 'loss' | 'draw' | 'idle';
 
+export type JournalVisibility = 'public' | 'private';
+
 export interface TeamJournalEntry {
   id: string;
   sessionId: string;
@@ -372,6 +374,7 @@ export interface TeamJournalEntry {
 
 export interface TeamJournalUserStats {
   username: AllowedAuthUser;
+  visibility?: JournalVisibility;
   totalMatches: number;
   wins: number;
   losses: number;
@@ -387,6 +390,7 @@ export interface TeamJournalUserStats {
 
 export interface TeamJournalResponse {
   ok: boolean;
+  myVisibility?: JournalVisibility;
   entries: TeamJournalEntry[];
   userStats: TeamJournalUserStats[];
   teamTotals: {

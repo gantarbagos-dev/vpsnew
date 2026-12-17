@@ -19,6 +19,7 @@ import type {
   DuelStats,
   EngineSnapshot,
   FlatRunStatus,
+  JournalVisibility,
   KickCountdownState,
   ManagedDeviceLockRow,
   ManagedUserAccessRow,
@@ -34,7 +35,9 @@ import type {
 import {
   MAX_TEAM_JOURNAL_ENTRIES,
   buildTeamJournalEntryFromReport,
-  computeTeamJournalResponse,
+  computeScopedTeamJournalResponse,
+  resolveUserJournalVisibility,
+  sanitizeJournalVisibilityMap,
   sanitizeTeamJournalEntries,
 } from './src/lib/teamJournal.ts';
 
@@ -55,6 +58,7 @@ const AUTH_ALLOWLIST_PATH = path.resolve(AUTH_STORE_DIR, 'access-allowlist.json'
 const AUTH_SESSIONS_PATH = path.resolve(AUTH_STORE_DIR, 'auth-sessions.json');
 const AUTH_DEVICES_PATH = path.resolve(AUTH_STORE_DIR, 'device-locks.json');
 const TEAM_JOURNAL_PATH = path.resolve(AUTH_STORE_DIR, 'team-journal.json');
+const JOURNAL_VISIBILITY_PATH = path.resolve(AUTH_STORE_DIR, 'journal-visibility.json');
 const LOGIN_REJECT_MESSAGE = 'Akses login ditolak, silahkan hubungi gantar';
 const DEVICE_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
 
@@ -1103,9 +1107,11 @@ function extractBearerToken(req: express.Request): string | null {
 
 class TeamJournalManager {
   private entries: TeamJournalEntry[] = [];
+  private visibilityByUser: Record<string, JournalVisibility> = {};
 
   constructor() {
     this.load();
+    this.loadVisibility();
   }
 
   private load(): void {
@@ -1116,6 +1122,17 @@ class TeamJournalManager {
       this.entries = sanitizeTeamJournalEntries(parsed);
     } catch {
       this.entries = [];
+    }
+  }
+
+  private loadVisibility(): void {
+    try {
+      if (!fs.existsSync(JOURNAL_VISIBILITY_PATH)) return;
+      const raw = fs.readFileSync(JOURNAL_VISIBILITY_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      this.visibilityByUser = sanitizeJournalVisibilityMap(parsed);
+    } catch {
+      this.visibilityByUser = {};
     }
   }
 
@@ -1133,6 +1150,39 @@ class TeamJournalManager {
     } catch {
       // ignore journal persistence errors
     }
+  }
+
+  private saveVisibility(): void {
+    try {
+      if (!fs.existsSync(AUTH_STORE_DIR)) {
+        fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
+      }
+      const tmpPath = `${JOURNAL_VISIBILITY_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.visibilityByUser, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, JOURNAL_VISIBILITY_PATH);
+    } catch {
+      // ignore visibility persistence errors
+    }
+  }
+
+  public getUserVisibility(username: AllowedAuthUser): JournalVisibility {
+    return resolveUserJournalVisibility(username, this.visibilityByUser, OWNER_AUTH_USER);
+  }
+
+  public setUserVisibility(
+    username: AllowedAuthUser,
+    visibility: JournalVisibility
+  ): JournalVisibility {
+    const clean = username.trim().toLowerCase();
+    if (!clean || !USERNAME_PATTERN.test(clean)) {
+      throw new Error('Username tidak valid.');
+    }
+    this.visibilityByUser[clean] = visibility;
+    this.saveVisibility();
+    return visibility;
   }
 
   public upsertFromReport(
@@ -1161,8 +1211,17 @@ class TeamJournalManager {
     return nextEntry;
   }
 
-  public getResponse(knownUsers: readonly string[]): TeamJournalResponse {
-    return computeTeamJournalResponse(this.entries, knownUsers);
+  public getResponse(
+    knownUsers: readonly string[],
+    viewerUser: AllowedAuthUser
+  ): TeamJournalResponse {
+    return computeScopedTeamJournalResponse(
+      this.entries,
+      knownUsers,
+      viewerUser,
+      OWNER_AUTH_USER,
+      this.visibilityByUser
+    );
   }
 
   public updateNote(
@@ -1176,7 +1235,9 @@ class TeamJournalManager {
       throw new Error('Catatan pertandingan tidak ditemukan.');
     }
     const existing = this.entries[idx];
-    if (!isOwner && existing.username !== actorUser) {
+    const isSelf = existing.username === actorUser;
+    const isTargetPrivate = this.getUserVisibility(existing.username) === 'private';
+    if (!isSelf && (!isOwner || isTargetPrivate)) {
       throw new Error('Anda hanya dapat mengubah catatan pertandingan milik Anda sendiri.');
     }
     const cleanNote = noteRaw.trim().slice(0, 240);
@@ -1190,16 +1251,20 @@ class TeamJournalManager {
     return updated;
   }
 
-  public deleteEntry(id: string, actorUser: AllowedAuthUser, isOwner: boolean): void {
+  public deleteEntry(id: string, actorUser: AllowedAuthUser, isOwner: boolean): string {
     const idx = this.entries.findIndex((e) => e.id === id);
     if (idx < 0) {
       throw new Error('Riwayat pertandingan tidak ditemukan.');
     }
-    if (!isOwner && this.entries[idx].username !== actorUser) {
+    const entryOwner = this.entries[idx].username;
+    const isSelf = entryOwner === actorUser;
+    const isTargetPrivate = this.getUserVisibility(entryOwner) === 'private';
+    if (!isSelf && (!isOwner || isTargetPrivate)) {
       throw new Error('Hanya owner (gan) atau pemilik data yang dapat menghapus riwayat ini.');
     }
     this.entries.splice(idx, 1);
     this.save();
+    return entryOwner;
   }
 
   public clear(actorUser: AllowedAuthUser, isOwner: boolean, targetUser?: string): number {
@@ -1217,9 +1282,14 @@ class TeamJournalManager {
 
     const before = this.entries.length;
     if (cleanTarget) {
+      if (cleanTarget !== actorUser && this.getUserVisibility(cleanTarget) === 'private') {
+        throw new Error('Journal user ini bersifat privat.');
+      }
       this.entries = this.entries.filter((e) => e.username !== cleanTarget);
     } else {
-      this.entries = [];
+      this.entries = this.entries.filter(
+        (e) => e.username !== actorUser && this.getUserVisibility(e.username) === 'private'
+      );
     }
     const removed = before - this.entries.length;
     if (removed > 0) this.save();
@@ -1250,11 +1320,17 @@ async function startServer(): Promise<void> {
   const authManager = new AuthManager();
   const teamJournal = new TeamJournalManager();
   const engines = new Map<string, MigBotEngine>();
-  const wsAuthedClients = new Set<WebSocket>();
+  const wsAuthedClients = new Map<WebSocket, AllowedAuthUser>();
 
-  const broadcastJournalUpdated = () => {
+  const broadcastJournalUpdated = (affectedUser?: AllowedAuthUser) => {
+    const cleanAffected = affectedUser?.trim().toLowerCase() || '';
+    const onlyAffectedUser =
+      Boolean(cleanAffected) && teamJournal.getUserVisibility(cleanAffected) === 'private';
     const payload = JSON.stringify({ type: 'journal_updated', ts: Date.now() });
-    for (const client of Array.from(wsAuthedClients)) {
+    for (const [client, clientUser] of Array.from(wsAuthedClients.entries())) {
+      if (onlyAffectedUser && clientUser !== cleanAffected) {
+        continue;
+      }
       if (client.readyState === WebSocket.OPEN) {
         try {
           client.send(payload);
@@ -1279,7 +1355,7 @@ async function startServer(): Promise<void> {
       instance = new MigBotEngine((url) => createFastMig33WebSocket(url) as unknown as EngineSocket);
       instance.subscribeDuelFinalized((report) => {
         teamJournal.upsertFromReport(ownerUser, report);
-        broadcastJournalUpdated();
+        broadcastJournalUpdated(ownerUser);
       });
       engines.set(workspaceKey, instance);
     }
@@ -1922,9 +1998,25 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/journal', (_req, res) => {
+  app.get('/api/journal', (req, res) => {
+    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
     const knownUsers = authManager.listManagedUsers().map((u) => u.username);
-    res.json(teamJournal.getResponse(knownUsers));
+    res.json(teamJournal.getResponse(knownUsers, authUser));
+  });
+
+  app.post('/api/journal/visibility', (req, res) => {
+    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
+    try {
+      const { visibility } = (req.body ?? {}) as { visibility?: unknown };
+      if (visibility !== 'public' && visibility !== 'private') {
+        throw new Error('Status visibilitas jurnal harus public atau private.');
+      }
+      const updated = teamJournal.setUserVisibility(authUser, visibility);
+      broadcastJournalUpdated();
+      res.json({ ok: true, visibility: updated });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/journal/note', (req, res) => {
@@ -1943,7 +2035,7 @@ async function startServer(): Promise<void> {
         authUser === OWNER_AUTH_USER,
         note
       );
-      broadcastJournalUpdated();
+      broadcastJournalUpdated(entry.username);
       res.json({ ok: true, entry });
     } catch (err) {
       res.status(400).json({ ok: false, error: (err as Error).message });
@@ -1955,8 +2047,8 @@ async function startServer(): Promise<void> {
     try {
       const id = decodeURIComponent(req.params.id || '').trim();
       if (!id) throw new Error('ID pertandingan tidak valid.');
-      teamJournal.deleteEntry(id, authUser, authUser === OWNER_AUTH_USER);
-      broadcastJournalUpdated();
+      const deletedOwner = teamJournal.deleteEntry(id, authUser, authUser === OWNER_AUTH_USER);
+      broadcastJournalUpdated(deletedOwner);
       res.json({ ok: true });
     } catch (err) {
       res.status(403).json({ ok: false, error: (err as Error).message });
@@ -1974,7 +2066,8 @@ async function startServer(): Promise<void> {
         targetUser
       );
       if (removed > 0) {
-        broadcastJournalUpdated();
+        const cleanTarget = targetUser?.trim().toLowerCase();
+        broadcastJournalUpdated(cleanTarget || (authUser === OWNER_AUTH_USER ? undefined : authUser));
       }
       res.json({ ok: true, removed });
     } catch (err) {
@@ -2049,7 +2142,7 @@ async function startServer(): Promise<void> {
               : null;
           if (session) {
             authed = true;
-            wsAuthedClients.add(ws);
+            wsAuthedClients.set(ws, session.user);
             const userEngine = getOrCreateEngine(session.workspaceKey, session.user);
             userEngine.registerUiClient(ws as unknown as EngineSocket);
             return;

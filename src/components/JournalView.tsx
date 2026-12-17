@@ -3,7 +3,9 @@ import {
   BookOpen,
   ChevronDown,
   ChevronUp,
+  Globe,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
   StickyNote,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   AllowedAuthUser,
+  JournalVisibility,
   TeamJournalEntry,
   TeamJournalOutcome,
   TeamJournalResponse,
@@ -82,6 +85,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+  const [updatingVisibility, setUpdatingVisibility] = useState(false);
 
   const inFlightRef = useRef(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -135,6 +139,17 @@ export const JournalView: React.FC<JournalViewProps> = ({
       }
     };
   }, [fetchJournal]);
+
+  useEffect(() => {
+    if (selectedUser === 'all' || !data?.userStats) return;
+    const stillVisible = data.userStats.some((u) => u.username === selectedUser);
+    if (!stillVisible) {
+      setSelectedUser('all');
+    }
+  }, [data?.userStats, selectedUser]);
+
+  const myVisibility: JournalVisibility =
+    data?.myVisibility ?? (isOwner ? 'private' : 'public');
 
   const filteredEntries = useMemo(() => {
     const entries = data?.entries ?? [];
@@ -229,6 +244,21 @@ export const JournalView: React.FC<JournalViewProps> = ({
       onNotify('error', (err as Error).message || 'Gagal menyimpan catatan.');
     } finally {
       setBusyAction(false);
+    }
+  }
+
+  async function handleSetVisibility(nextVisibility: JournalVisibility) {
+    if (updatingVisibility || nextVisibility === myVisibility) return;
+    setUpdatingVisibility(true);
+    try {
+      await apiRequest('/api/journal/visibility', 'POST', {
+        visibility: nextVisibility,
+      });
+      await fetchJournal(true);
+    } catch (err) {
+      onNotify('error', (err as Error).message || 'Gagal mengubah visibilitas jurnal.');
+    } finally {
+      setUpdatingVisibility(false);
     }
   }
 
@@ -350,6 +380,69 @@ export const JournalView: React.FC<JournalViewProps> = ({
                 </div>
               )
             )}
+          </div>
+        </div>
+
+        {/* My Journal Visibility Control */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 ${theme.inputBg} ${theme.inputBorder}`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {myVisibility === 'private' ? (
+              <Lock className={`h-4 w-4 shrink-0 ${theme.isDark ? 'text-amber-400' : 'text-amber-600'}`} />
+            ) : (
+              <Globe className={`h-4 w-4 shrink-0 ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
+            )}
+            <div className="min-w-0">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider">
+                VISIBILITAS JURNAL SAYA (@{authUser})
+              </div>
+              <div className={`text-[10px] ${theme.textMuted}`}>
+                {myVisibility === 'private'
+                  ? 'Privat — hanya Anda yang dapat melihat rekap & statistik jurnal Anda'
+                  : 'Publik — anggota team lain dapat melihat rekap pertandingan Anda'}
+              </div>
+            </div>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="Visibilitas Jurnal Saya"
+            className={`grid grid-cols-2 gap-1 rounded-xl border p-1 shrink-0 ${theme.cardBg} ${theme.cardBorder}`}
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={myVisibility === 'public'}
+              disabled={updatingVisibility}
+              onClick={() => void handleSetVisibility('public')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-bold uppercase tracking-wide transition-colors disabled:opacity-60 ${
+                myVisibility === 'public'
+                  ? theme.emeraldBtn
+                  : `${theme.textMuted} hover:opacity-90`
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>PUBLIK</span>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={myVisibility === 'private'}
+              disabled={updatingVisibility}
+              onClick={() => void handleSetVisibility('private')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-bold uppercase tracking-wide transition-colors disabled:opacity-60 ${
+                myVisibility === 'private'
+                  ? theme.isDark
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-amber-500 text-white'
+                  : `${theme.textMuted} hover:opacity-90`
+              }`}
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span>PRIVAT</span>
+            </button>
           </div>
         </div>
 
@@ -490,17 +583,32 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   <span className="font-mono text-xs font-extrabold truncate">
                     @{u.username}
                   </span>
-                  {isSelf && (
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                        theme.isDark
-                          ? 'bg-sky-500/20 text-sky-300'
-                          : 'bg-sky-100 text-sky-800'
-                      }`}
-                    >
-                      ANDA
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {u.visibility === 'private' && (
+                      <span
+                        title="Jurnal Privat"
+                        className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                          theme.isDark
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        <Lock className="h-2.5 w-2.5" />
+                        <span>PRIVAT</span>
+                      </span>
+                    )}
+                    {isSelf && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                          theme.isDark
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-sky-100 text-sky-800'
+                        }`}
+                      >
+                        ANDA
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-1.5 font-mono text-[11px] tabular-nums">
                   <strong>{u.totalMatches}</strong> match ·{' '}

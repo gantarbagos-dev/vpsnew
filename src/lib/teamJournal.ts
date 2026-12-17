@@ -1,11 +1,41 @@
 import type {
   DuelAnalysisReport,
+  JournalVisibility,
   TeamJournalEntry,
   TeamJournalResponse,
   TeamJournalUserStats,
 } from '../types';
 
 export const MAX_TEAM_JOURNAL_ENTRIES = 400;
+
+export function resolveUserJournalVisibility(
+  username: string,
+  visibilityMap: Readonly<Record<string, JournalVisibility>>,
+  ownerUser: string
+): JournalVisibility {
+  const clean = username.trim().toLowerCase();
+  const explicit = clean ? visibilityMap[clean] : undefined;
+  if (explicit === 'public' || explicit === 'private') {
+    return explicit;
+  }
+  const normOwner = ownerUser.trim().toLowerCase();
+  return clean && normOwner && clean === normOwner ? 'private' : 'public';
+}
+
+export function sanitizeJournalVisibilityMap(
+  raw: unknown
+): Record<string, JournalVisibility> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, JournalVisibility> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const clean = k.trim().toLowerCase();
+    if (!clean) continue;
+    if (v === 'public' || v === 'private') {
+      out[clean] = v;
+    }
+  }
+  return out;
+}
 
 export function buildTeamJournalEntryFromReport(
   username: string,
@@ -220,6 +250,35 @@ export function computeTeamJournalResponse(
       totalEnemyKicked: teamEnemyKicked,
       totalSquadKicked: teamSquadKicked,
     },
+  };
+}
+
+export function computeScopedTeamJournalResponse(
+  entries: TeamJournalEntry[],
+  knownUsers: readonly string[],
+  viewerUser: string,
+  ownerUser: string,
+  visibilityMap: Readonly<Record<string, JournalVisibility>> = {}
+): TeamJournalResponse {
+  const normViewer = viewerUser.trim().toLowerCase();
+  const canSeeUser = (targetUser: string): boolean => {
+    const normTarget = targetUser.trim().toLowerCase();
+    if (!normTarget) return false;
+    if (normTarget === normViewer) return true;
+    return resolveUserJournalVisibility(normTarget, visibilityMap, ownerUser) === 'public';
+  };
+
+  const visibleEntries = entries.filter((e) => canSeeUser(e.username));
+  const visibleUsers = knownUsers.filter((u) => canSeeUser(u));
+  const base = computeTeamJournalResponse(visibleEntries, visibleUsers);
+
+  return {
+    ...base,
+    myVisibility: resolveUserJournalVisibility(normViewer, visibilityMap, ownerUser),
+    userStats: base.userStats.map((stat) => ({
+      ...stat,
+      visibility: resolveUserJournalVisibility(stat.username, visibilityMap, ownerUser),
+    })),
   };
 }
 

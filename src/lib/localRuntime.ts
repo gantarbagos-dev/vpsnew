@@ -10,6 +10,7 @@ import type {
   DuelAnalysisReport,
   DuelKickSettings,
   EngineSnapshot,
+  JournalVisibility,
   ManagedDeviceLockRow,
   ManagedUserAccessRow,
   TeamJournalEntry,
@@ -17,7 +18,9 @@ import type {
 import {
   MAX_TEAM_JOURNAL_ENTRIES,
   buildTeamJournalEntryFromReport,
-  computeTeamJournalResponse,
+  computeScopedTeamJournalResponse,
+  resolveUserJournalVisibility,
+  sanitizeJournalVisibilityMap,
   sanitizeTeamJournalEntries,
 } from './teamJournal';
 import {
@@ -45,6 +48,7 @@ const ALLOWLIST_STORAGE_KEY = 'migsock_local_allowlist_v1';
 const DEVICES_STORAGE_KEY = 'migsock_local_devices_v1';
 const SESSIONS_STORAGE_KEY = 'migsock_local_sessions_v1';
 const TEAM_JOURNAL_STORAGE_KEY = 'migsock_local_team_journal_v1';
+const JOURNAL_VISIBILITY_STORAGE_KEY = 'migsock_local_journal_visibility_v1';
 const AUTH_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 
 export function isApkLocalMode(): boolean {
@@ -1037,6 +1041,26 @@ function saveLocalJournalEntries(entries: TeamJournalEntry[]): void {
   }
 }
 
+function loadLocalJournalVisibility(): Record<string, JournalVisibility> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(JOURNAL_VISIBILITY_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeJournalVisibilityMap(JSON.parse(raw) as unknown);
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalJournalVisibility(map: Record<string, JournalVisibility>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(JOURNAL_VISIBILITY_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function upsertLocalJournalFromReport(username: string, report: DuelAnalysisReport): void {
   const cleanUser = username.trim().toLowerCase() || 'unknown';
   const entries = loadLocalJournalEntries();
@@ -1447,7 +1471,24 @@ export async function localApiRequest<T = unknown>(
 
   if (pathname === '/api/journal' && method === 'GET') {
     const knownUsers = auth.listManagedUsers().map((u) => u.username);
-    return computeTeamJournalResponse(loadLocalJournalEntries(), knownUsers) as T;
+    return computeScopedTeamJournalResponse(
+      loadLocalJournalEntries(),
+      knownUsers,
+      session.user,
+      OWNER_AUTH_USER,
+      loadLocalJournalVisibility()
+    ) as T;
+  }
+  if (pathname === '/api/journal/visibility' && method === 'POST') {
+    const vis = rec.visibility;
+    if (vis !== 'public' && vis !== 'private') {
+      throw new Error('Status visibilitas jurnal harus public atau private.');
+    }
+    const visMap = loadLocalJournalVisibility();
+    visMap[session.user] = vis;
+    saveLocalJournalVisibility(visMap);
+    notifyLocalJournalUpdated();
+    return { ok: true, visibility: vis } as T;
   }
   if (pathname === '/api/journal/note' && method === 'POST') {
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
@@ -1456,7 +1497,11 @@ export async function localApiRequest<T = unknown>(
     const entries = loadLocalJournalEntries();
     const idx = entries.findIndex((e) => e.id === id);
     if (idx < 0) throw new Error('Catatan pertandingan tidak ditemukan.');
-    if (session.user !== OWNER_AUTH_USER && entries[idx].username !== session.user) {
+    const visMap = loadLocalJournalVisibility();
+    const targetOwner = entries[idx].username;
+    const isTargetPrivate =
+      resolveUserJournalVisibility(targetOwner, visMap, OWNER_AUTH_USER) === 'private';
+    if (targetOwner !== session.user && (session.user !== OWNER_AUTH_USER || isTargetPrivate)) {
       throw new Error('Anda hanya dapat mengubah catatan pertandingan milik Anda sendiri.');
     }
     const updated: TeamJournalEntry = {
@@ -1475,7 +1520,11 @@ export async function localApiRequest<T = unknown>(
     const entries = loadLocalJournalEntries();
     const idx = entries.findIndex((e) => e.id === id);
     if (idx < 0) throw new Error('Riwayat pertandingan tidak ditemukan.');
-    if (session.user !== OWNER_AUTH_USER && entries[idx].username !== session.user) {
+    const visMap = loadLocalJournalVisibility();
+    const targetOwner = entries[idx].username;
+    const isTargetPrivate =
+      resolveUserJournalVisibility(targetOwner, visMap, OWNER_AUTH_USER) === 'private';
+    if (targetOwner !== session.user && (session.user !== OWNER_AUTH_USER || isTargetPrivate)) {
       throw new Error('Hanya owner (gan) atau pemilik data yang dapat menghapus riwayat ini.');
     }
     entries.splice(idx, 1);
@@ -1487,6 +1536,7 @@ export async function localApiRequest<T = unknown>(
     const targetUser =
       typeof rec.username === 'string' ? rec.username.trim().toLowerCase() : '';
     const entries = loadLocalJournalEntries();
+    const visMap = loadLocalJournalVisibility();
     if (session.user !== OWNER_AUTH_USER) {
       if (targetUser && targetUser !== session.user) {
         throw new Error('Anda hanya dapat menghapus riwayat pertandingan milik Anda sendiri.');
@@ -1499,7 +1549,20 @@ export async function localApiRequest<T = unknown>(
       }
       return { ok: true, removed } as T;
     }
-    const next = targetUser ? entries.filter((e) => e.username !== targetUser) : [];
+    if (
+      targetUser &&
+      targetUser !== session.user &&
+      resolveUserJournalVisibility(targetUser, visMap, OWNER_AUTH_USER) === 'private'
+    ) {
+      throw new Error('Journal user ini bersifat privat.');
+    }
+    const next = targetUser
+      ? entries.filter((e) => e.username !== targetUser)
+      : entries.filter(
+          (e) =>
+            e.username !== session.user &&
+            resolveUserJournalVisibility(e.username, visMap, OWNER_AUTH_USER) === 'private'
+        );
     const removed = entries.length - next.length;
     if (removed > 0) {
       saveLocalJournalEntries(next);
