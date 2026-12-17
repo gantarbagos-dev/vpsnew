@@ -15,6 +15,7 @@ import type {
   ProtocolLogEntry,
   RoomParticipant,
   RoomTextEvent,
+  SuicideState,
   TargetOrder,
   TrackedJob,
   WalletInfo,
@@ -435,10 +436,23 @@ export class MigBotEngine {
     rejectIsolationEnabled: true,
     rejectCooldownMs: 1500,
     autoRejoin: false,
+    suicideEnabled: false,
+    suicideFirstEnabled: true,
+    suicideSecondEnabled: true,
+    suicideTarget1Username: '',
+    suicideTarget2Username: '',
+    suicideMaxTargets: 2,
     targets: [],
     whitelist: [],
   };
   private kickedTargets = new Map<string, string>();
+  private suicideRoundRoomLower = '';
+  private suicideDetectedTargets: string[] = [];
+  private suicideSuicidedTargets: string[] = [];
+  private suicideBlockedReason: string | null = null;
+  private suicideUpdatedAtMs: number | null = null;
+  private suicideLastUnnamedVoteAtMs = 0;
+  private suicideLastUnnamedVoteRoomLower = '';
 
   private duelRun: DuelRunStatus = {
     running: false,
@@ -872,6 +886,7 @@ export class MigBotEngine {
       duelRun: { ...this.duelRun },
       duelStats: { ...this.duelStats },
       kickedTargets: Array.from(this.kickedTargets.values()),
+      suicideState: this.getSuicideState(),
       kickCountdown: {
         ...this.kickCountdown,
         remainingMs: this.kickCountdown.active
@@ -2467,6 +2482,7 @@ export class MigBotEngine {
     this.pendingMsgMeta.clear();
     this.recentTargetsKickedCheck.clear();
     this.roomEvents = [];
+    this.resetSuicideState(this.duelConfig.arenaRoom);
     if (clearLogs) {
       this.logs = [];
     }
@@ -3179,6 +3195,12 @@ export class MigBotEngine {
                 recvWallMs,
                 recvPerfMs
               );
+              this.handleEnemyKickTargetsInRoom(
+                room,
+                [ownBot],
+                `${type}:inactive`,
+                ownBot.username.toLowerCase()
+              );
             }
           }
         }
@@ -3213,6 +3235,16 @@ export class MigBotEngine {
           this.broadcastNow();
         }
         return;
+      }
+
+      const detectedTargetBots = this.extractEnemyVoteTargetSquadBots(
+        [data, inner, kickObj, stateObj, msg],
+        [statusMessage, messageStr, statusRaw]
+      );
+      if (detectedTargetBots.length > 0) {
+        this.handleEnemyKickTargetsInRoom(room, detectedTargetBots, type);
+      } else if (type === 'room.kick.started' || type === 'room.kick.start') {
+        this.handleUnnamedEnemyVoteStartInRoom(room, type);
       }
 
       if (!isDetector) {
@@ -3800,14 +3832,23 @@ export class MigBotEngine {
 
         const isTextCountdownDetector = this.isDesignatedCountdownDetector(bot, roomLower);
 
-        if (
-          isTextCountdownDetector &&
+        const isVoteStartSignal =
           isSystemish &&
           !isVoteNonStartNotice &&
-          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote)\b/i.test(
+          /(?:^|\b)(?:a\s+)?(?:vote\s+to\s+kick|voting\s+to\s+kick|kick\s+vote|voted\s+(?:to\s+)?kick)\b/i.test(
             lowerText
-          )
-        ) {
+          );
+
+        if (isVoteStartSignal) {
+          const textTargetBots = this.extractEnemyVoteTargetSquadBots([data, msg], [text]);
+          if (textTargetBots.length > 0) {
+            this.handleEnemyKickTargetsInRoom(room, textTargetBots, 'room.text');
+          } else if (/(?:started|initiated|began|starting|a\s+vote\s+to\s+kick)/i.test(lowerText)) {
+            this.handleUnnamedEnemyVoteStartInRoom(room, 'room.text');
+          }
+        }
+
+        if (isTextCountdownDetector && isVoteStartSignal) {
           const parsedDur = parseKickStateDurationMs(text);
           const hasExplicitStartVerb = /(?:started|initiated|began|starting)/i.test(lowerText);
           const effectiveDur =
@@ -4099,6 +4140,14 @@ export class MigBotEngine {
             recvWallMs,
             recvPerfMs
           );
+          if (type === 'room.kicked') {
+            this.handleEnemyKickTargetsInRoom(
+              room,
+              [ownBot],
+              'room.kicked',
+              ownBot.username.toLowerCase()
+            );
+          }
         }
       }
       this.scheduleBroadcast();
@@ -4303,6 +4352,7 @@ export class MigBotEngine {
     const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
     if (!cleanRoom) throw new Error('Nama room wajib diisi.');
     this.duelConfig.arenaRoom = cleanRoom;
+    this.resetSuicideState(cleanRoom);
     const roomLower = cleanRoom.toLowerCase();
     let count = 0;
     for (const bot of this.bots.values()) {
@@ -4660,6 +4710,506 @@ export class MigBotEngine {
     }
     if (this.bankBot && this.bankBot.username.toLowerCase() === lower) return true;
     return this.duelConfig.whitelist.some((w) => w.toLowerCase() === lower);
+  }
+
+  private getEffectiveSuicideMaxTargets(): number {
+    const raw = Number(this.duelConfig.suicideMaxTargets);
+    if (!Number.isFinite(raw) || raw < 1) return 2;
+    return Math.max(1, Math.min(5, Math.floor(raw)));
+  }
+
+  private getSuicideState(): SuicideState {
+    return {
+      enabled: this.duelConfig.suicideEnabled === true,
+      firstEnabled: this.duelConfig.suicideFirstEnabled !== false,
+      secondEnabled: this.duelConfig.suicideSecondEnabled !== false,
+      target1Username: this.duelConfig.suicideTarget1Username.trim(),
+      target2Username: this.duelConfig.suicideTarget2Username.trim(),
+      maxTargets: this.getEffectiveSuicideMaxTargets(),
+      room: this.duelConfig.arenaRoom.trim() || this.suicideRoundRoomLower,
+      detectedTargets: [...this.suicideDetectedTargets],
+      suicidedTargets: [...this.suicideSuicidedTargets],
+      blockedReason: this.suicideBlockedReason,
+      updatedAtMs: this.suicideUpdatedAtMs,
+    };
+  }
+
+  private resetSuicideState(nextRoom = ''): void {
+    this.suicideRoundRoomLower = nextRoom.trim().toLowerCase();
+    this.suicideDetectedTargets = [];
+    this.suicideSuicidedTargets = [];
+    this.suicideBlockedReason = null;
+    this.suicideUpdatedAtMs = null;
+    this.suicideLastUnnamedVoteAtMs = 0;
+    this.suicideLastUnnamedVoteRoomLower = '';
+  }
+
+  public resetSuicideTracker(): SuicideState {
+    this.resetSuicideState(this.duelConfig.arenaRoom);
+    this.scheduleBroadcast();
+    return this.getSuicideState();
+  }
+
+  private findTroopBotByUsername(username: string): InternalBotSession | undefined {
+    const lower = username.trim().toLowerCase();
+    if (!lower) return undefined;
+    for (const bot of this.bots.values()) {
+      if (bot.role === 'troop' && bot.username.toLowerCase() === lower) {
+        return bot;
+      }
+    }
+    return undefined;
+  }
+
+  private isSuicideSlotEnabled(slotIndex: number): boolean {
+    if (slotIndex === 1) return this.duelConfig.suicideFirstEnabled !== false;
+    if (slotIndex === 2) return this.duelConfig.suicideSecondEnabled !== false;
+    return slotIndex >= 1 && slotIndex <= this.getEffectiveSuicideMaxTargets();
+  }
+
+  private resolveConfiguredSlotBot(
+    slotIndex: number,
+    fallbackBot?: InternalBotSession
+  ): InternalBotSession | undefined {
+    const configuredName =
+      slotIndex === 1
+        ? this.duelConfig.suicideTarget1Username.trim()
+        : slotIndex === 2
+          ? this.duelConfig.suicideTarget2Username.trim()
+          : '';
+    if (configuredName) {
+      const configuredBot = this.findTroopBotByUsername(configuredName);
+      if (configuredBot) return configuredBot;
+    }
+    return fallbackBot;
+  }
+
+  private executeSquadSelfKick(
+    cleanRoom: string,
+    targetBot: InternalBotSession,
+    slotIndex: number,
+    source: string
+  ): number {
+    const roomLower = cleanRoom.toLowerCase();
+    const targetLower = targetBot.username.toLowerCase();
+
+    if (
+      targetBot.status !== 'ready' ||
+      targetBot.kickedFromRooms.has(roomLower) ||
+      targetBot.manualLeaveRooms.has(roomLower)
+    ) {
+      return 0;
+    }
+
+    const aliveTroopsInRoom = Array.from(this.bots.values()).filter(
+      (b) =>
+        b.role === 'troop' &&
+        b.status === 'ready' &&
+        !b.kickedFromRooms.has(roomLower) &&
+        !b.manualLeaveRooms.has(roomLower)
+    );
+    if (aliveTroopsInRoom.length <= 2) {
+      this.suicideBlockedReason = `Sisa skuad aktif tinggal ${aliveTroopsInRoom.length} (min aman > 2), self-kick dilewati.`;
+      this.addLog('system', targetBot, 'duel.suicide_blocked', {
+        room: cleanRoom,
+        slot: slotIndex,
+        target_username: targetBot.username,
+        alive_count: aliveTroopsInRoom.length,
+        reason: this.suicideBlockedReason,
+      });
+      return 0;
+    }
+
+    const helperBots = aliveTroopsInRoom
+      .filter(
+        (b) =>
+          b.id !== targetBot.id &&
+          b.username.toLowerCase() !== targetLower &&
+          !this.isBotKickIsolated(b) &&
+          Boolean(b.socket && b.socket.readyState === SOCKET_OPEN)
+      )
+      .sort((a, b) => (a.slotIndex ?? 999) - (b.slotIndex ?? 999));
+
+    if (helperBots.length === 0) {
+      this.suicideBlockedReason = `Tidak ada socket skuad sehat untuk self-kick ${targetBot.username}.`;
+      this.addLog('system', targetBot, 'duel.suicide_blocked', {
+        room: cleanRoom,
+        slot: slotIndex,
+        target_username: targetBot.username,
+        reason: this.suicideBlockedReason,
+      });
+      return 0;
+    }
+
+    const safeLimit = this.getEffectiveKickLimit();
+    const effectiveWindowMs = KICK_RATE_LIMIT_WINDOW_MS;
+    const nowPerf = getPerfNow();
+    let dispatched = 0;
+
+    for (const helper of helperBots) {
+      this.pruneExpiredKickTimestamps(helper.kickTimestamps, nowPerf, effectiveWindowMs);
+      if (helper.kickTimestamps.length >= safeLimit) continue;
+
+      let q = this.pendingKickMeta.get(helper.id);
+      if (!q) {
+        q = [];
+        this.pendingKickMeta.set(helper.id, q);
+      }
+      q.push({
+        botId: helper.id,
+        room: cleanRoom,
+        targetUsername: targetBot.username,
+        createdAt: Date.now(),
+      });
+
+      const sentOk = this.sendFrame(helper, {
+        type: 'room.kick',
+        room: cleanRoom,
+        target_username: targetBot.username,
+      });
+      if (!sentOk) {
+        q.pop();
+        continue;
+      }
+
+      helper.kickTimestamps.push(getPerfNow());
+      helper.votesSent += 1;
+      this.duelStats.totalVotesSent += 1;
+      dispatched += 1;
+    }
+
+    if (dispatched > 0) {
+      this.suicideBlockedReason = null;
+      if (!this.suicideSuicidedTargets.some((u) => u.toLowerCase() === targetLower)) {
+        this.suicideSuicidedTargets.push(targetBot.username);
+      }
+      this.suicideUpdatedAtMs = Date.now();
+      this.addLog('system', targetBot, 'duel.suicide_selfkick', {
+        room: cleanRoom,
+        slot: slotIndex,
+        target_username: targetBot.username,
+        voters_dispatched: dispatched,
+        source,
+        message: `SELF-KICK #${slotIndex}: ${dispatched} socket vote kick ${targetBot.username} di ${cleanRoom}`,
+      });
+    }
+    return dispatched;
+  }
+
+  public triggerManualSelfKickSlot(
+    slot: 1 | 2,
+    explicitUsername?: string
+  ): { dispatched: number; targetUsername: string; suicideState: SuicideState } {
+    const cleanRoom =
+      this.duelConfig.arenaRoom.trim() ||
+      Array.from(this.bots.values()).find((b) => b.joinedRooms.size > 0)?.joinedRooms.values().next()
+        .value ||
+      '';
+    if (!cleanRoom) {
+      throw new Error('Nama room belum diisi.');
+    }
+    const configuredForSlot =
+      slot === 1
+        ? this.duelConfig.suicideTarget1Username.trim()
+        : this.duelConfig.suicideTarget2Username.trim();
+    const detectedForSlot = this.suicideDetectedTargets[slot - 1] ?? '';
+    const rawTarget = (explicitUsername?.trim() || configuredForSlot || detectedForSlot).trim();
+    if (!rawTarget) {
+      throw new Error(`Target #${slot} belum disetel atau belum terdeteksi dari vote musuh.`);
+    }
+
+    const targetBot = this.findTroopBotByUsername(rawTarget);
+    if (!targetBot) {
+      throw new Error(`Akun squad "${rawTarget}" tidak ditemukan atau belum login.`);
+    }
+
+    const roomLower = cleanRoom.toLowerCase();
+    if (this.suicideRoundRoomLower && this.suicideRoundRoomLower !== roomLower) {
+      this.resetSuicideState(cleanRoom);
+    }
+    this.suicideRoundRoomLower = roomLower;
+
+    if (!this.suicideDetectedTargets.some((u) => u.toLowerCase() === targetBot.username.toLowerCase())) {
+      if (this.suicideDetectedTargets.length < 2) {
+        this.suicideDetectedTargets.push(targetBot.username);
+      }
+    }
+
+    const dispatched = this.executeSquadSelfKick(cleanRoom, targetBot, slot, 'manual');
+    this.scheduleBroadcast();
+    if (dispatched <= 0) {
+      throw new Error(
+        this.suicideBlockedReason || `Gagal menjalankan self-kick ke ${targetBot.username}.`
+      );
+    }
+    return {
+      dispatched,
+      targetUsername: targetBot.username,
+      suicideState: this.getSuicideState(),
+    };
+  }
+
+  private extractVoteTargetsFromText(text: string): string[] {
+    if (!text) return [];
+    const results: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (raw: string | undefined) => {
+      if (!raw) return;
+      const clean = raw.replace(/^@+/, '').replace(/[.,;:!?)'"]+$/g, '').trim();
+      if (!clean) return;
+      const lower = clean.toLowerCase();
+      if (
+        ['a', 'an', 'the', 'to', 'kick', 'vote', 'for', 'on', 'against', 'user', 'someone', 'member'].includes(
+          lower
+        )
+      ) {
+        return;
+      }
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        results.push(clean);
+      }
+    };
+
+    const patterns = [
+      /(?:vote\s+(?:to\s+)?kick|voting\s+to\s+kick|kick\s+vote(?:\s+(?:for|on|against))?|voted\s+(?:to\s+)?kick|vote\s+kick(?:\s+(?:for|on|against))?|has\s+started\s+a\s+vote\s+to\s+kick|started\s+(?:a\s+)?kick\s+vote(?:\s+(?:for|on|against))?|nominat(?:ed|ing)\s+for\s+kick)\s+@?([a-z0-9_.-]+)/gi,
+      /^\s*@?([a-z0-9_.-]+)\s+(?:is\s+being\s+voted|has\s+been\s+nominated\s+(?:to\s+be\s+kicked|for\s+kick)|sedang\s+di-?vote)/i,
+    ];
+    for (const re of patterns) {
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(text)) !== null) {
+        pushCandidate(match[1]);
+        if (!re.global) break;
+      }
+    }
+
+    if (results.length === 0) {
+      const kickTailMatch = /\bkick\b([\s\S]*)$/i.exec(text);
+      const tailText = kickTailMatch ? kickTailMatch[1] : '';
+      if (tailText) {
+        for (const ownBot of this.bots.values()) {
+          if (ownBot.role === 'troop' && this.matchesExactUsername(tailText, ownBot.username)) {
+            pushCandidate(ownBot.username);
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  private extractEnemyVoteTargetSquadBots(
+    objects: Record<string, unknown>[],
+    texts: string[]
+  ): InternalBotSession[] {
+    const candidateNames: string[] = [];
+    const initiatorLowerSet = new Set<string>();
+    const targetKeys = [
+      'target_username',
+      'targetUsername',
+      'kicked_username',
+      'kickedUsername',
+      'target',
+      'nominee',
+      'victim',
+      'voted_username',
+      'votedUsername',
+      'kick_target',
+      'kickTarget',
+      'subject',
+    ];
+    const initiatorKeys = [
+      'initiator',
+      'starter',
+      'started_by',
+      'startedBy',
+      'voter',
+      'from',
+      'by',
+    ];
+
+    for (const obj of objects) {
+      if (!obj || typeof obj !== 'object') continue;
+      for (const k of initiatorKeys) {
+        const val = obj[k];
+        if (typeof val === 'string' && val.trim()) {
+          initiatorLowerSet.add(val.trim().toLowerCase());
+        }
+      }
+      for (const k of targetKeys) {
+        const val = obj[k];
+        if (typeof val === 'string' && val.trim()) {
+          candidateNames.push(val.trim());
+        } else if (val && typeof val === 'object') {
+          const nested = val as Record<string, unknown>;
+          if (typeof nested.username === 'string' && nested.username.trim()) {
+            candidateNames.push(nested.username.trim());
+          }
+          if (typeof nested.target_username === 'string' && nested.target_username.trim()) {
+            candidateNames.push(nested.target_username.trim());
+          }
+        }
+      }
+      if (Array.isArray(obj.targets)) {
+        for (const item of obj.targets) {
+          if (typeof item === 'string' && item.trim()) {
+            candidateNames.push(item.trim());
+          } else if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            const uname =
+              (typeof rec.target_username === 'string' && rec.target_username) ||
+              (typeof rec.username === 'string' && rec.username) ||
+              '';
+            if (uname.trim()) candidateNames.push(uname.trim());
+          }
+        }
+      }
+    }
+
+    for (const t of texts) {
+      if (typeof t === 'string' && t.trim()) {
+        for (const u of this.extractVoteTargetsFromText(t)) {
+          candidateNames.push(u);
+        }
+      }
+    }
+
+    if (candidateNames.length === 0) return [];
+
+    // Ignore if initiated explicitly by one of our own bots
+    for (const initLower of initiatorLowerSet) {
+      for (const ownBot of this.bots.values()) {
+        if (ownBot.username.toLowerCase() === initLower) {
+          return [];
+        }
+      }
+    }
+
+    const matched: InternalBotSession[] = [];
+    const seenIds = new Set<string>();
+    for (const rawName of candidateNames) {
+      const lower = rawName.trim().toLowerCase();
+      if (!lower) continue;
+      for (const ownBot of this.bots.values()) {
+        if (
+          ownBot.role === 'troop' &&
+          ownBot.username.toLowerCase() === lower &&
+          !seenIds.has(ownBot.id)
+        ) {
+          seenIds.add(ownBot.id);
+          matched.push(ownBot);
+        }
+      }
+    }
+    return matched;
+  }
+
+  private handleUnnamedEnemyVoteStartInRoom(room: string, source: string): void {
+    if (this.duelConfig.suicideEnabled !== true) return;
+    const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
+    if (!cleanRoom) return;
+    const roomLower = cleanRoom.toLowerCase();
+    const configuredLower = this.duelConfig.arenaRoom.trim().toLowerCase();
+    if (configuredLower && roomLower !== configuredLower) return;
+
+    const nowMs = Date.now();
+    if (
+      this.suicideLastUnnamedVoteRoomLower === roomLower &&
+      nowMs - this.suicideLastUnnamedVoteAtMs < 4000
+    ) {
+      return;
+    }
+
+    if (this.suicideRoundRoomLower && this.suicideRoundRoomLower !== roomLower) {
+      this.resetSuicideState(cleanRoom);
+    }
+    this.suicideRoundRoomLower = roomLower;
+
+    const maxCap = this.getEffectiveSuicideMaxTargets();
+    const nextSlot = this.suicideDetectedTargets.length + 1;
+    if (nextSlot > maxCap) return;
+
+    const configuredTargetName =
+      nextSlot === 1
+        ? this.duelConfig.suicideTarget1Username.trim()
+        : this.duelConfig.suicideTarget2Username.trim();
+    if (!configuredTargetName) return;
+
+    const targetBot = this.findTroopBotByUsername(configuredTargetName);
+    if (!targetBot) return;
+
+    if (
+      this.suicideDetectedTargets.some(
+        (u) => u.toLowerCase() === targetBot.username.toLowerCase()
+      )
+    ) {
+      return;
+    }
+
+    this.suicideLastUnnamedVoteAtMs = nowMs;
+    this.suicideLastUnnamedVoteRoomLower = roomLower;
+    this.suicideDetectedTargets.push(targetBot.username);
+    this.suicideUpdatedAtMs = nowMs;
+
+    if (this.isSuicideSlotEnabled(nextSlot)) {
+      this.executeSquadSelfKick(cleanRoom, targetBot, nextSlot, `${source}:preset`);
+    }
+    this.scheduleBroadcast();
+  }
+
+  private handleEnemyKickTargetsInRoom(
+    room: string,
+    candidateBots: InternalBotSession[],
+    source: string,
+    alreadyKickedTargetLower?: string
+  ): void {
+    const cleanRoom = room.trim() || this.duelConfig.arenaRoom.trim();
+    if (!cleanRoom || candidateBots.length === 0) return;
+    const roomLower = cleanRoom.toLowerCase();
+    const configuredLower = this.duelConfig.arenaRoom.trim().toLowerCase();
+    if (configuredLower && roomLower !== configuredLower) return;
+
+    if (this.suicideRoundRoomLower && this.suicideRoundRoomLower !== roomLower) {
+      this.resetSuicideState(cleanRoom);
+    }
+    this.suicideRoundRoomLower = roomLower;
+
+    const maxCap = this.getEffectiveSuicideMaxTargets();
+    let changed = false;
+
+    for (const targetBot of candidateBots) {
+      const targetLower = targetBot.username.toLowerCase();
+      const alreadyDetected = this.suicideDetectedTargets.some(
+        (u) => u.toLowerCase() === targetLower
+      );
+      if (alreadyDetected) continue;
+
+      if (this.suicideDetectedTargets.length >= maxCap) {
+        break;
+      }
+
+      const slotIndex = this.suicideDetectedTargets.length + 1;
+      const effectiveBot = this.resolveConfiguredSlotBot(slotIndex, targetBot) ?? targetBot;
+      const effectiveLower = effectiveBot.username.toLowerCase();
+      if (this.suicideDetectedTargets.some((u) => u.toLowerCase() === effectiveLower)) {
+        continue;
+      }
+
+      this.suicideDetectedTargets.push(effectiveBot.username);
+      this.suicideUpdatedAtMs = Date.now();
+      changed = true;
+
+      if (this.duelConfig.suicideEnabled !== true || !this.isSuicideSlotEnabled(slotIndex)) {
+        continue;
+      }
+      if (alreadyKickedTargetLower && alreadyKickedTargetLower === effectiveLower) {
+        continue;
+      }
+      this.executeSquadSelfKick(cleanRoom, effectiveBot, slotIndex, source);
+    }
+
+    if (changed) {
+      this.scheduleBroadcast();
+    }
   }
 
   private getEffectiveKickLimit(): number {
@@ -6318,6 +6868,7 @@ export class MigBotEngine {
       const nextRoom = partial.arenaRoom.trim();
       if (this.duelConfig.arenaRoom !== nextRoom) {
         this.duelConfig.arenaRoom = nextRoom;
+        this.resetSuicideState(nextRoom);
         changed = true;
       }
     }
@@ -6432,6 +6983,45 @@ export class MigBotEngine {
       }
       for (const b of this.bots.values()) {
         b.autoRejoin = false;
+      }
+    }
+    if (typeof partial.suicideEnabled === 'boolean') {
+      if (this.duelConfig.suicideEnabled !== partial.suicideEnabled) {
+        this.duelConfig.suicideEnabled = partial.suicideEnabled;
+        changed = true;
+      }
+    }
+    if (typeof partial.suicideFirstEnabled === 'boolean') {
+      if (this.duelConfig.suicideFirstEnabled !== partial.suicideFirstEnabled) {
+        this.duelConfig.suicideFirstEnabled = partial.suicideFirstEnabled;
+        changed = true;
+      }
+    }
+    if (typeof partial.suicideSecondEnabled === 'boolean') {
+      if (this.duelConfig.suicideSecondEnabled !== partial.suicideSecondEnabled) {
+        this.duelConfig.suicideSecondEnabled = partial.suicideSecondEnabled;
+        changed = true;
+      }
+    }
+    if (typeof partial.suicideTarget1Username === 'string') {
+      const nextT1 = partial.suicideTarget1Username.trim();
+      if (this.duelConfig.suicideTarget1Username !== nextT1) {
+        this.duelConfig.suicideTarget1Username = nextT1;
+        changed = true;
+      }
+    }
+    if (typeof partial.suicideTarget2Username === 'string') {
+      const nextT2 = partial.suicideTarget2Username.trim();
+      if (this.duelConfig.suicideTarget2Username !== nextT2) {
+        this.duelConfig.suicideTarget2Username = nextT2;
+        changed = true;
+      }
+    }
+    if (typeof partial.suicideMaxTargets === 'number' && Number.isFinite(partial.suicideMaxTargets)) {
+      const nextMax = Math.max(1, Math.min(5, Math.floor(partial.suicideMaxTargets)));
+      if (this.duelConfig.suicideMaxTargets !== nextMax) {
+        this.duelConfig.suicideMaxTargets = nextMax;
+        changed = true;
       }
     }
     if (Array.isArray(partial.targets)) {
@@ -7217,6 +7807,7 @@ export class MigBotEngine {
     };
     this.duelConfig.autoListMs = 60_000;
     this.duelConfig.autoListEnabled = false;
+    this.resetSuicideState(this.duelConfig.arenaRoom);
     this.syncAutoListTimer();
     this.broadcastNow();
   }

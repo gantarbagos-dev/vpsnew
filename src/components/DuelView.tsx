@@ -95,6 +95,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [rejectCooldownMs, setRejectCooldownMs] = useState<string>(
     String(Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))))
   );
+  const [suicideEnabled, setSuicideEnabled] = useState<boolean>(
+    duelConfig.suicideEnabled === true
+  );
+  const [suicideMaxTargets, setSuicideMaxTargets] = useState<number>(
+    Math.max(1, Math.min(5, Math.floor(duelConfig.suicideMaxTargets ?? 2)))
+  );
   const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [localTargets, setLocalTargets] = useState<string[]>(() => [...duelConfig.targets]);
   const localTargetsRef = useRef<string[]>([...duelConfig.targets]);
@@ -146,6 +152,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     targetDelayApply: number;
     rejectIsolationEnabled: boolean;
     rejectCooldownMs: number;
+    suicideEnabled: boolean;
+    suicideMaxTargets: number;
     targetsKey: string;
   }>({
     autoListMs: duelConfig.autoListMs || 60000,
@@ -160,6 +168,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     targetDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1))),
     rejectIsolationEnabled: duelConfig.rejectIsolationEnabled !== false,
     rejectCooldownMs: Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))),
+    suicideEnabled: duelConfig.suicideEnabled === true,
+    suicideMaxTargets: Math.max(1, Math.min(5, Math.floor(duelConfig.suicideMaxTargets ?? 2))),
     targetsKey: duelConfig.targets.join('\n'),
   });
   const roomClearedByUserRef = useRef<boolean>(false);
@@ -478,6 +488,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     targetDelayApply,
     rejectIsolationEnabled,
     rejectCooldownMs,
+    suicideEnabled,
+    suicideMaxTargets,
   });
   localFormRef.current = {
     timerKickAllMs,
@@ -491,6 +503,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     targetDelayApply,
     rejectIsolationEnabled,
     rejectCooldownMs,
+    suicideEnabled,
+    suicideMaxTargets,
   };
 
   useEffect(() => {
@@ -631,6 +645,26 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
+    const nextSuicideEnabled = duelConfig.suicideEnabled === true;
+    if (nextSuicideEnabled !== prevSynced.suicideEnabled) {
+      if (canSyncFieldFromServer('suicideEnabled')) {
+        prevSynced.suicideEnabled = nextSuicideEnabled;
+        setSuicideEnabled((prev) => (prev === nextSuicideEnabled ? prev : nextSuicideEnabled));
+      } else if (localForm.suicideEnabled === nextSuicideEnabled) {
+        prevSynced.suicideEnabled = nextSuicideEnabled;
+      }
+    }
+
+    const nextSuicideMax = Math.max(1, Math.min(5, Math.floor(duelConfig.suicideMaxTargets ?? 2)));
+    if (nextSuicideMax !== prevSynced.suicideMaxTargets) {
+      if (canSyncFieldFromServer('suicideMaxTargets')) {
+        prevSynced.suicideMaxTargets = nextSuicideMax;
+        setSuicideMaxTargets((prev) => (prev === nextSuicideMax ? prev : nextSuicideMax));
+      } else if (localForm.suicideMaxTargets === nextSuicideMax) {
+        prevSynced.suicideMaxTargets = nextSuicideMax;
+      }
+    }
+
     const nextTargetsKey = duelConfig.targets.join('\n');
     if (nextTargetsKey !== prevSynced.targetsKey) {
       if (canSyncFieldFromServer('targets')) {
@@ -655,6 +689,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.targetDelayApply,
     duelConfig.rejectIsolationEnabled,
     duelConfig.rejectCooldownMs,
+    duelConfig.suicideEnabled,
+    duelConfig.suicideMaxTargets,
     duelConfig.targets,
   ]);
 
@@ -1012,6 +1048,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       targetDelayApply,
       rejectIsolationEnabled,
       rejectCooldownMs: parseNumOrDefault(rejectCooldownMs, 1500, 200, 15000),
+      suicideEnabled,
+      suicideFirstEnabled: true,
+      suicideSecondEnabled: true,
+      suicideTarget1Username: '',
+      suicideTarget2Username: '',
+      suicideMaxTargets,
     };
   }
 
@@ -1141,6 +1183,21 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       lastLocalEditAtRef.current.rejectCooldownMs = now;
       setRejectCooldownMs(String(clampedCd));
       payload.rejectCooldownMs = clampedCd;
+    }
+    if (typeof data.suicideEnabled === 'boolean') {
+      lastLocalEditAtRef.current.suicideEnabled = now;
+      setSuicideEnabled(data.suicideEnabled);
+      payload.suicideEnabled = data.suicideEnabled;
+      payload.suicideFirstEnabled = true;
+      payload.suicideSecondEnabled = true;
+      payload.suicideTarget1Username = '';
+      payload.suicideTarget2Username = '';
+    }
+    if (typeof data.suicideMaxTargets === 'number' && Number.isFinite(data.suicideMaxTargets)) {
+      const clampedMax = Math.max(1, Math.min(5, Math.floor(data.suicideMaxTargets)));
+      lastLocalEditAtRef.current.suicideMaxTargets = now;
+      setSuicideMaxTargets(clampedMax);
+      payload.suicideMaxTargets = clampedMax;
     }
     let patched = payload;
     if (Array.isArray(data.targets)) {
@@ -2094,6 +2151,91 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         }`}
                       >
                         {rejectIsolationEnabled ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Suicide Self-Kick Card */}
+                <div
+                  className={`rounded-xl border p-2.5 sm:p-3 ${
+                    suicideEnabled
+                      ? theme.isDark
+                        ? 'border-rose-500/35 bg-[#080E1A]/80'
+                        : 'border-rose-200 bg-rose-50/50'
+                      : `${theme.inputBg} ${theme.inputBorder}`
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase">
+                        <Crosshair
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            suicideEnabled ? 'text-rose-400' : theme.textMuted
+                          }`}
+                        />
+                        <span>SUICIDE SELF-KICK</span>
+                      </div>
+                      <p className={`mt-0.5 font-mono text-[10px] ${theme.textMuted}`}>
+                        {suicideEnabled
+                          ? `Ikut vote kick ke ${suicideMaxTargets} ID squad pertama yg ditarget musuh.`
+                          : 'Nonaktif: squad tidak ikut vote ke ID sendiri.'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {suicideEnabled && (
+                        <div className="relative">
+                          <select
+                            value={suicideMaxTargets}
+                            aria-label="Jumlah ID squad target musuh yg ikut divote"
+                            onChange={(e) => {
+                              const nextCount = Math.max(
+                                1,
+                                Math.min(5, Number.parseInt(e.target.value, 10) || 2)
+                              );
+                              lastLocalEditAtRef.current.suicideMaxTargets = Date.now();
+                              setSuicideMaxTargets(nextCount);
+                              void patchConfig({ suicideMaxTargets: nextCount });
+                            }}
+                            className={`appearance-none rounded-lg border py-1.5 pl-2.5 pr-7 font-mono text-[11px] font-semibold focus:outline-none ${theme.inputBg} ${theme.inputBorder} ${theme.textPrimary}`}
+                          >
+                            <option value={1}>1 ID</option>
+                            <option value={2}>2 ID</option>
+                            <option value={3}>3 ID</option>
+                            <option value={4}>4 ID</option>
+                            <option value={5}>5 ID</option>
+                          </select>
+                          <ChevronDown
+                            className={`pointer-events-none absolute right-2 top-1/2 h-3 w-3 -translate-y-1/2 ${theme.textMuted}`}
+                          />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={suicideEnabled}
+                        onClick={() => {
+                          const next = !suicideEnabled;
+                          lastLocalEditAtRef.current.suicideEnabled = Date.now();
+                          setSuicideEnabled(next);
+                          void patchConfig({
+                            suicideEnabled: next,
+                            suicideMaxTargets,
+                            suicideFirstEnabled: true,
+                            suicideSecondEnabled: true,
+                            suicideTarget1Username: '',
+                            suicideTarget2Username: '',
+                          });
+                        }}
+                        className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider transition-colors ${
+                          suicideEnabled
+                            ? theme.isDark
+                              ? 'border-rose-500/45 bg-rose-500/15 text-rose-300'
+                              : 'border-rose-300 bg-rose-100 text-rose-800'
+                            : `${theme.cardBorder} ${theme.textMuted}`
+                        }`}
+                      >
+                        {suicideEnabled ? 'ON' : 'OFF'}
                       </button>
                     </div>
                   </div>

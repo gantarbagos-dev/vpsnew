@@ -1900,6 +1900,24 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
+  app.post('/api/duel/suicide/reset', (req, res) => {
+    const reqEngine = getReqEngine(req);
+    const suicideState = reqEngine.resetSuicideTracker();
+    res.json({ ok: true, suicideState, snapshot: reqEngine.getSnapshot() });
+  });
+
+  app.post('/api/duel/suicide/trigger', (req, res) => {
+    try {
+      const { slot, username } = (req.body ?? {}) as { slot?: number; username?: string };
+      const parsedSlot: 1 | 2 = slot === 2 ? 2 : 1;
+      const reqEngine = getReqEngine(req);
+      const result = reqEngine.triggerManualSelfKickSlot(parsedSlot, username);
+      res.json({ ok: true, ...result, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   app.post('/api/rooms/message', (req, res) => {
     try {
       const { botId, room, message } = req.body as {

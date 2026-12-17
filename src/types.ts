@@ -104,6 +104,12 @@ export interface DuelKickSettings {
   rejectIsolationEnabled: boolean;
   rejectCooldownMs: number;
   autoRejoin: boolean;
+  suicideEnabled: boolean;
+  suicideFirstEnabled: boolean;
+  suicideSecondEnabled: boolean;
+  suicideTarget1Username: string;
+  suicideTarget2Username: string;
+  suicideMaxTargets: number;
   targets: string[];
   whitelist: string[];
 }
@@ -252,6 +258,20 @@ export interface DuelAnalysisReport {
   recommendation: DuelAnalysisRecommendation;
 }
 
+export interface SuicideState {
+  enabled: boolean;
+  firstEnabled: boolean;
+  secondEnabled: boolean;
+  target1Username: string;
+  target2Username: string;
+  maxTargets: number;
+  room: string;
+  detectedTargets: string[];
+  suicidedTargets: string[];
+  blockedReason: string | null;
+  updatedAtMs: number | null;
+}
+
 export interface EngineSnapshot {
   engineInstanceId?: string;
   snapshotSeq?: number;
@@ -261,6 +281,7 @@ export interface EngineSnapshot {
   duelRun: DuelRunStatus;
   duelStats: DuelStats;
   kickedTargets: string[];
+  suicideState?: SuicideState;
   kickCountdown: KickCountdownState;
   lastDuelAnalysis: DuelAnalysisReport | null;
   flatRun: FlatRunStatus;

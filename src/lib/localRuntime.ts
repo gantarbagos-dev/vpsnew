@@ -1424,6 +1424,16 @@ export async function localApiRequest<T = unknown>(
     }
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
+  if (pathname === '/api/duel/suicide/reset' && method === 'POST') {
+    const suicideState = engine.resetSuicideTracker();
+    return { ok: true, suicideState, snapshot: engine.getSnapshot() } as T;
+  }
+  if (pathname === '/api/duel/suicide/trigger' && method === 'POST') {
+    const parsedSlot: 1 | 2 = rec.slot === 2 ? 2 : 1;
+    const uname = typeof rec.username === 'string' ? rec.username : undefined;
+    const result = engine.triggerManualSelfKickSlot(parsedSlot, uname);
+    return { ok: true, ...result, snapshot: engine.getSnapshot() } as T;
+  }
 
   if (pathname === '/api/wallet/balance' && method === 'POST') {
     if (typeof rec.botId === 'string' && rec.botId) {
