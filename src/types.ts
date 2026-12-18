@@ -97,6 +97,7 @@ export interface DuelKickSettings {
   delaySocketMs: number;
   delayTargetMs: number;
   loopCount: number;
+  autoLoop?: boolean;
   targetOrder: TargetOrder;
   kickMethod: KickMethod;
   socketDelayApply: number;
@@ -120,6 +121,7 @@ export interface DuelRunStatus {
   limit: number;
   currentLoop: number;
   totalLoops: number;
+  autoLoop?: boolean;
   startedAt: string | null;
 }
 
@@ -243,6 +245,7 @@ export interface DuelAnalysisReport {
     delaySocketMs: number;
     delayTargetMs: number;
     loopCount: number;
+    autoLoop?: boolean;
     kickMethod?: KickMethod;
     socketDelayApply?: number;
     targetDelayApply?: number;

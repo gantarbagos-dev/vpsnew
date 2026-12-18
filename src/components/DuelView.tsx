@@ -77,6 +77,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
   const [loopCount, setLoopCount] = useState(String(duelConfig.loopCount ?? 50));
+  const [autoLoop, setAutoLoop] = useState<boolean>(duelConfig.autoLoop === true);
   const [targetOrder, setTargetOrder] = useState<TargetOrder>(
     duelConfig.targetOrder || 'ascending'
   );
@@ -93,7 +94,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.rejectIsolationEnabled !== false
   );
   const [rejectCooldownMs, setRejectCooldownMs] = useState<string>(
-    String(Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))))
+    String(Math.max(50, Math.min(500, Math.round(duelConfig.rejectCooldownMs ?? 500))))
   );
   const [suicideEnabled, setSuicideEnabled] = useState<boolean>(
     duelConfig.suicideEnabled === true
@@ -146,6 +147,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketMs: number;
     delayTargetMs: number;
     loopCount: number;
+    autoLoop: boolean;
     targetOrder: TargetOrder;
     kickMethod: KickMethod;
     socketDelayApply: number;
@@ -162,12 +164,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketMs: duelConfig.delaySocketMs ?? 10,
     delayTargetMs: duelConfig.delayTargetMs ?? 10,
     loopCount: duelConfig.loopCount ?? 50,
+    autoLoop: duelConfig.autoLoop === true,
     targetOrder: duelConfig.targetOrder || 'ascending',
     kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel',
     socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
     targetDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1))),
     rejectIsolationEnabled: duelConfig.rejectIsolationEnabled !== false,
-    rejectCooldownMs: Math.max(200, Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))),
+    rejectCooldownMs: Math.max(50, Math.min(500, Math.round(duelConfig.rejectCooldownMs ?? 500))),
     suicideEnabled: duelConfig.suicideEnabled === true,
     suicideMaxTargets: Math.max(1, Math.min(5, Math.floor(duelConfig.suicideMaxTargets ?? 2))),
     targetsKey: duelConfig.targets.join('\n'),
@@ -207,7 +210,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     setCooldownNowMs(Date.now());
     const id = window.setInterval(() => {
       setCooldownNowMs(Date.now());
-    }, 250);
+    }, 100);
     return () => window.clearInterval(id);
   }, [isActive, hasActiveBotCooldown]);
 
@@ -482,6 +485,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketMs,
     delayTargetMs,
     loopCount,
+    autoLoop,
     targetOrder,
     kickMethod,
     socketDelayApply,
@@ -497,6 +501,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketMs,
     delayTargetMs,
     loopCount,
+    autoLoop,
     targetOrder,
     kickMethod,
     socketDelayApply,
@@ -579,6 +584,16 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
+    const nextAutoLoop = duelConfig.autoLoop === true;
+    if (nextAutoLoop !== prevSynced.autoLoop) {
+      if (canSyncFieldFromServer('autoLoop')) {
+        prevSynced.autoLoop = nextAutoLoop;
+        setAutoLoop((prev) => (prev === nextAutoLoop ? prev : nextAutoLoop));
+      } else if (localForm.autoLoop === nextAutoLoop) {
+        prevSynced.autoLoop = nextAutoLoop;
+      }
+    }
+
     const nextOrder = duelConfig.targetOrder || 'ascending';
     if (nextOrder !== prevSynced.targetOrder) {
       if (canSyncFieldFromServer('targetOrder')) {
@@ -632,8 +647,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
 
     const nextRejectCooldown = Math.max(
-      200,
-      Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))
+      50,
+      Math.min(500, Math.round(duelConfig.rejectCooldownMs ?? 500))
     );
     if (nextRejectCooldown !== prevSynced.rejectCooldownMs) {
       if (canSyncFieldFromServer('rejectCooldownMs')) {
@@ -683,6 +698,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.delaySocketMs,
     duelConfig.delayTargetMs,
     duelConfig.loopCount,
+    duelConfig.autoLoop,
     duelConfig.targetOrder,
     duelConfig.kickMethod,
     duelConfig.socketDelayApply,
@@ -1042,12 +1058,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
+      autoLoop,
       targetOrder,
       kickMethod,
       socketDelayApply,
       targetDelayApply,
       rejectIsolationEnabled,
-      rejectCooldownMs: parseNumOrDefault(rejectCooldownMs, 1500, 200, 15000),
+      rejectCooldownMs: parseNumOrDefault(rejectCooldownMs, 500, 50, 500),
       suicideEnabled,
       suicideFirstEnabled: true,
       suicideSecondEnabled: true,
@@ -1148,6 +1165,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       lastLocalEditAtRef.current.loopCount = now;
       setLoopCount(String(data.loopCount));
     }
+    if (typeof data.autoLoop === 'boolean') {
+      lastLocalEditAtRef.current.autoLoop = now;
+      setAutoLoop(data.autoLoop);
+      payload.autoLoop = data.autoLoop;
+    }
     if (
       data.targetOrder === 'ascending' ||
       data.targetOrder === 'descending' ||
@@ -1179,7 +1201,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       payload.rejectIsolationEnabled = data.rejectIsolationEnabled;
     }
     if (typeof data.rejectCooldownMs === 'number' && Number.isFinite(data.rejectCooldownMs)) {
-      const clampedCd = Math.max(200, Math.min(15000, Math.round(data.rejectCooldownMs)));
+      const clampedCd = Math.max(50, Math.min(500, Math.round(data.rejectCooldownMs)));
       lastLocalEditAtRef.current.rejectCooldownMs = now;
       setRejectCooldownMs(String(clampedCd));
       payload.rejectCooldownMs = clampedCd;
@@ -1549,7 +1571,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     {' '}
                     · Loop:{' '}
                     <strong className={`tabular-nums ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
-                      {duelRun.currentLoop}/{duelRun.totalLoops}
+                      {duelRun.currentLoop}/{duelRun.autoLoop ? 'AUTO' : duelRun.totalLoops}
                     </strong>
                   </>
                 )}
@@ -1583,9 +1605,8 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 </span>
                 <span className="truncate">
                   {isolatedBots
-                    .map(
-                      ({ bot, remMs }) =>
-                        `${bot.username} (${(remMs / 1000).toFixed(1)}s)`
+                    .map(({ bot, remMs }) =>
+                      `${bot.username} (${remMs < 1000 ? `${Math.round(remMs)}ms` : `${(remMs / 1000).toFixed(1)}s`})`
                     )
                     .join(', ')}
                 </span>
@@ -1780,40 +1801,82 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
               </div>
 
               <div className="col-span-2 flex flex-col justify-end">
-                <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
-                  LOOP
-                </label>
-                <input
-                  type="number"
-                  value={loopCount}
-                  onFocus={() => {
-                    focusedFieldRef.current = 'loopCount';
-                  }}
-                  onChange={(e) => {
-                    lastLocalEditAtRef.current.loopCount = Date.now();
-                    setLoopCount(e.target.value);
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    if (Number.isFinite(parsed) && parsed >= 1) {
-                      schedulePatch({ loopCount: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    if (focusedFieldRef.current === 'loopCount') {
-                      focusedFieldRef.current = null;
-                    }
-                    const val = parseNumOrDefault(loopCount, 50, 1);
-                    setLoopCount(String(val));
-                    if (
-                      val !== (duelConfig.loopCount ?? 50) ||
-                      'loopCount' in debouncedPatchRef.current ||
-                      'loopCount' in queuedPatchRef.current
-                    ) {
+                <div className="mb-1 flex items-center justify-between gap-1">
+                  <label className={`block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
+                    LOOP
+                  </label>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoLoop}
+                    onClick={() => {
+                      const next = !autoLoop;
+                      lastLocalEditAtRef.current.autoLoop = Date.now();
+                      setAutoLoop(next);
+                      void patchConfig({ autoLoop: next });
+                    }}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition-colors ${
+                      autoLoop
+                        ? theme.isDark
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                          : 'border-emerald-300 bg-emerald-100 text-emerald-800'
+                        : `${theme.cardBorder} ${theme.textMuted} hover:opacity-90`
+                    }`}
+                    title={autoLoop ? 'Loop otomatis aktif (klik untuk mode manual)' : 'Aktifkan Loop Otomatis'}
+                  >
+                    AUTO
+                  </button>
+                </div>
+                {autoLoop ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      lastLocalEditAtRef.current.autoLoop = Date.now();
+                      setAutoLoop(false);
+                      void patchConfig({ autoLoop: false });
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-center text-sm font-mono font-bold tracking-wide transition-colors ${
+                      theme.isDark
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                    }`}
+                    title="Loop otomatis terus berjalan sampai target habis atau dihentikan"
+                  >
+                    AUTO
+                  </button>
+                ) : (
+                  <input
+                    type="number"
+                    value={loopCount}
+                    onFocus={() => {
+                      focusedFieldRef.current = 'loopCount';
+                    }}
+                    onChange={(e) => {
                       lastLocalEditAtRef.current.loopCount = Date.now();
-                      void patchConfig({ loopCount: val });
-                    }
-                  }}
-                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
-                />
+                      setLoopCount(e.target.value);
+                      const parsed = Number.parseInt(e.target.value, 10);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        schedulePatch({ loopCount: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (focusedFieldRef.current === 'loopCount') {
+                        focusedFieldRef.current = null;
+                      }
+                      const val = parseNumOrDefault(loopCount, 50, 1);
+                      setLoopCount(String(val));
+                      if (
+                        val !== (duelConfig.loopCount ?? 50) ||
+                        'loopCount' in debouncedPatchRef.current ||
+                        'loopCount' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.loopCount = Date.now();
+                        void patchConfig({ loopCount: val });
+                      }
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  />
+                )}
               </div>
 
               <div className="col-span-6 pt-0.5">
@@ -2090,9 +2153,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         <div className="flex items-center gap-1">
                           <input
                             type="number"
-                            min={200}
-                            max={15000}
-                            step={100}
+                            min={50}
+                            max={500}
+                            step={50}
                             value={rejectCooldownMs}
                             aria-label="Cooldown isolasi socket (ms)"
                             onFocus={() => {
@@ -2102,9 +2165,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                               lastLocalEditAtRef.current.rejectCooldownMs = Date.now();
                               setRejectCooldownMs(e.target.value);
                               const parsed = Number.parseInt(e.target.value, 10);
-                              if (Number.isFinite(parsed) && parsed >= 200) {
+                              if (Number.isFinite(parsed) && parsed >= 50) {
                                 schedulePatch({
-                                  rejectCooldownMs: Math.min(15000, Math.max(200, parsed)),
+                                  rejectCooldownMs: Math.min(500, Math.max(50, parsed)),
                                 });
                               }
                             }}
@@ -2112,13 +2175,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                               if (focusedFieldRef.current === 'rejectCooldownMs') {
                                 focusedFieldRef.current = null;
                               }
-                              const val = parseNumOrDefault(rejectCooldownMs, 1500, 200, 15000);
+                              const val = parseNumOrDefault(rejectCooldownMs, 500, 50, 500);
                               setRejectCooldownMs(String(val));
                               if (
                                 val !==
                                   Math.max(
-                                    200,
-                                    Math.min(15000, Math.round(duelConfig.rejectCooldownMs ?? 1500))
+                                    50,
+                                    Math.min(500, Math.round(duelConfig.rejectCooldownMs ?? 500))
                                   ) ||
                                 'rejectCooldownMs' in debouncedPatchRef.current ||
                                 'rejectCooldownMs' in queuedPatchRef.current
@@ -2293,7 +2356,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 {duelRun.running ? (
                   <>
                     <Square className="h-4 w-4 fill-current shrink-0" />
-                    <span className="truncate">STOP ({duelRun.currentLoop}/{duelRun.totalLoops} · {duelRun.sent})</span>
+                    <span className="truncate">
+                      STOP ({duelRun.currentLoop}/{duelRun.autoLoop ? 'AUTO' : duelRun.totalLoops} · {duelRun.sent})
+                    </span>
                   </>
                 ) : (
                   <>
@@ -2565,7 +2630,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                         <div className={`rounded-lg border px-2.5 py-1.5 ${theme.cardBg} ${theme.cardBorder}`}>
                           <div className={`text-[9px] uppercase ${theme.textMuted}`}>LOOP DIGUNAKAN</div>
                           <div className={`font-bold ${theme.isDark ? 'text-sky-400' : 'text-sky-700'}`}>
-                            {loopsUsedDisplay} / {loopsTotalDisplay} loop
+                            {loopsUsedDisplay} / {report?.usedConfig.autoLoop ? 'AUTO' : loopsTotalDisplay} loop
                           </div>
                         </div>
                       </div>
