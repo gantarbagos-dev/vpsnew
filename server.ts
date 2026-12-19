@@ -13,13 +13,11 @@ import type {
   BotPublicState,
   BotRole,
   DeviceLockStatus,
-  DuelAnalysisReport,
   DuelKickSettings,
   DuelRunStatus,
   DuelStats,
   EngineSnapshot,
   FlatRunStatus,
-  JournalVisibility,
   KickCountdownState,
   ManagedDeviceLockRow,
   ManagedUserAccessRow,
@@ -27,19 +25,9 @@ import type {
   RoomParticipant,
   RoomTextEvent,
   TargetOrder,
-  TeamJournalEntry,
-  TeamJournalResponse,
   TrackedJob,
   WalletInfo,
 } from './src/types.ts';
-import {
-  MAX_TEAM_JOURNAL_ENTRIES,
-  buildTeamJournalEntryFromReport,
-  computeScopedTeamJournalResponse,
-  resolveUserJournalVisibility,
-  sanitizeJournalVisibilityMap,
-  sanitizeTeamJournalEntries,
-} from './src/lib/teamJournal.ts';
 
 const DEFAULT_ALLOWED_AUTH_USERS: readonly string[] = [
   'janda',
@@ -57,8 +45,6 @@ const AUTH_STORE_DIR = path.resolve(process.cwd(), '.data');
 const AUTH_ALLOWLIST_PATH = path.resolve(AUTH_STORE_DIR, 'access-allowlist.json');
 const AUTH_SESSIONS_PATH = path.resolve(AUTH_STORE_DIR, 'auth-sessions.json');
 const AUTH_DEVICES_PATH = path.resolve(AUTH_STORE_DIR, 'device-locks.json');
-const TEAM_JOURNAL_PATH = path.resolve(AUTH_STORE_DIR, 'team-journal.json');
-const JOURNAL_VISIBILITY_PATH = path.resolve(AUTH_STORE_DIR, 'journal-visibility.json');
 const LOGIN_REJECT_MESSAGE = 'Akses login ditolak, silahkan hubungi gantar';
 const DEVICE_ID_PATTERN = /^[a-z0-9_-]{8,64}$/;
 
@@ -1105,198 +1091,6 @@ function extractBearerToken(req: express.Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-class TeamJournalManager {
-  private entries: TeamJournalEntry[] = [];
-  private visibilityByUser: Record<string, JournalVisibility> = {};
-
-  constructor() {
-    this.load();
-    this.loadVisibility();
-  }
-
-  private load(): void {
-    try {
-      if (!fs.existsSync(TEAM_JOURNAL_PATH)) return;
-      const raw = fs.readFileSync(TEAM_JOURNAL_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      this.entries = sanitizeTeamJournalEntries(parsed);
-    } catch {
-      this.entries = [];
-    }
-  }
-
-  private loadVisibility(): void {
-    try {
-      if (!fs.existsSync(JOURNAL_VISIBILITY_PATH)) return;
-      const raw = fs.readFileSync(JOURNAL_VISIBILITY_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      this.visibilityByUser = sanitizeJournalVisibilityMap(parsed);
-    } catch {
-      this.visibilityByUser = {};
-    }
-  }
-
-  private save(): void {
-    try {
-      if (!fs.existsSync(AUTH_STORE_DIR)) {
-        fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
-      }
-      const tmpPath = `${TEAM_JOURNAL_PATH}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(this.entries, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      fs.renameSync(tmpPath, TEAM_JOURNAL_PATH);
-    } catch {
-      // ignore journal persistence errors
-    }
-  }
-
-  private saveVisibility(): void {
-    try {
-      if (!fs.existsSync(AUTH_STORE_DIR)) {
-        fs.mkdirSync(AUTH_STORE_DIR, { recursive: true, mode: 0o700 });
-      }
-      const tmpPath = `${JOURNAL_VISIBILITY_PATH}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(this.visibilityByUser, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      fs.renameSync(tmpPath, JOURNAL_VISIBILITY_PATH);
-    } catch {
-      // ignore visibility persistence errors
-    }
-  }
-
-  public getUserVisibility(username: AllowedAuthUser): JournalVisibility {
-    return resolveUserJournalVisibility(username, this.visibilityByUser, OWNER_AUTH_USER);
-  }
-
-  public setUserVisibility(
-    username: AllowedAuthUser,
-    visibility: JournalVisibility
-  ): JournalVisibility {
-    const clean = username.trim().toLowerCase();
-    if (!clean || !USERNAME_PATTERN.test(clean)) {
-      throw new Error('Username tidak valid.');
-    }
-    this.visibilityByUser[clean] = visibility;
-    this.saveVisibility();
-    return visibility;
-  }
-
-  public upsertFromReport(
-    username: AllowedAuthUser,
-    report: DuelAnalysisReport
-  ): TeamJournalEntry {
-    const cleanUser = username.trim().toLowerCase() || 'unknown';
-    const targetId = `${cleanUser}:${report.sessionId}`;
-    const existingIdx = this.entries.findIndex((e) => e.id === targetId);
-    const prev = existingIdx >= 0 ? this.entries[existingIdx] : undefined;
-    const nextEntry = buildTeamJournalEntryFromReport(cleanUser, report, prev);
-
-    if (existingIdx >= 0) {
-      this.entries[existingIdx] = nextEntry;
-    } else {
-      this.entries.unshift(nextEntry);
-    }
-
-    this.entries.sort(
-      (a, b) => (b.endedAtMs || b.recordedAtMs) - (a.endedAtMs || a.recordedAtMs)
-    );
-    if (this.entries.length > MAX_TEAM_JOURNAL_ENTRIES) {
-      this.entries.length = MAX_TEAM_JOURNAL_ENTRIES;
-    }
-    this.save();
-    return nextEntry;
-  }
-
-  public getResponse(
-    knownUsers: readonly string[],
-    viewerUser: AllowedAuthUser
-  ): TeamJournalResponse {
-    return computeScopedTeamJournalResponse(
-      this.entries,
-      knownUsers,
-      viewerUser,
-      OWNER_AUTH_USER,
-      this.visibilityByUser
-    );
-  }
-
-  public updateNote(
-    id: string,
-    actorUser: AllowedAuthUser,
-    isOwner: boolean,
-    noteRaw: string
-  ): TeamJournalEntry {
-    const idx = this.entries.findIndex((e) => e.id === id);
-    if (idx < 0) {
-      throw new Error('Catatan pertandingan tidak ditemukan.');
-    }
-    const existing = this.entries[idx];
-    const isSelf = existing.username === actorUser;
-    const isTargetPrivate = this.getUserVisibility(existing.username) === 'private';
-    if (!isSelf && (!isOwner || isTargetPrivate)) {
-      throw new Error('Anda hanya dapat mengubah catatan pertandingan milik Anda sendiri.');
-    }
-    const cleanNote = noteRaw.trim().slice(0, 240);
-    const updated: TeamJournalEntry = {
-      ...existing,
-      note: cleanNote || undefined,
-      updatedAtMs: Date.now(),
-    };
-    this.entries[idx] = updated;
-    this.save();
-    return updated;
-  }
-
-  public deleteEntry(id: string, actorUser: AllowedAuthUser, isOwner: boolean): string {
-    const idx = this.entries.findIndex((e) => e.id === id);
-    if (idx < 0) {
-      throw new Error('Riwayat pertandingan tidak ditemukan.');
-    }
-    const entryOwner = this.entries[idx].username;
-    const isSelf = entryOwner === actorUser;
-    const isTargetPrivate = this.getUserVisibility(entryOwner) === 'private';
-    if (!isSelf && (!isOwner || isTargetPrivate)) {
-      throw new Error('Hanya owner (gan) atau pemilik data yang dapat menghapus riwayat ini.');
-    }
-    this.entries.splice(idx, 1);
-    this.save();
-    return entryOwner;
-  }
-
-  public clear(actorUser: AllowedAuthUser, isOwner: boolean, targetUser?: string): number {
-    const cleanTarget = targetUser?.trim().toLowerCase() || '';
-    if (!isOwner) {
-      if (cleanTarget && cleanTarget !== actorUser) {
-        throw new Error('Anda hanya dapat menghapus riwayat pertandingan milik Anda sendiri.');
-      }
-      const before = this.entries.length;
-      this.entries = this.entries.filter((e) => e.username !== actorUser);
-      const removed = before - this.entries.length;
-      if (removed > 0) this.save();
-      return removed;
-    }
-
-    const before = this.entries.length;
-    if (cleanTarget) {
-      if (cleanTarget !== actorUser && this.getUserVisibility(cleanTarget) === 'private') {
-        throw new Error('Journal user ini bersifat privat.');
-      }
-      this.entries = this.entries.filter((e) => e.username !== cleanTarget);
-    } else {
-      this.entries = this.entries.filter(
-        (e) => e.username !== actorUser && this.getUserVisibility(e.username) === 'private'
-      );
-    }
-    const removed = before - this.entries.length;
-    if (removed > 0) this.save();
-    return removed;
-  }
-}
-
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
@@ -1318,45 +1112,15 @@ async function startServer(): Promise<void> {
   });
 
   const authManager = new AuthManager();
-  const teamJournal = new TeamJournalManager();
   const engines = new Map<string, MigBotEngine>();
-  const wsAuthedClients = new Map<WebSocket, AllowedAuthUser>();
-
-  const broadcastJournalUpdated = (affectedUser?: AllowedAuthUser) => {
-    const cleanAffected = affectedUser?.trim().toLowerCase() || '';
-    const onlyAffectedUser =
-      Boolean(cleanAffected) && teamJournal.getUserVisibility(cleanAffected) === 'private';
-    const payload = JSON.stringify({ type: 'journal_updated', ts: Date.now() });
-    for (const [client, clientUser] of Array.from(wsAuthedClients.entries())) {
-      if (onlyAffectedUser && clientUser !== cleanAffected) {
-        continue;
-      }
-      if (client.readyState === WebSocket.OPEN) {
-        try {
-          client.send(payload);
-        } catch {
-          wsAuthedClients.delete(client);
-        }
-      } else {
-        wsAuthedClients.delete(client);
-      }
-    }
-  };
 
   const getOrCreateEngine = (
     workspaceKey: string,
-    sessionUser?: AllowedAuthUser
+    _sessionUser?: AllowedAuthUser
   ): MigBotEngine => {
     let instance = engines.get(workspaceKey);
     if (!instance) {
-      const ownerUser = (sessionUser || workspaceKey.split(':')[0] || 'unknown')
-        .trim()
-        .toLowerCase();
       instance = new MigBotEngine((url) => createFastMig33WebSocket(url) as unknown as EngineSocket);
-      instance.subscribeDuelFinalized((report) => {
-        teamJournal.upsertFromReport(ownerUser, report);
-        broadcastJournalUpdated(ownerUser);
-      });
       engines.set(workspaceKey, instance);
     }
     return instance;
@@ -2016,83 +1780,6 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/journal', (req, res) => {
-    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
-    const knownUsers = authManager.listManagedUsers().map((u) => u.username);
-    res.json(teamJournal.getResponse(knownUsers, authUser));
-  });
-
-  app.post('/api/journal/visibility', (req, res) => {
-    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
-    try {
-      const { visibility } = (req.body ?? {}) as { visibility?: unknown };
-      if (visibility !== 'public' && visibility !== 'private') {
-        throw new Error('Status visibilitas jurnal harus public atau private.');
-      }
-      const updated = teamJournal.setUserVisibility(authUser, visibility);
-      broadcastJournalUpdated();
-      res.json({ ok: true, visibility: updated });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
-    }
-  });
-
-  app.post('/api/journal/note', (req, res) => {
-    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
-    try {
-      const { id, note } = (req.body ?? {}) as { id?: unknown; note?: unknown };
-      if (typeof id !== 'string' || !id.trim()) {
-        throw new Error('ID pertandingan tidak valid.');
-      }
-      if (typeof note !== 'string') {
-        throw new Error('Catatan tidak valid.');
-      }
-      const entry = teamJournal.updateNote(
-        id.trim(),
-        authUser,
-        authUser === OWNER_AUTH_USER,
-        note
-      );
-      broadcastJournalUpdated(entry.username);
-      res.json({ ok: true, entry });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: (err as Error).message });
-    }
-  });
-
-  app.delete('/api/journal/:id', (req, res) => {
-    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
-    try {
-      const id = decodeURIComponent(req.params.id || '').trim();
-      if (!id) throw new Error('ID pertandingan tidak valid.');
-      const deletedOwner = teamJournal.deleteEntry(id, authUser, authUser === OWNER_AUTH_USER);
-      broadcastJournalUpdated(deletedOwner);
-      res.json({ ok: true });
-    } catch (err) {
-      res.status(403).json({ ok: false, error: (err as Error).message });
-    }
-  });
-
-  app.post('/api/journal/clear', (req, res) => {
-    const authUser = ((req as AuthedRequest).authUser ?? '').trim().toLowerCase();
-    try {
-      const { username } = (req.body ?? {}) as { username?: unknown };
-      const targetUser = typeof username === 'string' ? username : undefined;
-      const removed = teamJournal.clear(
-        authUser,
-        authUser === OWNER_AUTH_USER,
-        targetUser
-      );
-      if (removed > 0) {
-        const cleanTarget = targetUser?.trim().toLowerCase();
-        broadcastJournalUpdated(cleanTarget || (authUser === OWNER_AUTH_USER ? undefined : authUser));
-      }
-      res.json({ ok: true, removed });
-    } catch (err) {
-      res.status(403).json({ ok: false, error: (err as Error).message });
-    }
-  });
-
   app.use('/api', (_req, res) => {
     res.status(404).json({ ok: false, error: 'Endpoint API tidak ditemukan.' });
   });
@@ -2160,7 +1847,6 @@ async function startServer(): Promise<void> {
               : null;
           if (session) {
             authed = true;
-            wsAuthedClients.set(ws, session.user);
             const userEngine = getOrCreateEngine(session.workspaceKey, session.user);
             userEngine.registerUiClient(ws as unknown as EngineSocket);
             return;
@@ -2188,7 +1874,6 @@ async function startServer(): Promise<void> {
 
     ws.on('close', () => {
       clearTimeout(authTimeout);
-      wsAuthedClients.delete(ws);
     });
   });
 

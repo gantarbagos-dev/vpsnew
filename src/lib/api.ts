@@ -4,7 +4,6 @@ import {
   isApkLocalMode,
   localApiRequest,
   subscribeLocalEngine,
-  subscribeLocalJournalUpdates,
 } from './localRuntime';
 
 const AUTH_TOKEN_STORAGE_KEY = 'migsock_auth_token_v1';
@@ -50,26 +49,6 @@ const snapshotListeners = new Set<SnapshotListener>();
 
 type PostActionSyncListener = (durationMs: number) => void;
 const postActionSyncListeners = new Set<PostActionSyncListener>();
-
-type JournalUpdateListener = () => void;
-const journalUpdateListeners = new Set<JournalUpdateListener>();
-
-export function subscribeJournalUpdates(listener: JournalUpdateListener): () => void {
-  journalUpdateListeners.add(listener);
-  return () => {
-    journalUpdateListeners.delete(listener);
-  };
-}
-
-function emitJournalUpdated(): void {
-  for (const listener of journalUpdateListeners) {
-    try {
-      listener();
-    } catch {
-      // ignore listener errors
-    }
-  }
-}
 
 export function pushEngineSnapshot(snapshot: EngineSnapshot): void {
   for (const listener of snapshotListeners) {
@@ -358,12 +337,10 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
       setBridgeConnected(true);
       setLoading(false);
       const unsubLocal = subscribeLocalEngine(applySnapshot);
-      const unsubJournal = subscribeLocalJournalUpdates(emitJournalUpdated);
       return () => {
         wsOpenRef.current = false;
         snapshotListeners.delete(applySnapshot);
         unsubLocal();
-        unsubJournal();
       };
     }
 
@@ -508,8 +485,6 @@ export function useMigEngine(enabled: boolean, authToken: string | null) {
           if (parsed.type === 'snapshot' && parsed.data) {
             lastWsSnapshotAtWallRef.current = recvWall;
             applySnapshot(parsed.data, recvPerf, recvWall);
-          } else if (parsed.type === 'journal_updated') {
-            emitJournalUpdated();
           }
         } catch {
           // ignore malformed messages

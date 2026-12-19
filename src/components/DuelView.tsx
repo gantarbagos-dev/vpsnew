@@ -257,20 +257,29 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     [snapshot.kickedTargets]
   );
 
+  const visibleParticipants = useMemo(
+    () => participants.filter((p) => !kickedSet.has(p.username.toLowerCase())),
+    [participants, kickedSet]
+  );
+
+  const visibleTargets = useMemo(
+    () => localTargets.filter((t) => !kickedSet.has(t.toLowerCase())),
+    [localTargets, kickedSet]
+  );
+
   const handleAddTargetRef = useRef<(username: string) => Promise<void>>(async () => {});
   const userListRows = useMemo(
     () =>
-      participants.map((p) => {
+      visibleParticipants.map((p) => {
         const lower = p.username.toLowerCase();
         const isSelf = botUserSet.has(lower);
         const alreadyTarget = targetSet.has(lower);
-        const isKicked = kickedSet.has(lower);
         return (
           <button
             key={p.username}
             type="button"
             onClick={() => {
-              if (!isSelf && (!alreadyTarget || isKicked)) {
+              if (!isSelf && !alreadyTarget) {
                 void handleAddTargetRef.current(p.username);
               }
             }}
@@ -279,27 +288,23 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 ? theme.isDark
                   ? 'text-emerald-400/80 cursor-default'
                   : 'text-emerald-700 font-semibold cursor-default'
-                : isKicked
+                : alreadyTarget
                   ? theme.isDark
-                    ? 'bg-rose-950/30 text-rose-300/80'
-                    : 'bg-rose-100 text-rose-700'
-                  : alreadyTarget
-                    ? theme.isDark
-                      ? 'bg-purple-950/30 text-purple-300'
-                      : 'bg-purple-100 text-purple-800'
-                    : theme.isDark
-                      ? 'hover:bg-slate-800/70'
-                      : 'hover:bg-slate-200/70'
+                    ? 'bg-purple-950/30 text-purple-300'
+                    : 'bg-purple-100 text-purple-800'
+                  : theme.isDark
+                    ? 'hover:bg-slate-800/70'
+                    : 'hover:bg-slate-200/70'
             }`}
           >
-            <span className={`truncate ${isKicked ? 'line-through' : ''}`}>{p.username}</span>
+            <span className="truncate">{p.username}</span>
             <span className="ml-1 shrink-0 text-[10px] opacity-80">
-              {isSelf ? 'SKUAD' : isKicked ? 'KICKED' : alreadyTarget ? '✓' : '+'}
+              {isSelf ? 'SKUAD' : alreadyTarget ? '✓' : '+'}
             </span>
           </button>
         );
       }),
-    [participants, botUserSet, targetSet, kickedSet, theme]
+    [visibleParticipants, botUserSet, targetSet, theme]
   );
 
   function resolveLiveRoom(): string {
@@ -684,7 +689,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     if (nextTargetsKey !== prevSynced.targetsKey) {
       if (canSyncFieldFromServer('targets')) {
         prevSynced.targetsKey = nextTargetsKey;
-        const copy = [...duelConfig.targets];
+        const copy = duelConfig.targets.filter((t) => !kickedSet.has(t.toLowerCase()));
         localTargetsRef.current = copy;
         setLocalTargets(copy);
       } else if (localTargetsRef.current.join('\n') === nextTargetsKey) {
@@ -708,7 +713,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.suicideEnabled,
     duelConfig.suicideMaxTargets,
     duelConfig.targets,
+    kickedSet,
   ]);
+
+  useEffect(() => {
+    if (kickedSet.size === 0) return;
+    const current = localTargetsRef.current;
+    const filtered = current.filter((t) => !kickedSet.has(t.toLowerCase()));
+    if (filtered.length !== current.length) {
+      localTargetsRef.current = filtered;
+      setLocalTargets(filtered);
+    }
+  }, [kickedSet]);
 
   const analysPingedRef = useRef(false);
   useEffect(() => {
@@ -1007,14 +1023,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   }
   handleAddTargetRef.current = handleAddTarget;
 
-  async function handleUnmarkKicked(username: string) {
-    try {
-      await apiRequest('/api/duel/targets/unkick', 'POST', { username });
-    } catch (err) {
-      onNotify('error', (err as Error).message);
-    }
-  }
-
   async function handleRemoveTarget(username: string) {
     const cleanLower = username.toLowerCase();
     const next = localTargetsRef.current.filter((t) => t.toLowerCase() !== cleanLower);
@@ -1088,14 +1096,30 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     }
     debouncedPatchRef.current = {};
     queuedPatchRef.current = {};
+    const sameRoomAsSnapshot =
+      activeRoom.toLowerCase() === duelConfig.arenaRoom.trim().toLowerCase();
+    const validTargets: string[] = [];
+    const seenLower = new Set<string>();
+    for (const raw of localTargetsRef.current) {
+      const clean = raw.trim();
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (seenLower.has(lower) || (sameRoomAsSnapshot && kickedSet.has(lower))) continue;
+      seenLower.add(lower);
+      validTargets.push(clean);
+    }
+    if (validTargets.length === 0) {
+      onNotify('error', 'Daftar TARGET kosong atau semua target sudah ter-kick.');
+      return;
+    }
     await runBusy('kickall', async () => {
       await apiRequest('/api/duel/kick-all', 'POST', {
         ...currentKickPayload(),
-        targets: localTargetsRef.current,
+        targets: validTargets,
       });
       onNotify(
         'success',
-        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${localTargetsRef.current.length} target · ${readyBots.length} socket).`
+        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${validTargets.length} target · ${readyBots.length} socket).`
       );
     });
   }
@@ -1315,12 +1339,12 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     <span>USER</span>
                   </div>
                   <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-sky-600/80 px-2 font-mono text-[11px] font-bold text-white tabular-nums">
-                    {participants.length}
+                    {visibleParticipants.length}
                   </span>
                 </div>
 
                 <div className="h-52 space-y-1 overflow-y-auto pr-0.5 migsock-list-opt">
-                  {participants.length === 0 ? (
+                  {visibleParticipants.length === 0 ? (
                     <p className={`pt-16 text-center text-[11px] ${theme.textMuted}`}>
                       Klik LIST USER
                     </p>
@@ -1339,7 +1363,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-purple-600/85 px-2 font-mono text-[11px] font-bold text-white tabular-nums">
-                      {localTargets.length}
+                      {visibleTargets.length}
                     </span>
                     <button
                       type="button"
@@ -1353,53 +1377,31 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 </div>
 
                 <div className="h-52 space-y-1 overflow-y-auto pr-0.5">
-                  {localTargets.length === 0 ? (
+                  {visibleTargets.length === 0 ? (
                     <p className={`pt-16 text-center text-[11px] ${theme.textMuted}`}>
                       Tap user di daftar USER
                     </p>
                   ) : (
-                    localTargets.map((t) => {
-                      const isKicked = kickedSet.has(t.toLowerCase());
-                      return (
-                        <div
-                          key={t}
-                          className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs font-mono ${
-                            isKicked
-                              ? theme.isDark
-                                ? 'border border-rose-500/30 bg-rose-950/35 text-rose-300/80'
-                                : 'border border-rose-300 bg-rose-100 text-rose-800'
-                              : theme.isDark
-                                ? 'bg-purple-950/25'
-                                : 'bg-purple-100/80 text-purple-950'
-                          }`}
+                    visibleTargets.map((t) => (
+                      <div
+                        key={t}
+                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs font-mono ${
+                          theme.isDark
+                            ? 'bg-purple-950/25'
+                            : 'bg-purple-100/80 text-purple-950'
+                        }`}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{t}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveTarget(t)}
+                          className="shrink-0 text-[11px] text-rose-500 hover:text-rose-400"
+                          aria-label={`Hapus ${t}`}
                         >
-                          <span className={`min-w-0 flex-1 truncate ${isKicked ? 'line-through' : ''}`}>
-                            {t}
-                          </span>
-                          {isKicked && (
-                            <button
-                              type="button"
-                              onClick={() => void handleUnmarkKicked(t)}
-                              className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wider uppercase ${
-                                theme.isDark
-                                  ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/35'
-                                  : 'bg-rose-200 text-rose-800 hover:bg-rose-300'
-                              }`}
-                            >
-                              KICKED
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void handleRemoveTarget(t)}
-                            className="shrink-0 text-[11px] text-rose-500 hover:text-rose-400"
-                            aria-label={`Hapus ${t}`}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      );
-                    })
+                          ×
+                        </button>
+                      </div>
+                    ))
                   )}
                 </div>
               </div>

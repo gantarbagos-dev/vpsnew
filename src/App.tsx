@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  BookOpen,
 } from 'lucide-react';
 import type { AllowedAuthUser, AuthStatusResponse, UiThemeId } from './types';
 import { UI_THEMES } from './lib/themes';
@@ -22,7 +21,6 @@ import {
 import { SettingView, type TroopSlotDraft } from './components/SettingView';
 import { DuelView } from './components/DuelView';
 import { FlatView, type FlatDraft } from './components/FlatView';
-import { JournalView } from './components/JournalView';
 import { LoginGate } from './components/LoginGate';
 import { AccessManagerModal } from './components/AccessManagerModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -73,7 +71,7 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
-type MainTab = 'setting' | 'duel' | 'flat' | 'journal';
+type MainTab = 'setting' | 'duel' | 'flat';
 
 function createDefaultSlots(): TroopSlotDraft[] {
   return Array.from({ length: 10 }, (_, idx) => ({
@@ -482,10 +480,10 @@ function MigSockAppInner() {
           </div>
         </header>
 
-        {/* 4-Tab Segmented Bar: SETTING | DUEL | FLAT | JOURNAL */}
+        {/* 3-Tab Segmented Bar: SETTING | DUEL | FLAT */}
         <nav
           aria-label="Navigasi utama"
-          className={`grid grid-cols-4 gap-1 sm:gap-1.5 rounded-2xl border p-1.5 ${theme.tabBarBg}`}
+          className={`grid grid-cols-3 gap-1.5 rounded-2xl border p-1.5 ${theme.tabBarBg}`}
         >
           <button
             type="button"
@@ -518,17 +516,6 @@ function MigSockAppInner() {
           >
             <TrendingUp className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             <span>FLAT</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('journal')}
-            className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-xl py-3 px-1 text-[11px] sm:text-xs font-bold tracking-wider uppercase transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'journal' ? theme.limeBtn : theme.tabInactive
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-            <span>JOURNAL</span>
           </button>
         </nav>
 
@@ -567,16 +554,6 @@ function MigSockAppInner() {
               snapshot={snapshot}
               draft={flatDraft}
               onChangeDraft={setFlatDraft}
-              onNotify={notify}
-            />
-          </div>
-
-          <div className={activeTab === 'journal' ? '' : 'hidden'}>
-            <JournalView
-              isActive={activeTab === 'journal'}
-              theme={theme}
-              authUser={authUser || ''}
-              isOwner={isOwner}
               onNotify={notify}
             />
           </div>
