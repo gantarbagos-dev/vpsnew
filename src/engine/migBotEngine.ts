@@ -554,6 +554,9 @@ export class MigBotEngine {
     Array<{ botId: string; room: string; message: string; createdAt: number }>
   >();
   private pendingChatEchoIds = new Set<string>();
+  private bankReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private bankRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private bankSessionActiveRetries = 0;
   private autoListTimer: ReturnType<typeof setInterval> | null = null;
   private recentTargetsKickedCheck = new Map<string, number>();
   private pendingAutoTargetRooms = new Set<string>();
@@ -2391,23 +2394,84 @@ export class MigBotEngine {
     this.scheduleBroadcast();
   }
 
+  private clearBankTimers(): void {
+    if (this.bankReconnectTimer) {
+      clearTimeout(this.bankReconnectTimer);
+      this.bankReconnectTimer = null;
+    }
+    if (this.bankRetryTimer) {
+      clearTimeout(this.bankRetryTimer);
+      this.bankRetryTimer = null;
+    }
+  }
+
   public loginBank(username: string, password: string): BotPublicState {
     const cleanUser = username.trim();
     if (!cleanUser || !password) {
       throw new Error('Username dan password bank wajib diisi.');
     }
-    if (this.bankBot) {
-      this.disconnectSession(this.bankBot);
+
+    const activeTroopConflict = Array.from(this.bots.values()).find(
+      (b) =>
+        b.username.toLowerCase() === cleanUser.toLowerCase() &&
+        (b.status === 'ready' || b.status === 'connecting' || b.status === 'authenticating')
+    );
+    if (activeTroopConflict) {
+      throw new Error(
+        `Akun ${cleanUser} sedang aktif di SKUAD (tab SETTING). Gunakan akun bank lain atau disconnect dulu dari SKUAD.`
+      );
     }
+
+    this.clearBankTimers();
+    this.bankSessionActiveRetries = 0;
+
+    // If bank is already ready/connecting with same account, reuse cleanly instead of colliding sockets
+    if (
+      this.bankBot &&
+      this.bankBot.username.toLowerCase() === cleanUser.toLowerCase() &&
+      this.bankBot.password === password &&
+      (this.bankBot.status === 'ready' ||
+        this.bankBot.status === 'connecting' ||
+        this.bankBot.status === 'authenticating')
+    ) {
+      this.scheduleBroadcast();
+      return this.toPublicBot(this.bankBot);
+    }
+
+    const hadActivePrev =
+      this.bankBot !== null &&
+      this.bankBot.socket !== null &&
+      this.bankBot.socket.readyState !== SOCKET_CLOSED;
+
+    if (this.bankBot) {
+      this.disconnectSession(this.bankBot, true);
+    }
+
     const bank = this.createInternalBot(cleanUser, password, 'bank', null);
     this.bankBot = bank;
     this.addLog('system', bank, 'bank.added', { message: `Akun bank ${cleanUser} disiapkan` });
-    this.connectSession(bank);
+
+    if (hadActivePrev) {
+      // Wait briefly so Mig33 server finishes releasing previous WebSocket session
+      bank.status = 'connecting';
+      bank.lastError = null;
+      this.bankReconnectTimer = setTimeout(() => {
+        this.bankReconnectTimer = null;
+        if (this.bankBot?.id === bank.id && !bank.manualDisconnect) {
+          this.connectSession(bank);
+        }
+      }, 450);
+    } else {
+      this.connectSession(bank);
+    }
+
     this.scheduleBroadcast();
     return this.toPublicBot(bank);
   }
 
   public logoutBank(): void {
+    this.clearBankTimers();
+    this.bankSessionActiveRetries = 0;
     if (!this.bankBot) return;
     this.disconnectSession(this.bankBot);
     this.bankBot = null;
@@ -3013,6 +3077,10 @@ export class MigBotEngine {
       >;
       bot.status = 'ready';
       bot.lastError = null;
+      if (bot.role === 'bank') {
+        this.bankSessionActiveRetries = 0;
+        this.clearBankTimers();
+      }
       bot.developerId = typeof dev.developer_id === 'string' ? dev.developer_id : null;
       bot.username = typeof dev.username === 'string' ? dev.username : bot.username;
       bot.permissions = Array.isArray(dev.permissions)
@@ -3116,7 +3184,38 @@ export class MigBotEngine {
       if (isRateLimitErr) {
         this.handleKickRateOrSuspendFeedback(bot, combinedErr);
       }
-      if (errCode === 'developer_login_failed' || bot.status === 'authenticating') {
+      const isSessionActiveErr =
+        errCode === 'session_active' ||
+        /already has an active websocket|session_active/i.test(combinedErr);
+      if (isSessionActiveErr) {
+        if (bot.role === 'bank' && this.bankBot?.id === bot.id && !bot.manualDisconnect) {
+          if (this.bankSessionActiveRetries < 2) {
+            this.bankSessionActiveRetries += 1;
+            const retryDelayMs = this.bankSessionActiveRetries === 1 ? 2000 : 4000;
+            bot.status = 'connecting';
+            bot.lastError = `Sesi lama masih menutup di server, mencoba ulang otomatis (${this.bankSessionActiveRetries}/2)...`;
+            this.cleanupSocket(bot, true);
+            if (this.bankRetryTimer) clearTimeout(this.bankRetryTimer);
+            this.bankRetryTimer = setTimeout(() => {
+              this.bankRetryTimer = null;
+              if (this.bankBot?.id === bot.id && !bot.manualDisconnect) {
+                this.connectSession(bot);
+              }
+            }, retryDelayMs);
+            this.scheduleBroadcast();
+            return;
+          }
+          bot.status = 'error';
+          bot.lastError =
+            'Akun Bank masih aktif di koneksi WebSocket lain (tab/APK/perangkat lain atau sesi lama belum tertutup). Tutup sesi lain atau tunggu beberapa detik lalu Login Bank lagi.';
+          this.cleanupSocket(bot, true);
+          this.scheduleBroadcast();
+          return;
+        }
+        bot.status = 'error';
+        bot.lastError =
+          'Akun ini masih aktif di koneksi WebSocket lain (tab/APK/perangkat lain). Tutup sesi lain lalu coba lagi.';
+      } else if (errCode === 'developer_login_failed' || bot.status === 'authenticating') {
         bot.status = 'error';
       }
       const errRoom =

@@ -251,6 +251,10 @@ export const FlatView: React.FC<FlatViewProps> = React.memo(({
                 Bank siap ({bankBot.username}) · Saldo {bankBot.wallet?.label ?? '0 CR'}
                 {bankBot.latencyMs !== null ? ` · Ping ${bankBot.latencyMs}ms` : ''}
               </span>
+            ) : bankBot.status === 'connecting' && bankBot.lastError ? (
+              <span className={theme.isDark ? 'text-amber-400' : 'text-amber-600'}>
+                {bankBot.lastError}
+              </span>
             ) : bankBot.lastError ? (
               <span className={theme.isDark ? 'text-rose-400' : 'text-rose-600'}>
                 Bank error: {bankBot.lastError}
