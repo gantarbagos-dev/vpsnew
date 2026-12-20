@@ -1257,6 +1257,10 @@ export async function localApiRequest<T = unknown>(
     engine.logoutBank();
     return { ok: true, snapshot: engine.getSnapshot() } as T;
   }
+  if (pathname === '/api/bank/self-kick' && method === 'POST') {
+    engine.bankSelfKick(typeof rec.room === 'string' ? rec.room : '');
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
+  }
 
   if (pathname === '/api/rooms/join' && method === 'POST') {
     const room = String(rec.room ?? '');

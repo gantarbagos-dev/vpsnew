@@ -196,7 +196,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     loopCount: 50,
     autoLoop: false,
     targetOrder: 'ascending',
-    kickMethod: 'parallel',
+    kickMethod: 'wingchun',
     socketDelayApply: 1,
     targetDelayApply: 1,
     rejectIsolationEnabled: true,

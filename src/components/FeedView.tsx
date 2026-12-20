@@ -7,9 +7,8 @@ import {
   LogIn,
   LogOut,
   Send,
-  Smile,
   Trash2,
-  X,
+  Zap,
 } from 'lucide-react';
 import type { EngineSnapshot, RoomTextEvent } from '../types';
 import type { UiThemeTokens } from '../lib/themes';
@@ -72,45 +71,6 @@ const EMOTICON_REGEX = new RegExp(
   `(^|\\s)(${EMOTICON_TOKENS_SORTED.map(escapeRegex).join('|')})(?=$|\\s|[.,!?])`,
   'g'
 );
-
-interface EmoticonPickerItem {
-  insert: string;
-  display: string;
-  label: string;
-}
-
-const EMOTICON_PICKER_ITEMS: EmoticonPickerItem[] = [
-  { insert: ':)', display: '😊', label: 'Senyum :)' },
-  { insert: ':D', display: '😄', label: 'Tertawa :D' },
-  { insert: ';)', display: '😉', label: 'Kedip ;)' },
-  { insert: ':P', display: '😛', label: 'Melet :P' },
-  { insert: 'XD', display: '😆', label: 'Ngakak XD' },
-  { insert: 'B)', display: '😎', label: 'Keren B)' },
-  { insert: ':*', display: '😘', label: 'Cium :*' },
-  { insert: '<3', display: '❤️', label: 'Hati <3' },
-  { insert: ':(', display: '😞', label: 'Sedih :(' },
-  { insert: ":'(", display: '😢', label: 'Menangis' },
-  { insert: 'T_T', display: '😭', label: 'Nangis T_T' },
-  { insert: ':O', display: '😮', label: 'Kaget :O' },
-  { insert: '-_-', display: '😑', label: 'Datar -_-' },
-  { insert: ':/', display: '😕', label: 'Bingung :/' },
-  { insert: ':v', display: '😏', label: 'Cengir :v' },
-  { insert: '^_^', display: '😁', label: 'Ceria ^_^' },
-  { insert: '(y)', display: '👍', label: 'Jempol (y)' },
-  { insert: '(n)', display: '👎', label: 'Kurang (n)' },
-  { insert: '🔥', display: '🔥', label: 'Api' },
-  { insert: '🙏', display: '🙏', label: 'Terima kasih' },
-  { insert: '🎉', display: '🎉', label: 'Pesta' },
-  { insert: '😂', display: '😂', label: 'Ketawa' },
-  { insert: '🥰', display: '🥰', label: 'Suka' },
-  { insert: '🤝', display: '🤝', label: 'Salam' },
-  { insert: '⚡', display: '⚡', label: 'Cepat' },
-  { insert: '💪', display: '💪', label: 'Semangat' },
-  { insert: '😅', display: '😅', label: 'Canggung' },
-  { insert: '🤔', display: '🤔', label: 'Mikir' },
-  { insert: '👏', display: '👏', label: 'Tepuk tangan' },
-  { insert: '🫡', display: '🫡', label: 'Siap' },
-];
 
 function renderMessageWithEmoticons(text: string): React.ReactNode {
   if (!text) return null;
@@ -243,7 +203,6 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
     }
   });
   const [draftMsg, setDraftMsg] = useState('');
-  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [showScrollUp, setShowScrollUp] = useState(false);
@@ -251,7 +210,6 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const msgInputRef = useRef<HTMLInputElement | null>(null);
-  const pickerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const lastSeenEventIdRef = useRef<string>('');
   const prevSelectedRoomRef = useRef<string>(selectedRoom);
@@ -281,17 +239,6 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
       // ignore storage errors
     }
   }, [selectedRoom]);
-
-  useEffect(() => {
-    if (!showEmojiPicker) return;
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) {
-        setShowEmojiPicker(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
-  }, [showEmojiPicker]);
 
   const viewingRoom =
     selectedRoom !== 'all'
@@ -507,7 +454,6 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
         message: cleanMsg,
       });
       setDraftMsg('');
-      setShowEmojiPicker(false);
       stickToBottomRef.current = true;
       requestAnimationFrame(() => {
         scrollToBottom(true);
@@ -515,6 +461,30 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
       });
     } catch (err) {
       onNotify('error', (err as Error).message || 'Gagal mengirim pesan.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleBankSelfKick() {
+    if (!bankReady || !bankBot) {
+      onNotify('error', 'Login akun Bank di tab FLAT terlebih dahulu.');
+      return;
+    }
+    const cleanRoom = sendTargetRoom.trim();
+    if (!cleanRoom) {
+      onNotify('error', 'Join room terlebih dahulu sebelum Start Kick.');
+      return;
+    }
+    if (busyAction === 'self-kick') return;
+
+    setBusyAction('self-kick');
+    try {
+      await apiRequest('/api/bank/self-kick', 'POST', {
+        room: cleanRoom,
+      });
+    } catch (err) {
+      onNotify('error', (err as Error).message || 'Gagal mengirim kick diri sendiri.');
     } finally {
       setBusyAction(null);
     }
@@ -534,28 +504,6 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
     } finally {
       setBusyAction(null);
     }
-  }
-
-  function handleInsertEmoticon(insertText: string) {
-    const input = msgInputRef.current;
-    if (!input) {
-      setDraftMsg((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${insertText} `);
-      return;
-    }
-    const start = input.selectionStart ?? draftMsg.length;
-    const end = input.selectionEnd ?? draftMsg.length;
-    const before = draftMsg.slice(0, start);
-    const after = draftMsg.slice(end);
-    const needLeadingSpace = before.length > 0 && !/\s$/.test(before);
-    const needTrailingSpace = after.length > 0 && !/^\s/.test(after);
-    const piece = `${needLeadingSpace ? ' ' : ''}${insertText}${needTrailingSpace ? ' ' : ' '}`;
-    const next = `${before}${piece}${after}`;
-    setDraftMsg(next);
-    requestAnimationFrame(() => {
-      const caret = before.length + piece.length;
-      input.focus();
-      input.setSelectionRange(caret, caret);
-    });
   }
 
   const trimmedJoinLower = joinInput.trim().toLowerCase();
@@ -906,57 +854,25 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
           )}
         </div>
 
-        {/* Messenger Composer with Emoticon Picker */}
-        <div
-          ref={pickerRef}
-          className={`relative border-t p-2.5 sm:p-3 ${theme.cardBorder} ${theme.cardBg}`}
-        >
-          {showEmojiPicker && (
-            <div
-              className={`absolute bottom-full left-2.5 right-2.5 sm:right-auto sm:w-80 mb-2 rounded-2xl border p-2.5 shadow-xl z-20 ${theme.cardBg} ${theme.cardBorder}`}
-            >
-              <div className="mb-2 flex items-center justify-between px-1">
-                <span className={`text-[10px] font-bold uppercase tracking-wider ${theme.textMuted}`}>
-                  Emoticon & Emoji
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowEmojiPicker(false)}
-                  aria-label="Tutup emoticon"
-                  className={`rounded-md p-0.5 ${theme.textMuted}`}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="grid grid-cols-6 gap-1 max-h-48 overflow-y-auto">
-                {EMOTICON_PICKER_ITEMS.map((item) => (
-                  <button
-                    key={item.insert}
-                    type="button"
-                    title={item.label}
-                    onClick={() => handleInsertEmoticon(item.insert)}
-                    className={`flex h-10 flex-col items-center justify-center rounded-xl text-lg leading-none transition-colors ${
-                      theme.isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-100'
-                    }`}
-                  >
-                    <span>{item.display}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
+        {/* Messenger Composer with Bank Self-Kick Button */}
+        <div className={`border-t p-2.5 sm:p-3 ${theme.cardBorder} ${theme.cardBg}`}>
           <form onSubmit={(e) => void handleSendMessage(e)} className="flex items-center gap-2">
             <button
               type="button"
-              disabled={!bankReady || !sendTargetRoom}
-              onClick={() => setShowEmojiPicker((prev) => !prev)}
-              aria-label="Pilih emoticon"
-              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors disabled:opacity-40 ${
-                showEmojiPicker ? theme.limeBtn : theme.darkBtn
-              }`}
+              disabled={!bankReady || !sendTargetRoom || busyAction === 'self-kick'}
+              onClick={() => void handleBankSelfKick()}
+              title="Start Kick (Bank kick diri sendiri)"
+              aria-label="Start Kick"
+              className={`inline-flex h-10 shrink-0 items-center justify-center gap-1 rounded-xl px-2.5 sm:px-3 text-[10.5px] font-extrabold uppercase tracking-wider whitespace-nowrap transition-colors disabled:opacity-40 ${theme.coralBtn}`}
             >
-              <Smile className="h-4.5 w-4.5" />
+              {busyAction === 'self-kick' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Zap className="h-3.5 w-3.5" />
+              )}
+              <span>
+                <span className="hidden sm:inline">START </span>KICK
+              </span>
             </button>
 
             <input

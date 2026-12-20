@@ -82,7 +82,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.targetOrder || 'ascending'
   );
   const [kickMethod, setKickMethod] = useState<KickMethod>(
-    duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel'
+    duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun'
   );
   const [socketDelayApply, setSocketDelayApply] = useState<number>(
     Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1)))
@@ -166,7 +166,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     loopCount: duelConfig.loopCount ?? 50,
     autoLoop: duelConfig.autoLoop === true,
     targetOrder: duelConfig.targetOrder || 'ascending',
-    kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel',
+    kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun',
     socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
     targetDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.targetDelayApply || 1))),
     rejectIsolationEnabled: duelConfig.rejectIsolationEnabled !== false,
@@ -609,7 +609,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextMethod: KickMethod = duelConfig.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+    const nextMethod: KickMethod = duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun';
     if (nextMethod !== prevSynced.kickMethod) {
       if (canSyncFieldFromServer('kickMethod')) {
         prevSynced.kickMethod = nextMethod;
@@ -1119,7 +1119,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       });
       onNotify(
         'success',
-        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Pararel'}] (${validTargets.length} target · ${readyBots.length} socket).`
+        `KICK ALL dimulai [${kickMethod === 'rotary' ? 'Rotary' : 'Wingchun'}] (${validTargets.length} target · ${readyBots.length} socket).`
       );
     });
   }
@@ -1205,8 +1205,13 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delete payload.loopTailBurstPosition;
     delete payload.loopTailBurstLoops;
     delete payload.loopTailDelayMs;
-    if (data.kickMethod === 'loop_tail' || data.kickMethod === 'parallel' || data.kickMethod === 'rotary') {
-      const normalizedMethod: KickMethod = data.kickMethod === 'rotary' ? 'rotary' : 'parallel';
+    if (
+      data.kickMethod === 'loop_tail' ||
+      data.kickMethod === 'parallel' ||
+      data.kickMethod === 'wingchun' ||
+      data.kickMethod === 'rotary'
+    ) {
+      const normalizedMethod: KickMethod = data.kickMethod === 'rotary' ? 'rotary' : 'wingchun';
       lastLocalEditAtRef.current.kickMethod = now;
       setKickMethod(normalizedMethod);
       payload.kickMethod = normalizedMethod;
@@ -1747,7 +1752,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
 
               <div className="col-span-2 flex flex-col justify-end">
                 <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
-                  DELAY TARGET (MS)
+                  {kickMethod === 'wingchun' ? 'DELAY WINGCHUN (MS)' : 'DELAY TARGET (MS)'}
                 </label>
                 <input
                   type="text"
@@ -1966,7 +1971,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     <span className={`font-mono text-[10px] ${theme.textMuted}`}>
                       {kickMethod === 'rotary'
                         ? `Rotary · /${socketDelayApply} socket · /${targetDelayApply} target`
-                        : 'Pararel · Semua socket serentak'}
+                        : 'Wingchun · S1→T1, S2→T2 · Loop'}
                     </span>
                   </div>
                   <div
@@ -1977,15 +1982,15 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={kickMethod === 'parallel'}
+                      aria-checked={kickMethod === 'wingchun'}
                       onClick={() => {
-                        if (kickMethod === 'parallel') return;
+                        if (kickMethod === 'wingchun') return;
                         lastLocalEditAtRef.current.kickMethod = Date.now();
-                        setKickMethod('parallel');
-                        void patchConfig({ kickMethod: 'parallel' });
+                        setKickMethod('wingchun');
+                        void patchConfig({ kickMethod: 'wingchun' });
                       }}
                       className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-colors ${
-                        kickMethod === 'parallel'
+                        kickMethod === 'wingchun'
                           ? theme.isDark
                             ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
                             : 'border-emerald-300 bg-emerald-50 text-emerald-800'
@@ -1993,7 +1998,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       }`}
                     >
                       <Zap className="h-3.5 w-3.5 shrink-0" />
-                      <span>Pararel</span>
+                      <span>Wingchun</span>
                     </button>
 
                     <button
@@ -2497,7 +2502,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
           setAnalysOpen(false);
           onNotify(
             'success',
-            `Rekomendasi Analys diterapkan (KickAll ${rec.timerKickAllMs}ms · Sock ${rec.delaySocketMs}ms · Target ${rec.delayTargetMs}ms).`
+            `Rekomendasi Analys diterapkan (KickAll ${rec.timerKickAllMs}ms · Sock ${rec.delaySocketMs}ms · ${(rec.kickMethod ?? kickMethod) === 'wingchun' ? 'Wingchun' : 'Target'} ${rec.delayTargetMs}ms).`
           );
         };
 
@@ -2754,7 +2759,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                                 <span className="font-mono text-[10px] opacity-85">
                                   ({(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'rotary'
                                     ? `Rotary /${rec.socketDelayApply ?? report.usedConfig.socketDelayApply ?? socketDelayApply}S · /${rec.targetDelayApply ?? report.usedConfig.targetDelayApply ?? targetDelayApply}T`
-                                    : 'Pararel · Serentak'})
+                                    : 'Wingchun · 1:1 Loop'})
                                 </span>
                               </span>
                               <div className={`font-mono text-[10px] ${theme.textMuted}`}>
@@ -2850,7 +2855,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                             </div>
                             <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                               <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
-                                DELAY TARGET
+                                {(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'wingchun'
+                                  ? 'DELAY WINGCHUN'
+                                  : 'DELAY TARGET'}
                               </div>
                               <div className="mt-1 flex items-baseline gap-1.5 text-xs">
                                 {targetChanged && (

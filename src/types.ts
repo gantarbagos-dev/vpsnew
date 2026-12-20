@@ -10,7 +10,7 @@ export type BotRole = 'troop' | 'bank';
 
 export type TargetOrder = 'ascending' | 'descending' | 'random';
 
-export type KickMethod = 'parallel' | 'rotary';
+export type KickMethod = 'wingchun' | 'rotary';
 
 export type UiThemeId = 'midnight' | 'obsidian' | 'slate' | 'daylight';
 

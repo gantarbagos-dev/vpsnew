@@ -1559,6 +1559,17 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
   });
 
+  app.post('/api/bank/self-kick', (req, res) => {
+    try {
+      const { room } = (req.body ?? {}) as { room?: string };
+      const reqEngine = getReqEngine(req);
+      reqEngine.bankSelfKick(typeof room === 'string' ? room : '');
+      res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   app.post('/api/rooms/join', (req, res) => {
     try {
       const { room, botId } = req.body as { room?: string; botId?: string };
