@@ -75,9 +75,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
-  const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
+  const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 2000));
   const [loopCount, setLoopCount] = useState(String(duelConfig.loopCount ?? 50));
-  const [autoLoop, setAutoLoop] = useState<boolean>(duelConfig.autoLoop === true);
+  const [autoLoop, setAutoLoop] = useState<boolean>(
+    duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true
+  );
   const [targetOrder, setTargetOrder] = useState<TargetOrder>(
     duelConfig.targetOrder || 'ascending'
   );
@@ -162,9 +164,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     timerKickAllMs: duelConfig.timerKickAllMs ?? 850,
     kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)),
     delaySocketMs: duelConfig.delaySocketMs ?? 10,
-    delayTargetMs: duelConfig.delayTargetMs ?? 10,
+    delayTargetMs: duelConfig.delayTargetMs ?? 2000,
     loopCount: duelConfig.loopCount ?? 50,
-    autoLoop: duelConfig.autoLoop === true,
+    autoLoop: duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true,
     targetOrder: duelConfig.targetOrder || 'ascending',
     kickMethod: duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun',
     socketDelayApply: Math.max(1, Math.min(5, Math.floor(duelConfig.socketDelayApply || 1))),
@@ -567,7 +569,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextDelayTarget = duelConfig.delayTargetMs ?? 10;
+    const nextDelayTarget = duelConfig.delayTargetMs ?? 2000;
     if (nextDelayTarget !== prevSynced.delayTargetMs) {
       if (canSyncFieldFromServer('delayTargetMs')) {
         prevSynced.delayTargetMs = nextDelayTarget;
@@ -589,7 +591,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextAutoLoop = duelConfig.autoLoop === true;
+    const nextAutoLoop = duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true;
     if (nextAutoLoop !== prevSynced.autoLoop) {
       if (canSyncFieldFromServer('autoLoop')) {
         prevSynced.autoLoop = nextAutoLoop;
@@ -1064,9 +1066,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 850, 0),
       kickLimit: parseNumOrDefault(kickLimit, 50, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
-      delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
+      delayTargetMs: parseDecimalOrDefault(delayTargetMs, kickMethod === 'wingchun' ? 2000 : 10, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
-      autoLoop,
+      autoLoop: kickMethod === 'wingchun' ? true : autoLoop,
       targetOrder,
       kickMethod,
       socketDelayApply,
@@ -1190,9 +1192,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       setLoopCount(String(data.loopCount));
     }
     if (typeof data.autoLoop === 'boolean') {
+      const effectiveAuto =
+        (payload.kickMethod ?? kickMethod) === 'wingchun' ? true : data.autoLoop;
       lastLocalEditAtRef.current.autoLoop = now;
-      setAutoLoop(data.autoLoop);
-      payload.autoLoop = data.autoLoop;
+      setAutoLoop(effectiveAuto);
+      payload.autoLoop = effectiveAuto;
     }
     if (
       data.targetOrder === 'ascending' ||
@@ -1758,7 +1762,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   type="text"
                   inputMode="decimal"
                   value={delayTargetMs}
-                  placeholder="10"
+                  placeholder={kickMethod === 'wingchun' ? '2000' : '10'}
                   onFocus={() => {
                     focusedFieldRef.current = 'delayTargetMs';
                   }}
@@ -1782,10 +1786,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     if (focusedFieldRef.current === 'delayTargetMs') {
                       focusedFieldRef.current = null;
                     }
-                    const val = parseDecimalOrDefault(delayTargetMs, 10, 0);
+                    const fallbackDelay = kickMethod === 'wingchun' ? 2000 : 10;
+                    const val = parseDecimalOrDefault(delayTargetMs, fallbackDelay, 0);
                     setDelayTargetMs(String(val));
                     if (
-                      val !== (duelConfig.delayTargetMs ?? 10) ||
+                      val !== (duelConfig.delayTargetMs ?? fallbackDelay) ||
                       'delayTargetMs' in debouncedPatchRef.current ||
                       'delayTargetMs' in queuedPatchRef.current
                     ) {
@@ -1805,39 +1810,53 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={autoLoop}
+                    disabled={kickMethod === 'wingchun'}
+                    aria-checked={kickMethod === 'wingchun' ? true : autoLoop}
                     onClick={() => {
+                      if (kickMethod === 'wingchun') return;
                       const next = !autoLoop;
                       lastLocalEditAtRef.current.autoLoop = Date.now();
                       setAutoLoop(next);
                       void patchConfig({ autoLoop: next });
                     }}
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition-colors ${
-                      autoLoop
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition-colors disabled:cursor-not-allowed ${
+                      autoLoop || kickMethod === 'wingchun'
                         ? theme.isDark
                           ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
                           : 'border-emerald-300 bg-emerald-100 text-emerald-800'
                         : `${theme.cardBorder} ${theme.textMuted} hover:opacity-90`
                     }`}
-                    title={autoLoop ? 'Loop otomatis aktif (klik untuk mode manual)' : 'Aktifkan Loop Otomatis'}
+                    title={
+                      kickMethod === 'wingchun'
+                        ? 'Wingchun wajib menggunakan Auto Loop'
+                        : autoLoop
+                          ? 'Loop otomatis aktif (klik untuk mode manual)'
+                          : 'Aktifkan Loop Otomatis'
+                    }
                   >
                     AUTO
                   </button>
                 </div>
-                {autoLoop ? (
+                {autoLoop || kickMethod === 'wingchun' ? (
                   <button
                     type="button"
+                    disabled={kickMethod === 'wingchun'}
                     onClick={() => {
+                      if (kickMethod === 'wingchun') return;
                       lastLocalEditAtRef.current.autoLoop = Date.now();
                       setAutoLoop(false);
                       void patchConfig({ autoLoop: false });
                     }}
-                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-center text-sm font-mono font-bold tracking-wide transition-colors ${
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-center text-sm font-mono font-bold tracking-wide transition-colors disabled:cursor-not-allowed ${
                       theme.isDark
                         ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
                         : 'border-emerald-300 bg-emerald-50 text-emerald-800'
                     }`}
-                    title="Loop otomatis terus berjalan sampai target habis atau dihentikan"
+                    title={
+                      kickMethod === 'wingchun'
+                        ? 'Wingchun wajib menggunakan Auto Loop'
+                        : 'Loop otomatis terus berjalan sampai target habis atau dihentikan'
+                    }
                   >
                     AUTO
                   </button>
@@ -1968,11 +1987,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     <label className={`text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}>
                       METODE KICK
                     </label>
-                    <span className={`font-mono text-[10px] ${theme.textMuted}`}>
-                      {kickMethod === 'rotary'
-                        ? `Rotary · /${socketDelayApply} socket · /${targetDelayApply} target`
-                        : 'Wingchun · S1→T1, S2→T2 · Loop'}
-                    </span>
+                    {kickMethod === 'rotary' && (
+                      <span className={`font-mono text-[10px] ${theme.textMuted}`}>
+                        {`Rotary · /${socketDelayApply} socket · /${targetDelayApply} target`}
+                      </span>
+                    )}
                   </div>
                   <div
                     role="radiogroup"
@@ -1986,8 +2005,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                       onClick={() => {
                         if (kickMethod === 'wingchun') return;
                         lastLocalEditAtRef.current.kickMethod = Date.now();
+                        lastLocalEditAtRef.current.autoLoop = Date.now();
                         setKickMethod('wingchun');
-                        void patchConfig({ kickMethod: 'wingchun' });
+                        setAutoLoop(true);
+                        void patchConfig({ kickMethod: 'wingchun', autoLoop: true });
                       }}
                       className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-bold tracking-wide transition-colors ${
                         kickMethod === 'wingchun'

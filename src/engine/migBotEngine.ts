@@ -435,9 +435,9 @@ export class MigBotEngine {
     timerKickAllMs: 850,
     kickLimit: KICK_RATE_LIMIT_DEFAULT,
     delaySocketMs: 10,
-    delayTargetMs: 10,
+    delayTargetMs: 2000,
     loopCount: 50,
-    autoLoop: false,
+    autoLoop: true,
     targetOrder: 'ascending',
     kickMethod: 'wingchun',
     socketDelayApply: 1,
@@ -1051,7 +1051,7 @@ export class MigBotEngine {
         delaySocketMs: Math.max(0, this.duelConfig.delaySocketMs || 0),
         delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
         loopCount: Math.max(1, this.duelConfig.loopCount || 1),
-        autoLoop: this.duelConfig.autoLoop === true,
+        autoLoop: this.duelConfig.kickMethod === 'wingchun' || this.duelConfig.autoLoop === true,
         kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun',
         socketDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.socketDelayApply || 1))),
         targetDelayApply: Math.max(1, Math.min(5, Math.floor(this.duelConfig.targetDelayApply || 1))),
@@ -6590,7 +6590,8 @@ export class MigBotEngine {
 
     this.cancelKickRun = false;
     const limit = this.getEffectiveKickLimit();
-    const isAutoLoop = this.duelConfig.autoLoop === true;
+    const isAutoLoop =
+      this.duelConfig.kickMethod === 'wingchun' || this.duelConfig.autoLoop === true;
     const configuredLoopCount = Math.max(1, this.duelConfig.loopCount || 1);
     const totalLoops = isAutoLoop ? AUTO_LOOP_SAFETY_MAX : configuredLoopCount;
     const kickNowMs = Date.now();
@@ -7669,8 +7670,10 @@ export class MigBotEngine {
       }
     }
     if (typeof partial.autoLoop === 'boolean') {
-      if (this.duelConfig.autoLoop !== partial.autoLoop) {
-        this.duelConfig.autoLoop = partial.autoLoop;
+      const nextAutoLoop =
+        this.duelConfig.kickMethod === 'wingchun' ? true : partial.autoLoop;
+      if (this.duelConfig.autoLoop !== nextAutoLoop) {
+        this.duelConfig.autoLoop = nextAutoLoop;
         changed = true;
       }
     }
@@ -7701,6 +7704,10 @@ export class MigBotEngine {
         changed = true;
         kickMethodChanged = true;
       }
+    }
+    if (this.duelConfig.kickMethod === 'wingchun' && !this.duelConfig.autoLoop) {
+      this.duelConfig.autoLoop = true;
+      changed = true;
     }
     if (typeof partial.socketDelayApply === 'number' && Number.isFinite(partial.socketDelayApply)) {
       const nextApply = Math.max(1, Math.min(5, Math.floor(partial.socketDelayApply)));
