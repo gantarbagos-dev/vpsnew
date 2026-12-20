@@ -50,7 +50,7 @@ const MAX_RTT_PREFIRE_SPREAD_MS = 120;
 const WAVE_TARGET_COUNT = 10; // 1 wave = 10 target
 const MAX_LOGS = 20;
 const MAX_JOBS = 30;
-const MAX_ROOM_EVENTS = 12;
+const MAX_ROOM_EVENTS = 250;
 
 interface InternalBotSession {
   id: string;
@@ -2549,7 +2549,23 @@ export class MigBotEngine {
     this.pendingKickMeta.clear();
     this.pendingMsgMeta.clear();
     this.recentTargetsKickedCheck.clear();
-    this.roomEvents = [];
+    const bankRoomsLower = new Set(
+      this.bankBot
+        ? Array.from(this.bankBot.joinedRooms).map((r) => r.trim().toLowerCase())
+        : []
+    );
+    if (bankRoomsLower.size > 0) {
+      this.roomEvents = this.roomEvents.filter((ev) =>
+        bankRoomsLower.has(ev.room.trim().toLowerCase())
+      );
+      const keptIds = new Set(this.roomEvents.map((ev) => ev.id));
+      for (const id of Array.from(this.pendingChatEchoIds)) {
+        if (!keptIds.has(id)) this.pendingChatEchoIds.delete(id);
+      }
+    } else {
+      this.roomEvents = [];
+      this.pendingChatEchoIds.clear();
+    }
     this.resetSuicideState(this.duelConfig.arenaRoom);
     if (clearLogs) {
       this.logs = [];

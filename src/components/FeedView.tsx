@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
+  ArrowUp,
   Loader2,
   LogIn,
   LogOut,
@@ -245,11 +246,15 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [showScrollUp, setShowScrollUp] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const msgInputRef = useRef<HTMLInputElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastSeenEventIdRef = useRef<string>('');
+  const prevSelectedRoomRef = useRef<string>(selectedRoom);
 
   const bankJoinedLower = useMemo(
     () => new Set(bankJoinedRooms.map((r) => r.trim().toLowerCase())),
@@ -334,6 +339,26 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
     return deduped;
   }, [roomEvents, viewingRoomLower]);
 
+  const latestEventId =
+    chronologicalEvents.length > 0
+      ? chronologicalEvents[chronologicalEvents.length - 1].id
+      : '';
+
+  const updateScrollButtons = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const distFromBottom = maxScroll - el.scrollTop;
+    const nearBottom = distFromBottom < 80;
+    const hasOverflow = maxScroll > 60;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollDown(hasOverflow && !nearBottom);
+    setShowScrollUp(hasOverflow && el.scrollTop > 120);
+    if (nearBottom) {
+      setUnreadCount(0);
+    }
+  };
+
   const scrollToBottom = (smooth = false) => {
     const el = listRef.current;
     if (!el) return;
@@ -343,22 +368,63 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
     });
     stickToBottomRef.current = true;
     setShowScrollDown(false);
+    setUnreadCount(0);
+    setShowScrollUp(el.scrollHeight - el.clientHeight > 120);
+  };
+
+  const scrollToTop = (smooth = true) => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: 0,
+      behavior: smooth ? 'smooth' : 'auto',
+    });
+    stickToBottomRef.current = false;
+    setShowScrollUp(false);
+    setShowScrollDown(el.scrollHeight - el.clientHeight > 60);
   };
 
   useEffect(() => {
     if (!isActive) return;
-    if (stickToBottomRef.current) {
-      scrollToBottom(false);
+    const switchedRoom = prevSelectedRoomRef.current !== selectedRoom;
+    prevSelectedRoomRef.current = selectedRoom;
+
+    if (switchedRoom) {
+      lastSeenEventIdRef.current = latestEventId;
+      setUnreadCount(0);
+      requestAnimationFrame(() => scrollToBottom(false));
+      return;
     }
-  }, [chronologicalEvents.length, isActive, selectedRoom]);
+
+    if (!latestEventId) {
+      lastSeenEventIdRef.current = '';
+      setUnreadCount(0);
+      setShowScrollDown(false);
+      setShowScrollUp(false);
+      return;
+    }
+
+    if (latestEventId !== lastSeenEventIdRef.current) {
+      const prevIdx = lastSeenEventIdRef.current
+        ? chronologicalEvents.findIndex((ev) => ev.id === lastSeenEventIdRef.current)
+        : -1;
+      const addedCount =
+        prevIdx >= 0 ? Math.max(1, chronologicalEvents.length - 1 - prevIdx) : 1;
+      lastSeenEventIdRef.current = latestEventId;
+
+      if (stickToBottomRef.current) {
+        requestAnimationFrame(() => scrollToBottom(false));
+      } else {
+        setUnreadCount((prev) => prev + addedCount);
+        requestAnimationFrame(() => updateScrollButtons());
+      }
+    } else {
+      requestAnimationFrame(() => updateScrollButtons());
+    }
+  }, [latestEventId, isActive, selectedRoom, chronologicalEvents]);
 
   const handleListScroll = () => {
-    const el = listRef.current;
-    if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distFromBottom < 80;
-    stickToBottomRef.current = nearBottom;
-    setShowScrollDown(!nearBottom);
+    updateScrollButtons();
   };
 
   async function handleJoinRoom(e?: React.FormEvent) {
@@ -638,7 +704,7 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
           <div
             ref={listRef}
             onScroll={handleListScroll}
-            className={`h-[58vh] min-h-[320px] max-h-[600px] overflow-y-auto px-3 py-3 migsock-list-opt ${theme.inputBg}`}
+            className={`h-[58vh] min-h-[320px] max-h-[600px] overflow-y-auto overscroll-contain touch-pan-y px-3 py-3 ${theme.inputBg}`}
           >
             {chronologicalEvents.length === 0 ? (
               <div className={`flex h-full flex-col items-center justify-center gap-1.5 text-center text-xs ${theme.textMuted}`}>
@@ -801,15 +867,42 @@ export const FeedView: React.FC<FeedViewProps> = React.memo(({
             )}
           </div>
 
-          {showScrollDown && (
-            <button
-              type="button"
-              onClick={() => scrollToBottom(true)}
-              aria-label="Ke pesan terbaru"
-              className={`absolute bottom-3 right-3 flex h-8 w-8 items-center justify-center rounded-full border shadow-md transition-colors ${theme.cardBg} ${theme.cardBorder} ${theme.textPrimary}`}
-            >
-              <ArrowDown className="h-4 w-4" />
-            </button>
+          {(showScrollUp || showScrollDown) && (
+            <div className="pointer-events-none absolute bottom-3 right-3 flex flex-col items-end gap-2">
+              {showScrollUp && (
+                <button
+                  type="button"
+                  onClick={() => scrollToTop(true)}
+                  aria-label="Ke chat paling atas"
+                  title="Scroll ke atas"
+                  className={`pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full border shadow-md transition-colors ${theme.cardBg} ${theme.cardBorder} ${theme.textPrimary}`}
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+              {showScrollDown && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom(true)}
+                  aria-label="Ke pesan terbaru"
+                  title="Scroll ke bawah"
+                  className={`pointer-events-auto relative flex h-8 w-8 items-center justify-center rounded-full border shadow-md transition-colors ${theme.cardBg} ${theme.cardBorder} ${theme.textPrimary}`}
+                >
+                  <ArrowDown className="h-4 w-4" />
+                  {unreadCount > 0 && (
+                    <span
+                      className={`absolute -top-1.5 -right-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9px] font-extrabold leading-none ${
+                        theme.isDark
+                          ? 'bg-[#D6F943] text-[#090D16]'
+                          : 'bg-emerald-600 text-white'
+                      }`}
+                    >
+                      {unreadCount > 99 ? '99+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+              )}
+            </div>
           )}
         </div>
 
