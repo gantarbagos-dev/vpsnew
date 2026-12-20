@@ -51,7 +51,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   snapshotReceivedAtWall,
   onNotify,
 }) => {
-  const { bots, duelConfig, duelRun, duelStats, kickCountdown, participantsByRoom, roomEvents } =
+  const { bots, duelConfig, duelRun, duelStats, kickCountdown, participantsByRoom } =
     snapshot;
 
   const [roomInput, setRoomInput] = useState(
@@ -1559,7 +1559,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
             </div>
           </section>
 
-          {/* Compact Live Room Activity / Telemetry Box */}
+          {/* Compact Socket & Duel Stats Summary Box */}
           <section className={`rounded-2xl border p-3.5 text-xs ${theme.cardBg} ${theme.cardBorder}`}>
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
               <span>
@@ -1612,16 +1612,6 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     )
                     .join(', ')}
                 </span>
-              </div>
-            )}
-            {roomEvents.length > 0 && (
-              <div className={`mt-2.5 max-h-28 space-y-1 overflow-y-auto border-t pt-2 font-mono text-[11px] ${theme.cardBorder} ${theme.textMuted}`}>
-                {roomEvents.slice(0, 6).map((ev) => (
-                  <div key={ev.id} className="truncate">
-                    <span className={`font-semibold ${theme.textPrimary}`}>{ev.username}</span>{' '}
-                    <span className="opacity-75">{ev.eventType}</span> {ev.text}
-                  </div>
-                ))}
               </div>
             )}
           </section>

@@ -553,6 +553,7 @@ export class MigBotEngine {
     string,
     Array<{ botId: string; room: string; message: string; createdAt: number }>
   >();
+  private pendingChatEchoIds = new Set<string>();
   private autoListTimer: ReturnType<typeof setInterval> | null = null;
   private recentTargetsKickedCheck = new Map<string, number>();
   private pendingAutoTargetRooms = new Set<string>();
@@ -3868,14 +3869,52 @@ export class MigBotEngine {
         this.recordServerTimeSample(textServerMs, oneWayNetMs);
       }
 
-      const isDup = this.roomEvents.slice(0, 8).some(
-        (ev) =>
-          ev.room === room &&
-          ev.eventType === eventType &&
-          ev.username === username &&
-          ev.text === text &&
-          Math.abs(Date.now() - new Date(ev.timestamp).getTime()) < 2500
-      );
+      const isChatEvType = (t: string): boolean => {
+        const lt = t.trim().toLowerCase();
+        return (
+          lt === 'room.text' ||
+          lt === 'room.message.received' ||
+          lt === 'room.message' ||
+          lt === 'room.chat'
+        );
+      };
+      const roomNorm = room.toLowerCase();
+      const userNorm = username.trim().toLowerCase();
+      const nowWall = Date.now();
+      const incomingIsChat = isChatEvType(eventType);
+
+      let matchedEcho = false;
+      if (incomingIsChat) {
+        const echoIdx = this.roomEvents.slice(0, 20).findIndex(
+          (ev) =>
+            this.pendingChatEchoIds.has(ev.id) &&
+            isChatEvType(ev.eventType) &&
+            ev.room.trim().toLowerCase() === roomNorm &&
+            ev.username.trim().toLowerCase() === userNorm &&
+            ev.text === text &&
+            Math.abs(nowWall - new Date(ev.timestamp).getTime()) < 10_000
+        );
+        if (echoIdx >= 0) {
+          const ev = this.roomEvents[echoIdx];
+          this.pendingChatEchoIds.delete(ev.id);
+          ev.eventType = eventType;
+          ev.timestamp = eventTime;
+          ev.messageKind = messageKind;
+          ev.receivedBy = bot.username;
+          matchedEcho = true;
+        }
+      }
+
+      const isDup =
+        matchedEcho ||
+        this.roomEvents.slice(0, 12).some(
+          (ev) =>
+            ev.room.trim().toLowerCase() === roomNorm &&
+            (ev.eventType === eventType || (incomingIsChat && isChatEvType(ev.eventType))) &&
+            ev.username.trim().toLowerCase() === userNorm &&
+            ev.text === text &&
+            Math.abs(nowWall - new Date(ev.timestamp).getTime()) < 2500
+        );
       if (!isDup) {
         this.roomEvents.unshift({
           id: crypto.randomUUID(),
@@ -3946,7 +3985,7 @@ export class MigBotEngine {
             lowerText
           );
 
-        if (isVoteStartSignal) {
+        if (isVoteStartSignal && bot.role === 'troop') {
           const textTargetBots = this.extractEnemyVoteTargetSquadBots([data, msg], [text]);
           if (textTargetBots.length > 0) {
             this.handleEnemyKickTargetsInRoom(room, textTargetBots, 'room.text');
@@ -4181,7 +4220,7 @@ export class MigBotEngine {
       ) {
         bot.joinedRooms.add(room);
         bot.kickedFromRooms.delete(room.toLowerCase());
-      } else if (eventType === 'room.joined' && username && isConfiguredRoom) {
+      } else if (eventType === 'room.joined' && username && isConfiguredRoom && bot.role === 'troop') {
         const joinedLower = username.trim().toLowerCase();
         if (this.kickedTargets.delete(joinedLower)) {
           this.scheduleBroadcast();
@@ -4189,6 +4228,7 @@ export class MigBotEngine {
       } else if (
         eventType === 'room.left' &&
         username &&
+        bot.role === 'troop' &&
         (!configuredRoomLower || roomLower === configuredRoomLower) &&
         username.trim().toLowerCase() !== bot.username.toLowerCase()
       ) {
@@ -4218,7 +4258,7 @@ export class MigBotEngine {
         const inArena =
           !this.duelConfig.arenaRoom ||
           roomLower === this.duelConfig.arenaRoom.toLowerCase();
-        if (eventType === 'room.kicked' || (!wasManual && inArena)) {
+        if (bot.role === 'troop' && (eventType === 'room.kicked' || (!wasManual && inArena))) {
           this.recordDuelKickEvent(
             'squad',
             bot.username,
@@ -4499,9 +4539,9 @@ export class MigBotEngine {
   }
 
   public joinRoom(botId: string, room: string): void {
-    const bot = this.bots.get(botId);
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
     if (!bot || bot.status !== 'ready') {
-      throw new Error('Bot belum berstatus session.ready.');
+      throw new Error('Akun belum berstatus session.ready.');
     }
     const cleanRoom = room.trim();
     if (!cleanRoom) throw new Error('Nama room wajib diisi.');
@@ -4531,8 +4571,8 @@ export class MigBotEngine {
   }
 
   public leaveRoom(botId: string, room: string): void {
-    const bot = this.bots.get(botId);
-    if (!bot || bot.status !== 'ready') throw new Error('Bot belum siap.');
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') throw new Error('Akun belum siap.');
     const cleanRoom = room.trim();
     const roomLower = cleanRoom.toLowerCase();
     bot.manualLeaveRooms.add(roomLower);
@@ -6932,8 +6972,8 @@ export class MigBotEngine {
   }
 
   public sendRoomMessage(botId: string, room: string, message: string): void {
-    const bot = this.bots.get(botId);
-    if (!bot || bot.status !== 'ready') throw new Error('Bot belum siap.');
+    const bot = this.bots.get(botId) ?? (this.bankBot?.id === botId ? this.bankBot : undefined);
+    if (!bot || bot.status !== 'ready') throw new Error('Akun belum siap.');
     const cleanRoom = room.trim();
     const cleanMsg = message.trim();
     if (!cleanRoom || !cleanMsg) throw new Error('Room dan pesan wajib diisi.');
@@ -6947,6 +6987,27 @@ export class MigBotEngine {
       room: cleanRoom,
       message: cleanMsg,
     });
+
+    const echoId = crypto.randomUUID();
+    this.pendingChatEchoIds.add(echoId);
+    if (this.pendingChatEchoIds.size > 100) {
+      const oldest = this.pendingChatEchoIds.values().next().value;
+      if (oldest) this.pendingChatEchoIds.delete(oldest);
+    }
+    this.roomEvents.unshift({
+      id: echoId,
+      timestamp: nowIso(),
+      room: cleanRoom,
+      eventType: 'room.message.received',
+      username: bot.username,
+      text: cleanMsg,
+      messageKind: 'chat',
+      receivedBy: bot.username,
+    });
+    if (this.roomEvents.length > MAX_ROOM_EVENTS) {
+      this.roomEvents.length = MAX_ROOM_EVENTS;
+    }
+    this.scheduleBroadcast();
   }
 
   private checkWalletRateLimit(bot: InternalBotSession): void {
@@ -8237,6 +8298,25 @@ export class MigBotEngine {
   public clearLogs(): void {
     this.logs = [];
     this.scheduleBroadcast();
+  }
+
+  public clearRoomEvents(room?: string): void {
+    const cleanRoomLower = typeof room === 'string' ? room.trim().toLowerCase() : '';
+    if (cleanRoomLower) {
+      const removedIds = new Set<string>();
+      this.roomEvents = this.roomEvents.filter((ev) => {
+        const keep = ev.room.trim().toLowerCase() !== cleanRoomLower;
+        if (!keep) removedIds.add(ev.id);
+        return keep;
+      });
+      for (const id of removedIds) {
+        this.pendingChatEchoIds.delete(id);
+      }
+    } else {
+      this.roomEvents = [];
+      this.pendingChatEchoIds.clear();
+    }
+    this.broadcastNow();
   }
 
   public resetStats(): void {

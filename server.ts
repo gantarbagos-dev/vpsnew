@@ -1775,6 +1775,13 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.post('/api/rooms/events/clear', (req, res) => {
+    const { room } = (req.body ?? {}) as { room?: string };
+    const reqEngine = getReqEngine(req);
+    reqEngine.clearRoomEvents(typeof room === 'string' ? room : undefined);
+    res.json({ ok: true, snapshot: reqEngine.getSnapshot() });
+  });
+
   app.post('/api/stats/reset', (req, res) => {
     getReqEngine(req).resetStats();
     res.json({ ok: true });

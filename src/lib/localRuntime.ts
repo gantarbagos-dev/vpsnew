@@ -1371,6 +1371,10 @@ export async function localApiRequest<T = unknown>(
     engine.clearLogs();
     return { ok: true } as T;
   }
+  if (pathname === '/api/rooms/events/clear' && method === 'POST') {
+    engine.clearRoomEvents(typeof rec.room === 'string' ? rec.room : undefined);
+    return { ok: true, snapshot: engine.getSnapshot() } as T;
+  }
   if (pathname === '/api/stats/reset' && method === 'POST') {
     engine.resetStats();
     return { ok: true } as T;
