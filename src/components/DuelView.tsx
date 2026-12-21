@@ -80,6 +80,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
   );
   const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
   const [delayWingchunMs, setDelayWingchunMs] = useState(String(duelConfig.delayWingchunMs ?? 2000));
+  const [wingchunSwitchAfterKicks, setWingchunSwitchAfterKicks] = useState(
+    String(Math.max(0, Math.min(100, Math.floor(duelConfig.wingchunSwitchAfterKicks ?? 0))))
+  );
   const [loopCount, setLoopCount] = useState(String(duelConfig.loopCount ?? 50));
   const [autoLoop, setAutoLoop] = useState<boolean>(
     duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true
@@ -154,6 +157,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketWingchunMs: number;
     delayTargetMs: number;
     delayWingchunMs: number;
+    wingchunSwitchAfterKicks: number;
     loopCount: number;
     autoLoop: boolean;
     targetOrder: TargetOrder;
@@ -173,6 +177,10 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketWingchunMs: duelConfig.delaySocketWingchunMs ?? 10,
     delayTargetMs: duelConfig.delayTargetMs ?? 10,
     delayWingchunMs: duelConfig.delayWingchunMs ?? 2000,
+    wingchunSwitchAfterKicks: Math.max(
+      0,
+      Math.min(100, Math.floor(duelConfig.wingchunSwitchAfterKicks ?? 0))
+    ),
     loopCount: duelConfig.loopCount ?? 50,
     autoLoop: duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true,
     targetOrder: duelConfig.targetOrder || 'ascending',
@@ -501,6 +509,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketWingchunMs,
     delayTargetMs,
     delayWingchunMs,
+    wingchunSwitchAfterKicks,
     loopCount,
     autoLoop,
     targetOrder,
@@ -519,6 +528,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     delaySocketWingchunMs,
     delayTargetMs,
     delayWingchunMs,
+    wingchunSwitchAfterKicks,
     loopCount,
     autoLoop,
     targetOrder,
@@ -611,6 +621,20 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         setDelayWingchunMs((prev) => (prev === nextVal ? prev : nextVal));
       } else if (localForm.delayWingchunMs === String(nextDelayWingchun)) {
         prevSynced.delayWingchunMs = nextDelayWingchun;
+      }
+    }
+
+    const nextSwitchAfter = Math.max(
+      0,
+      Math.min(100, Math.floor(duelConfig.wingchunSwitchAfterKicks ?? 0))
+    );
+    if (nextSwitchAfter !== prevSynced.wingchunSwitchAfterKicks) {
+      if (canSyncFieldFromServer('wingchunSwitchAfterKicks')) {
+        prevSynced.wingchunSwitchAfterKicks = nextSwitchAfter;
+        const nextVal = String(nextSwitchAfter);
+        setWingchunSwitchAfterKicks((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.wingchunSwitchAfterKicks === String(nextSwitchAfter)) {
+        prevSynced.wingchunSwitchAfterKicks = nextSwitchAfter;
       }
     }
 
@@ -740,6 +764,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.delaySocketWingchunMs,
     duelConfig.delayTargetMs,
     duelConfig.delayWingchunMs,
+    duelConfig.wingchunSwitchAfterKicks,
     duelConfig.loopCount,
     duelConfig.autoLoop,
     duelConfig.targetOrder,
@@ -1105,6 +1130,7 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       delaySocketWingchunMs: parseDecimalOrDefault(delaySocketWingchunMs, 10, 0),
       delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
       delayWingchunMs: parseDecimalOrDefault(delayWingchunMs, 2000, 0),
+      wingchunSwitchAfterKicks: parseNumOrDefault(wingchunSwitchAfterKicks, 0, 0, 100),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
       autoLoop: kickMethod === 'wingchun' ? true : autoLoop,
       targetOrder,
@@ -1232,6 +1258,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     if (typeof data.delayWingchunMs === 'number') {
       lastLocalEditAtRef.current.delayWingchunMs = now;
       setDelayWingchunMs(String(data.delayWingchunMs));
+    }
+    if (typeof data.wingchunSwitchAfterKicks === 'number') {
+      const val = Math.max(0, Math.min(100, Math.floor(data.wingchunSwitchAfterKicks)));
+      lastLocalEditAtRef.current.wingchunSwitchAfterKicks = now;
+      setWingchunSwitchAfterKicks(String(val));
     }
     if (typeof data.loopCount === 'number') {
       lastLocalEditAtRef.current.loopCount = now;
@@ -2184,6 +2215,100 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                     </button>
                   </div>
                 </div>
+
+                {kickMethod === 'wingchun' && (() => {
+                  const switchVal = parseNumOrDefault(wingchunSwitchAfterKicks, 0, 0, 100);
+                  const applySwitchCount = (nextCount: number) => {
+                    const clamped = Math.max(0, Math.min(100, Math.floor(nextCount)));
+                    lastLocalEditAtRef.current.wingchunSwitchAfterKicks = Date.now();
+                    setWingchunSwitchAfterKicks(String(clamped));
+                    void patchConfig({ wingchunSwitchAfterKicks: clamped });
+                  };
+                  return (
+                    <div
+                      className={`rounded-xl border p-2.5 sm:p-3 ${
+                        theme.isDark
+                          ? 'border-emerald-500/30 bg-[#080E1A]/80'
+                          : 'border-emerald-200 bg-emerald-50/50'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <label
+                            className={`inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase ${theme.textMuted}`}
+                          >
+                            <RotateCcw className="h-3 w-3 text-emerald-400" />
+                            <span>SWITCH KE ROTARY</span>
+                          </label>
+                          <p className={`mt-0.5 text-[10px] leading-snug ${theme.textMuted}`}>
+                            {switchVal > 0
+                              ? `Setelah ${switchVal} target terkick · lanjut Rotary (${delaySocketMs || '0'}/${delayTargetMs || '0'}ms)`
+                              : '0 = Full Wingchun sampai selesai'}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => applySwitchCount(switchVal - 1)}
+                            disabled={switchVal <= 0}
+                            aria-label="Kurangi target switch ke Rotary"
+                            className={`flex h-8 w-8 items-center justify-center rounded-lg border text-sm font-bold transition-colors disabled:opacity-40 ${theme.cardBg} ${theme.cardBorder}`}
+                          >
+                            -
+                          </button>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label="Switch ke Rotary setelah target terkick"
+                            value={wingchunSwitchAfterKicks}
+                            placeholder="0"
+                            onFocus={() => {
+                              focusedFieldRef.current = 'wingchunSwitchAfterKicks';
+                            }}
+                            onChange={(e) => {
+                              lastLocalEditAtRef.current.wingchunSwitchAfterKicks = Date.now();
+                              const cleaned = e.target.value.replace(/[^0-9]/g, '');
+                              setWingchunSwitchAfterKicks(cleaned);
+                              if (cleaned !== '') {
+                                const parsed = Number.parseInt(cleaned, 10);
+                                if (Number.isFinite(parsed) && parsed >= 0) {
+                                  schedulePatch({
+                                    wingchunSwitchAfterKicks: Math.min(100, parsed),
+                                  });
+                                }
+                              }
+                            }}
+                            onBlur={() => {
+                              if (focusedFieldRef.current === 'wingchunSwitchAfterKicks') {
+                                focusedFieldRef.current = null;
+                              }
+                              const val = parseNumOrDefault(wingchunSwitchAfterKicks, 0, 0, 100);
+                              setWingchunSwitchAfterKicks(String(val));
+                              if (
+                                val !== (duelConfig.wingchunSwitchAfterKicks ?? 0) ||
+                                'wingchunSwitchAfterKicks' in debouncedPatchRef.current ||
+                                'wingchunSwitchAfterKicks' in queuedPatchRef.current
+                              ) {
+                                lastLocalEditAtRef.current.wingchunSwitchAfterKicks = Date.now();
+                                void patchConfig({ wingchunSwitchAfterKicks: val });
+                              }
+                            }}
+                            className={`w-14 rounded-lg border px-2 py-1.5 text-center text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => applySwitchCount(switchVal + 1)}
+                            disabled={switchVal >= 100}
+                            aria-label="Tambah target switch ke Rotary"
+                            className={`flex h-8 w-8 items-center justify-center rounded-lg border text-sm font-bold transition-colors disabled:opacity-40 ${theme.cardBg} ${theme.cardBorder}`}
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {kickMethod === 'rotary' && (
                   <div

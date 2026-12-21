@@ -438,6 +438,7 @@ export class MigBotEngine {
     delaySocketWingchunMs: 10,
     delayTargetMs: 10,
     delayWingchunMs: 2000,
+    wingchunSwitchAfterKicks: 0,
     loopCount: 50,
     autoLoop: true,
     targetOrder: 'ascending',
@@ -476,6 +477,7 @@ export class MigBotEngine {
     startedAt: null,
   };
   private cancelKickRun = false;
+  private activeRunSwitchedToRotary = false;
 
   private duelStats: DuelStats = {
     totalVotesSent: 0,
@@ -6350,7 +6352,7 @@ export class MigBotEngine {
     targetUsername: string,
     sourceType: string
   ): void {
-    if (this.duelConfig.kickMethod !== 'wingchun') return;
+    if (this.duelConfig.kickMethod !== 'wingchun' || this.activeRunSwitchedToRotary) return;
     const cleanRoom = room.trim();
     const cleanTarget = targetUsername.trim();
     if (!cleanRoom || !cleanTarget) return;
@@ -6375,7 +6377,7 @@ export class MigBotEngine {
     const delayWingchunMs = Math.max(0, Number(this.duelConfig.delayWingchunMs ?? 2000) || 0);
 
     const fireAllSockets = () => {
-      if (this.duelConfig.kickMethod !== 'wingchun') return;
+      if (this.duelConfig.kickMethod !== 'wingchun' || this.activeRunSwitchedToRotary) return;
       if (!this.isKickableTarget(cleanTarget)) return;
 
       const openBots = Array.from(this.bots.values())
@@ -6436,6 +6438,7 @@ export class MigBotEngine {
   public stopKickAll(broadcast = true): void {
     this.kickRunToken += 1;
     this.cancelKickRun = true;
+    this.activeRunSwitchedToRotary = false;
     this.duelRun.running = false;
     this.clearWingchunTimers();
     for (const cleanup of Array.from(this.activeKickSleepCleanups)) {
@@ -6641,6 +6644,7 @@ export class MigBotEngine {
     this.recentTargetsKickedCheck.clear();
 
     this.cancelKickRun = false;
+    this.activeRunSwitchedToRotary = false;
     const limit = this.getEffectiveKickLimit();
     const isAutoLoop =
       this.duelConfig.kickMethod === 'wingchun' || this.duelConfig.autoLoop === true;
@@ -6867,6 +6871,12 @@ export class MigBotEngine {
       const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
       const wingchunSockDelay = Math.max(0, cfg.delaySocketWingchunMs ?? 10);
       const targetDelay = Math.max(0, cfg.delayTargetMs || 0);
+      const switchAfterKicks = Math.max(
+        0,
+        Math.min(100, Math.floor(cfg.wingchunSwitchAfterKicks ?? 0))
+      );
+      let switchedToRotary = false;
+      let rotaryStartLoop = 1;
       const isAutoLoop = cfg.autoLoop === true || totalLoops >= AUTO_LOOP_SAFETY_MAX;
       const loopStartPerfMs = getPerfNow();
       let lastAutoParticipantsSyncPerfMs = loopStartPerfMs;
@@ -6891,10 +6901,50 @@ export class MigBotEngine {
 
       if (kickMethod === 'wingchun') {
         // Metode Wingchun: Socket 1 -> Target 1, delay socket, Socket 2 -> Target 2, ... berulang sesuai Loop
+        // Jika wingchunSwitchAfterKicks > 0, otomatis pindah ke Rotary setelah N target terkick
+        const shouldSwitchToRotary = (): boolean => {
+          if (switchAfterKicks <= 0) return false;
+          let kickedCount = 0;
+          for (const t of validTargets) {
+            if (!this.isKickableTarget(t)) kickedCount += 1;
+          }
+          return kickedCount >= switchAfterKicks;
+        };
+        const triggerRotarySwitch = (currentLoop: number): boolean => {
+          if (!shouldSwitchToRotary()) return false;
+          if (validTargets.every((t) => !this.isKickableTarget(t))) {
+            return false;
+          }
+          switchedToRotary = true;
+          this.activeRunSwitchedToRotary = true;
+          this.clearWingchunTimers();
+          anchorPerfMs = getPerfNow();
+          rotaryStartLoop = Math.max(1, currentLoop);
+          totalLoops = Math.max(rotaryStartLoop, totalLoops);
+          const kickedNow = validTargets.filter((t) => !this.isKickableTarget(t)).length;
+          this.addLog(
+            'system',
+            { id: 'engine', username: 'ENGINE' },
+            'wingchun.switch_rotary',
+            {
+              room,
+              kickedCount: kickedNow,
+              switchAfterKicks,
+              rotaryDelaySocketMs: sockDelay,
+              rotaryDelayTargetMs: targetDelay,
+            }
+          );
+          this.scheduleBroadcast();
+          return true;
+        };
+
         let nextFirePerfMs = anchorPerfMs - (preFireLeadByBotId.get(readyBots[0]?.id ?? '') ?? 0);
 
         for (let loop = 1; loop <= totalLoops; loop++) {
           if (this.cancelKickRun || runToken !== this.kickRunToken) {
+            break;
+          }
+          if (triggerRotarySwitch(loop)) {
             break;
           }
           maybeSyncAutoLoopParticipants(loop);
@@ -6921,6 +6971,9 @@ export class MigBotEngine {
             if (this.cancelKickRun || runToken !== this.kickRunToken) {
               break;
             }
+            if (triggerRotarySwitch(loop)) {
+              break;
+            }
             const bot = readyBots[sIdx];
             if (
               bot.status !== 'ready' ||
@@ -6940,9 +6993,13 @@ export class MigBotEngine {
             const minWaitMs = loop === 1 && sIdx === 0 ? 0.35 : 0.2;
             if (waitBeforeSendMs > minWaitMs) {
               await this.cancellableSleep(waitBeforeSendMs, runToken);
+              if (this.cancelKickRun || runToken !== this.kickRunToken) {
+                break;
+              }
+              if (triggerRotarySwitch(loop)) {
+                break;
+              }
               if (
-                this.cancelKickRun ||
-                runToken !== this.kickRunToken ||
                 bot.status !== 'ready' ||
                 bot.kickedFromRooms.has(roomLower) ||
                 this.isBotKickIsolated(bot) ||
@@ -6954,9 +7011,13 @@ export class MigBotEngine {
 
             if (this.getSocketRateLimitWaitMs(bot) > 0) {
               await this.waitForSocketKickRateLimit(bot, runToken);
+              if (this.cancelKickRun || runToken !== this.kickRunToken) {
+                break;
+              }
+              if (triggerRotarySwitch(loop)) {
+                break;
+              }
               if (
-                this.cancelKickRun ||
-                runToken !== this.kickRunToken ||
                 bot.status !== 'ready' ||
                 bot.kickedFromRooms.has(roomLower) ||
                 this.isBotKickIsolated(bot) ||
@@ -6994,6 +7055,10 @@ export class MigBotEngine {
             }
           }
 
+          if (switchedToRotary) {
+            break;
+          }
+
           if (!sentAnyInLoop) {
             if (validTargets.every((t) => !this.isKickableTarget(t))) {
               break;
@@ -7019,7 +7084,13 @@ export class MigBotEngine {
             }
           }
         }
-      } else {
+      }
+
+      if (
+        (kickMethod === 'rotary' || switchedToRotary) &&
+        !this.cancelKickRun &&
+        runToken === this.kickRunToken
+      ) {
         // Pilih socket tercepat, sehat (tidak terisolasi), & paling stabil untuk tembakan pertama
         const nonIsolatedReady = readyBots.filter((b) => !this.isBotKickIsolated(b));
         let fastestBotIdx = 0;
@@ -7034,13 +7105,15 @@ export class MigBotEngine {
           fastestBotIdx = this.pickRotaryStarterBotIndex(readyBots, preFireLeadByBotId);
         }
 
-        const initialLeadMs = preFireLeadByBotId.get(readyBots[fastestBotIdx]?.id ?? '') ?? 0;
-        const firstFireAtPerfMs = anchorPerfMs - initialLeadMs;
-        const initialWaitMs = firstFireAtPerfMs - getPerfNow();
-        if (initialWaitMs > 1.5) {
-          await this.cancellableSleep(initialWaitMs, runToken);
-          if (this.cancelKickRun || runToken !== this.kickRunToken) {
-            return;
+        if (!switchedToRotary) {
+          const initialLeadMs = preFireLeadByBotId.get(readyBots[fastestBotIdx]?.id ?? '') ?? 0;
+          const firstFireAtPerfMs = anchorPerfMs - initialLeadMs;
+          const initialWaitMs = firstFireAtPerfMs - getPerfNow();
+          if (initialWaitMs > 1.5) {
+            await this.cancellableSleep(initialWaitMs, runToken);
+            if (this.cancelKickRun || runToken !== this.kickRunToken) {
+              return;
+            }
           }
         }
 
@@ -7049,7 +7122,7 @@ export class MigBotEngine {
         let rotaryStartIdx = fastestBotIdx;
         let scheduledServerOffsetMs = 0;
 
-        for (let loop = 1; loop <= totalLoops; loop++) {
+        for (let loop = rotaryStartLoop; loop <= totalLoops; loop++) {
           if (this.cancelKickRun || runToken !== this.kickRunToken) break;
           maybeSyncAutoLoopParticipants(loop);
 
@@ -7308,6 +7381,7 @@ export class MigBotEngine {
       return;
     }
 
+    this.activeRunSwitchedToRotary = false;
     this.duelRun.running = false;
     this.activeKickTargetsLower.clear();
     this.finalizeActiveDuelSession();
@@ -7734,6 +7808,16 @@ export class MigBotEngine {
       const nextDelay = Math.max(0, Math.min(10_000, Math.round(partial.delayWingchunMs * 1000) / 1000));
       if (this.duelConfig.delayWingchunMs !== nextDelay) {
         this.duelConfig.delayWingchunMs = nextDelay;
+        changed = true;
+      }
+    }
+    if (
+      typeof partial.wingchunSwitchAfterKicks === 'number' &&
+      Number.isFinite(partial.wingchunSwitchAfterKicks)
+    ) {
+      const nextCount = Math.max(0, Math.min(100, Math.floor(partial.wingchunSwitchAfterKicks)));
+      if (this.duelConfig.wingchunSwitchAfterKicks !== nextCount) {
+        this.duelConfig.wingchunSwitchAfterKicks = nextCount;
         changed = true;
       }
     }

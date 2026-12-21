@@ -195,6 +195,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
     delaySocketWingchunMs: 10,
     delayTargetMs: 10,
     delayWingchunMs: 2000,
+    wingchunSwitchAfterKicks: 0,
     loopCount: 50,
     autoLoop: true,
     targetOrder: 'ascending',

@@ -98,6 +98,7 @@ export interface DuelKickSettings {
   delaySocketWingchunMs?: number;
   delayTargetMs: number;
   delayWingchunMs?: number;
+  wingchunSwitchAfterKicks?: number;
   loopCount: number;
   autoLoop?: boolean;
   targetOrder: TargetOrder;
