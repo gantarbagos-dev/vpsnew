@@ -478,6 +478,7 @@ export class MigBotEngine {
   };
   private cancelKickRun = false;
   private activeRunSwitchedToRotary = false;
+  private wingchunSwitchCheckHook: (() => void) | null = null;
 
   private duelStats: DuelStats = {
     totalVotesSent: 0,
@@ -5110,6 +5111,9 @@ export class MigBotEngine {
       kickedAtMs,
       kickedPerfMs
     );
+    if (this.duelRun.running && !this.activeRunSwitchedToRotary && this.wingchunSwitchCheckHook) {
+      this.wingchunSwitchCheckHook();
+    }
     this.addLog('system', bot, 'duel.target_marked_kicked', {
       room,
       target_username: matchedTarget,
@@ -6246,6 +6250,14 @@ export class MigBotEngine {
       clearTimeout(timer);
     }
     this.wingchunStateTimers.clear();
+    this.wingchunTriggeredKeys.clear();
+  }
+
+  private wakeActiveKickSleeps(): void {
+    for (const cleanup of Array.from(this.activeKickSleepCleanups)) {
+      cleanup();
+    }
+    this.activeKickSleepCleanups.clear();
   }
 
   private extractListTargetFromKickState(
@@ -6361,23 +6373,27 @@ export class MigBotEngine {
     if (configuredRoomLower && roomLower !== configuredRoomLower) return;
     if (!this.isKickableTarget(cleanTarget)) return;
 
+    const delayWingchunMs = Math.max(0, Number(this.duelConfig.delayWingchunMs ?? 2000) || 0);
+    const dedupeWindowMs = Math.max(2500, delayWingchunMs + 500);
+    const pruneAfterMs = Math.max(10_000, delayWingchunMs + 5_000);
+
     const nowWall = Date.now();
     for (const [k, ts] of this.wingchunTriggeredKeys.entries()) {
-      if (nowWall - ts > 10_000) {
+      if (nowWall - ts > pruneAfterMs) {
         this.wingchunTriggeredKeys.delete(k);
       }
     }
     const dedupeKey = `${roomLower}:${cleanTarget.toLowerCase()}`;
     const lastFired = this.wingchunTriggeredKeys.get(dedupeKey);
-    if (lastFired !== undefined && nowWall - lastFired < 2500) {
+    if (lastFired !== undefined && nowWall - lastFired < dedupeWindowMs) {
       return;
     }
     this.wingchunTriggeredKeys.set(dedupeKey, nowWall);
 
-    const delayWingchunMs = Math.max(0, Number(this.duelConfig.delayWingchunMs ?? 2000) || 0);
-
     const fireAllSockets = () => {
       if (this.duelConfig.kickMethod !== 'wingchun' || this.activeRunSwitchedToRotary) return;
+      const activeRoomLower = this.duelConfig.arenaRoom.trim().toLowerCase();
+      if (activeRoomLower && activeRoomLower !== roomLower) return;
       if (!this.isKickableTarget(cleanTarget)) return;
 
       const openBots = Array.from(this.bots.values())
@@ -6439,12 +6455,10 @@ export class MigBotEngine {
     this.kickRunToken += 1;
     this.cancelKickRun = true;
     this.activeRunSwitchedToRotary = false;
+    this.wingchunSwitchCheckHook = null;
     this.duelRun.running = false;
     this.clearWingchunTimers();
-    for (const cleanup of Array.from(this.activeKickSleepCleanups)) {
-      cleanup();
-    }
-    this.activeKickSleepCleanups.clear();
+    this.wakeActiveKickSleeps();
     this.clearAllJobPollTimers();
     this.pendingKickMeta.clear();
     this.finalizeActiveDuelSession();
@@ -6917,6 +6931,7 @@ export class MigBotEngine {
           }
           switchedToRotary = true;
           this.activeRunSwitchedToRotary = true;
+          this.wingchunSwitchCheckHook = null;
           this.clearWingchunTimers();
           anchorPerfMs = getPerfNow();
           rotaryStartLoop = Math.max(1, currentLoop);
@@ -6937,6 +6952,17 @@ export class MigBotEngine {
           this.scheduleBroadcast();
           return true;
         };
+
+        if (switchAfterKicks > 0) {
+          this.wingchunSwitchCheckHook = () => {
+            if (this.cancelKickRun || runToken !== this.kickRunToken || switchedToRotary) {
+              return;
+            }
+            if (shouldSwitchToRotary()) {
+              this.wakeActiveKickSleeps();
+            }
+          };
+        }
 
         let nextFirePerfMs = anchorPerfMs - (preFireLeadByBotId.get(readyBots[0]?.id ?? '') ?? 0);
 
@@ -7078,12 +7104,19 @@ export class MigBotEngine {
             );
             if (Number.isFinite(minIsoWaitMs) && minIsoWaitMs > 0) {
               await this.cancellableSleep(Math.min(80, minIsoWaitMs), runToken);
+              if (this.cancelKickRun || runToken !== this.kickRunToken) {
+                break;
+              }
+              if (triggerRotarySwitch(loop)) {
+                break;
+              }
               nextFirePerfMs = Math.max(nextFirePerfMs, getPerfNow());
             } else {
               break;
             }
           }
         }
+        this.wingchunSwitchCheckHook = null;
       }
 
       if (
@@ -7737,6 +7770,7 @@ export class MigBotEngine {
         if (roomSwitched) {
           this.kickedTargets.clear();
           this.activeKickTargetsLower.clear();
+          this.clearWingchunTimers();
         }
         this.resetSuicideState(nextRoom);
         changed = true;
