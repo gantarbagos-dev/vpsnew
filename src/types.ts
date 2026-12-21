@@ -95,7 +95,9 @@ export interface DuelKickSettings {
   timerKickAllMs: number;
   kickLimit: number;
   delaySocketMs: number;
+  delaySocketWingchunMs?: number;
   delayTargetMs: number;
+  delayWingchunMs?: number;
   loopCount: number;
   autoLoop?: boolean;
   targetOrder: TargetOrder;
@@ -187,7 +189,9 @@ export interface DuelKickTimelineEvent {
 
 export interface DuelAnalysisRecommendation {
   delaySocketMs: number;
+  delaySocketWingchunMs?: number;
   delayTargetMs: number;
+  delayWingchunMs?: number;
   timerKickAllMs: number;
   outcome: 'win' | 'loss' | 'draw' | 'idle';
   headline: string;
@@ -243,7 +247,9 @@ export interface DuelAnalysisReport {
     timerKickAllMs: number;
     kickLimit: number;
     delaySocketMs: number;
+    delaySocketWingchunMs?: number;
     delayTargetMs: number;
+    delayWingchunMs?: number;
     loopCount: number;
     autoLoop?: boolean;
     kickMethod?: KickMethod;

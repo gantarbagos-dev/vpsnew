@@ -75,7 +75,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     String(Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)))
   );
   const [delaySocketMs, setDelaySocketMs] = useState(String(duelConfig.delaySocketMs ?? 10));
-  const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 2000));
+  const [delaySocketWingchunMs, setDelaySocketWingchunMs] = useState(
+    String(duelConfig.delaySocketWingchunMs ?? 10)
+  );
+  const [delayTargetMs, setDelayTargetMs] = useState(String(duelConfig.delayTargetMs ?? 10));
+  const [delayWingchunMs, setDelayWingchunMs] = useState(String(duelConfig.delayWingchunMs ?? 2000));
   const [loopCount, setLoopCount] = useState(String(duelConfig.loopCount ?? 50));
   const [autoLoop, setAutoLoop] = useState<boolean>(
     duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true
@@ -147,7 +151,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     timerKickAllMs: number;
     kickLimit: number;
     delaySocketMs: number;
+    delaySocketWingchunMs: number;
     delayTargetMs: number;
+    delayWingchunMs: number;
     loopCount: number;
     autoLoop: boolean;
     targetOrder: TargetOrder;
@@ -164,7 +170,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     timerKickAllMs: duelConfig.timerKickAllMs ?? 850,
     kickLimit: Math.min(200, Math.max(1, duelConfig.kickLimit ?? 50)),
     delaySocketMs: duelConfig.delaySocketMs ?? 10,
-    delayTargetMs: duelConfig.delayTargetMs ?? 2000,
+    delaySocketWingchunMs: duelConfig.delaySocketWingchunMs ?? 10,
+    delayTargetMs: duelConfig.delayTargetMs ?? 10,
+    delayWingchunMs: duelConfig.delayWingchunMs ?? 2000,
     loopCount: duelConfig.loopCount ?? 50,
     autoLoop: duelConfig.kickMethod !== 'rotary' || duelConfig.autoLoop === true,
     targetOrder: duelConfig.targetOrder || 'ascending',
@@ -490,7 +498,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     timerKickAllMs,
     kickLimit,
     delaySocketMs,
+    delaySocketWingchunMs,
     delayTargetMs,
+    delayWingchunMs,
     loopCount,
     autoLoop,
     targetOrder,
@@ -506,7 +516,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     timerKickAllMs,
     kickLimit,
     delaySocketMs,
+    delaySocketWingchunMs,
     delayTargetMs,
+    delayWingchunMs,
     loopCount,
     autoLoop,
     targetOrder,
@@ -569,7 +581,18 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       }
     }
 
-    const nextDelayTarget = duelConfig.delayTargetMs ?? 2000;
+    const nextDelaySocketWingchun = duelConfig.delaySocketWingchunMs ?? 10;
+    if (nextDelaySocketWingchun !== prevSynced.delaySocketWingchunMs) {
+      if (canSyncFieldFromServer('delaySocketWingchunMs')) {
+        prevSynced.delaySocketWingchunMs = nextDelaySocketWingchun;
+        const nextVal = String(nextDelaySocketWingchun);
+        setDelaySocketWingchunMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.delaySocketWingchunMs === String(nextDelaySocketWingchun)) {
+        prevSynced.delaySocketWingchunMs = nextDelaySocketWingchun;
+      }
+    }
+
+    const nextDelayTarget = duelConfig.delayTargetMs ?? 10;
     if (nextDelayTarget !== prevSynced.delayTargetMs) {
       if (canSyncFieldFromServer('delayTargetMs')) {
         prevSynced.delayTargetMs = nextDelayTarget;
@@ -577,6 +600,17 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         setDelayTargetMs((prev) => (prev === nextVal ? prev : nextVal));
       } else if (localForm.delayTargetMs === String(nextDelayTarget)) {
         prevSynced.delayTargetMs = nextDelayTarget;
+      }
+    }
+
+    const nextDelayWingchun = duelConfig.delayWingchunMs ?? 2000;
+    if (nextDelayWingchun !== prevSynced.delayWingchunMs) {
+      if (canSyncFieldFromServer('delayWingchunMs')) {
+        prevSynced.delayWingchunMs = nextDelayWingchun;
+        const nextVal = String(nextDelayWingchun);
+        setDelayWingchunMs((prev) => (prev === nextVal ? prev : nextVal));
+      } else if (localForm.delayWingchunMs === String(nextDelayWingchun)) {
+        prevSynced.delayWingchunMs = nextDelayWingchun;
       }
     }
 
@@ -703,7 +737,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
     duelConfig.timerKickAllMs,
     duelConfig.kickLimit,
     duelConfig.delaySocketMs,
+    duelConfig.delaySocketWingchunMs,
     duelConfig.delayTargetMs,
+    duelConfig.delayWingchunMs,
     duelConfig.loopCount,
     duelConfig.autoLoop,
     duelConfig.targetOrder,
@@ -1066,7 +1102,9 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       timerKickAllMs: parseNumOrDefault(timerKickAllMs, 850, 0),
       kickLimit: parseNumOrDefault(kickLimit, 50, 1, 200),
       delaySocketMs: parseDecimalOrDefault(delaySocketMs, 10, 0),
-      delayTargetMs: parseDecimalOrDefault(delayTargetMs, kickMethod === 'wingchun' ? 2000 : 10, 0),
+      delaySocketWingchunMs: parseDecimalOrDefault(delaySocketWingchunMs, 10, 0),
+      delayTargetMs: parseDecimalOrDefault(delayTargetMs, 10, 0),
+      delayWingchunMs: parseDecimalOrDefault(delayWingchunMs, 2000, 0),
       loopCount: parseNumOrDefault(loopCount, 50, 1),
       autoLoop: kickMethod === 'wingchun' ? true : autoLoop,
       targetOrder,
@@ -1183,9 +1221,17 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
       lastLocalEditAtRef.current.delaySocketMs = now;
       setDelaySocketMs(String(data.delaySocketMs));
     }
+    if (typeof data.delaySocketWingchunMs === 'number') {
+      lastLocalEditAtRef.current.delaySocketWingchunMs = now;
+      setDelaySocketWingchunMs(String(data.delaySocketWingchunMs));
+    }
     if (typeof data.delayTargetMs === 'number') {
       lastLocalEditAtRef.current.delayTargetMs = now;
       setDelayTargetMs(String(data.delayTargetMs));
+    }
+    if (typeof data.delayWingchunMs === 'number') {
+      lastLocalEditAtRef.current.delayWingchunMs = now;
+      setDelayWingchunMs(String(data.delayWingchunMs));
     }
     if (typeof data.loopCount === 'number') {
       lastLocalEditAtRef.current.loopCount = now;
@@ -1711,95 +1757,188 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                 <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
                   DELAY SOCKET (MS)
                 </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={delaySocketMs}
-                  placeholder="10"
-                  onFocus={() => {
-                    focusedFieldRef.current = 'delaySocketMs';
-                  }}
-                  onChange={(e) => {
-                    lastLocalEditAtRef.current.delaySocketMs = Date.now();
-                    const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
-                    const firstDot = raw.indexOf('.');
-                    const cleaned =
-                      firstDot >= 0
-                        ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
-                        : raw;
-                    setDelaySocketMs(cleaned);
-                    if (cleaned !== '' && !cleaned.endsWith('.')) {
-                      const parsed = Number.parseFloat(cleaned);
-                      if (Number.isFinite(parsed) && parsed >= 0) {
-                        schedulePatch({ delaySocketMs: Math.round(parsed * 1000) / 1000 });
+                {kickMethod === 'wingchun' ? (
+                  <input
+                    key="delay-socket-wingchun-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={delaySocketWingchunMs}
+                    placeholder="10"
+                    onFocus={() => {
+                      focusedFieldRef.current = 'delaySocketWingchunMs';
+                    }}
+                    onChange={(e) => {
+                      lastLocalEditAtRef.current.delaySocketWingchunMs = Date.now();
+                      const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                      const firstDot = raw.indexOf('.');
+                      const cleaned =
+                        firstDot >= 0
+                          ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                          : raw;
+                      setDelaySocketWingchunMs(cleaned);
+                      if (cleaned !== '' && !cleaned.endsWith('.')) {
+                        const parsed = Number.parseFloat(cleaned);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          schedulePatch({
+                            delaySocketWingchunMs: Math.round(parsed * 1000) / 1000,
+                          });
+                        }
                       }
-                    }
-                  }}
-                  onBlur={() => {
-                    if (focusedFieldRef.current === 'delaySocketMs') {
-                      focusedFieldRef.current = null;
-                    }
-                    const val = parseDecimalOrDefault(delaySocketMs, 10, 0);
-                    setDelaySocketMs(String(val));
-                    if (
-                      val !== (duelConfig.delaySocketMs ?? 10) ||
-                      'delaySocketMs' in debouncedPatchRef.current ||
-                      'delaySocketMs' in queuedPatchRef.current
-                    ) {
+                    }}
+                    onBlur={() => {
+                      if (focusedFieldRef.current === 'delaySocketWingchunMs') {
+                        focusedFieldRef.current = null;
+                      }
+                      const val = parseDecimalOrDefault(delaySocketWingchunMs, 10, 0);
+                      setDelaySocketWingchunMs(String(val));
+                      if (
+                        val !== (duelConfig.delaySocketWingchunMs ?? 10) ||
+                        'delaySocketWingchunMs' in debouncedPatchRef.current ||
+                        'delaySocketWingchunMs' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.delaySocketWingchunMs = Date.now();
+                        void patchConfig({ delaySocketWingchunMs: val });
+                      }
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  />
+                ) : (
+                  <input
+                    key="delay-socket-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={delaySocketMs}
+                    placeholder="10"
+                    onFocus={() => {
+                      focusedFieldRef.current = 'delaySocketMs';
+                    }}
+                    onChange={(e) => {
                       lastLocalEditAtRef.current.delaySocketMs = Date.now();
-                      void patchConfig({ delaySocketMs: val });
-                    }
-                  }}
-                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
-                />
+                      const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                      const firstDot = raw.indexOf('.');
+                      const cleaned =
+                        firstDot >= 0
+                          ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                          : raw;
+                      setDelaySocketMs(cleaned);
+                      if (cleaned !== '' && !cleaned.endsWith('.')) {
+                        const parsed = Number.parseFloat(cleaned);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          schedulePatch({ delaySocketMs: Math.round(parsed * 1000) / 1000 });
+                        }
+                      }
+                    }}
+                    onBlur={() => {
+                      if (focusedFieldRef.current === 'delaySocketMs') {
+                        focusedFieldRef.current = null;
+                      }
+                      const val = parseDecimalOrDefault(delaySocketMs, 10, 0);
+                      setDelaySocketMs(String(val));
+                      if (
+                        val !== (duelConfig.delaySocketMs ?? 10) ||
+                        'delaySocketMs' in debouncedPatchRef.current ||
+                        'delaySocketMs' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.delaySocketMs = Date.now();
+                        void patchConfig({ delaySocketMs: val });
+                      }
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  />
+                )}
               </div>
 
               <div className="col-span-2 flex flex-col justify-end">
                 <label className={`mb-1 block text-[9.5px] sm:text-[10px] font-bold leading-tight tracking-wide sm:tracking-wider uppercase ${theme.textMuted}`}>
                   {kickMethod === 'wingchun' ? 'DELAY WINGCHUN (MS)' : 'DELAY TARGET (MS)'}
                 </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={delayTargetMs}
-                  placeholder={kickMethod === 'wingchun' ? '2000' : '10'}
-                  onFocus={() => {
-                    focusedFieldRef.current = 'delayTargetMs';
-                  }}
-                  onChange={(e) => {
-                    lastLocalEditAtRef.current.delayTargetMs = Date.now();
-                    const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
-                    const firstDot = raw.indexOf('.');
-                    const cleaned =
-                      firstDot >= 0
-                        ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
-                        : raw;
-                    setDelayTargetMs(cleaned);
-                    if (cleaned !== '' && !cleaned.endsWith('.')) {
-                      const parsed = Number.parseFloat(cleaned);
-                      if (Number.isFinite(parsed) && parsed >= 0) {
-                        schedulePatch({ delayTargetMs: Math.round(parsed * 1000) / 1000 });
+                {kickMethod === 'wingchun' ? (
+                  <input
+                    key="delay-wingchun-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={delayWingchunMs}
+                    placeholder="2000"
+                    onFocus={() => {
+                      focusedFieldRef.current = 'delayWingchunMs';
+                    }}
+                    onChange={(e) => {
+                      lastLocalEditAtRef.current.delayWingchunMs = Date.now();
+                      const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                      const firstDot = raw.indexOf('.');
+                      const cleaned =
+                        firstDot >= 0
+                          ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                          : raw;
+                      setDelayWingchunMs(cleaned);
+                      if (cleaned !== '' && !cleaned.endsWith('.')) {
+                        const parsed = Number.parseFloat(cleaned);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          schedulePatch({ delayWingchunMs: Math.round(parsed * 1000) / 1000 });
+                        }
                       }
-                    }
-                  }}
-                  onBlur={() => {
-                    if (focusedFieldRef.current === 'delayTargetMs') {
-                      focusedFieldRef.current = null;
-                    }
-                    const fallbackDelay = kickMethod === 'wingchun' ? 2000 : 10;
-                    const val = parseDecimalOrDefault(delayTargetMs, fallbackDelay, 0);
-                    setDelayTargetMs(String(val));
-                    if (
-                      val !== (duelConfig.delayTargetMs ?? fallbackDelay) ||
-                      'delayTargetMs' in debouncedPatchRef.current ||
-                      'delayTargetMs' in queuedPatchRef.current
-                    ) {
+                    }}
+                    onBlur={() => {
+                      if (focusedFieldRef.current === 'delayWingchunMs') {
+                        focusedFieldRef.current = null;
+                      }
+                      const val = parseDecimalOrDefault(delayWingchunMs, 2000, 0);
+                      setDelayWingchunMs(String(val));
+                      if (
+                        val !== (duelConfig.delayWingchunMs ?? 2000) ||
+                        'delayWingchunMs' in debouncedPatchRef.current ||
+                        'delayWingchunMs' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.delayWingchunMs = Date.now();
+                        void patchConfig({ delayWingchunMs: val });
+                      }
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  />
+                ) : (
+                  <input
+                    key="delay-target-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={delayTargetMs}
+                    placeholder="10"
+                    onFocus={() => {
+                      focusedFieldRef.current = 'delayTargetMs';
+                    }}
+                    onChange={(e) => {
                       lastLocalEditAtRef.current.delayTargetMs = Date.now();
-                      void patchConfig({ delayTargetMs: val });
-                    }
-                  }}
-                  className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
-                />
+                      const raw = e.target.value.replace(',', '.').replace(/[^0-9.]/g, '');
+                      const firstDot = raw.indexOf('.');
+                      const cleaned =
+                        firstDot >= 0
+                          ? raw.slice(0, firstDot + 1) + raw.slice(firstDot + 1).replace(/\./g, '')
+                          : raw;
+                      setDelayTargetMs(cleaned);
+                      if (cleaned !== '' && !cleaned.endsWith('.')) {
+                        const parsed = Number.parseFloat(cleaned);
+                        if (Number.isFinite(parsed) && parsed >= 0) {
+                          schedulePatch({ delayTargetMs: Math.round(parsed * 1000) / 1000 });
+                        }
+                      }
+                    }}
+                    onBlur={() => {
+                      if (focusedFieldRef.current === 'delayTargetMs') {
+                        focusedFieldRef.current = null;
+                      }
+                      const val = parseDecimalOrDefault(delayTargetMs, 10, 0);
+                      setDelayTargetMs(String(val));
+                      if (
+                        val !== (duelConfig.delayTargetMs ?? 10) ||
+                        'delayTargetMs' in debouncedPatchRef.current ||
+                        'delayTargetMs' in queuedPatchRef.current
+                      ) {
+                        lastLocalEditAtRef.current.delayTargetMs = Date.now();
+                        void patchConfig({ delayTargetMs: val });
+                      }
+                    }}
+                    className={`w-full rounded-xl border px-2.5 sm:px-3 py-2 text-sm font-mono tabular-nums focus:outline-none ${theme.inputBg} ${theme.inputBorder}`}
+                  />
+                )}
               </div>
 
               <div className="col-span-2 flex flex-col justify-end">
@@ -2509,22 +2648,44 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
         const applyRecommendedSettings = async () => {
           if (!rec) return;
           const now = Date.now();
+          const recIsWingchun =
+            (rec.kickMethod ?? report?.usedConfig.kickMethod ?? kickMethod) === 'wingchun';
           lastLocalEditAtRef.current.timerKickAllMs = now;
-          lastLocalEditAtRef.current.delaySocketMs = now;
-          lastLocalEditAtRef.current.delayTargetMs = now;
           setTimerKickAllMs(String(rec.timerKickAllMs));
-          setDelaySocketMs(String(rec.delaySocketMs));
-          setDelayTargetMs(String(rec.delayTargetMs));
-          await patchConfig({
-            timerKickAllMs: rec.timerKickAllMs,
-            delaySocketMs: rec.delaySocketMs,
-            delayTargetMs: rec.delayTargetMs,
-          });
-          setAnalysOpen(false);
-          onNotify(
-            'success',
-            `Rekomendasi Analys diterapkan (KickAll ${rec.timerKickAllMs}ms · Sock ${rec.delaySocketMs}ms · ${(rec.kickMethod ?? kickMethod) === 'wingchun' ? 'Wingchun' : 'Target'} ${rec.delayTargetMs}ms).`
-          );
+          if (recIsWingchun) {
+            const nextSockWingchun =
+              rec.delaySocketWingchunMs ?? (duelConfig.delaySocketWingchunMs ?? 10);
+            const nextWingchun = rec.delayWingchunMs ?? (duelConfig.delayWingchunMs ?? 2000);
+            lastLocalEditAtRef.current.delaySocketWingchunMs = now;
+            lastLocalEditAtRef.current.delayWingchunMs = now;
+            setDelaySocketWingchunMs(String(nextSockWingchun));
+            setDelayWingchunMs(String(nextWingchun));
+            await patchConfig({
+              timerKickAllMs: rec.timerKickAllMs,
+              delaySocketWingchunMs: nextSockWingchun,
+              delayWingchunMs: nextWingchun,
+            });
+            setAnalysOpen(false);
+            onNotify(
+              'success',
+              `Rekomendasi Analys diterapkan (KickAll ${rec.timerKickAllMs}ms · Sock ${nextSockWingchun}ms · Wingchun ${nextWingchun}ms).`
+            );
+          } else {
+            lastLocalEditAtRef.current.delaySocketMs = now;
+            lastLocalEditAtRef.current.delayTargetMs = now;
+            setDelaySocketMs(String(rec.delaySocketMs));
+            setDelayTargetMs(String(rec.delayTargetMs));
+            await patchConfig({
+              timerKickAllMs: rec.timerKickAllMs,
+              delaySocketMs: rec.delaySocketMs,
+              delayTargetMs: rec.delayTargetMs,
+            });
+            setAnalysOpen(false);
+            onNotify(
+              'success',
+              `Rekomendasi Analys diterapkan (KickAll ${rec.timerKickAllMs}ms · Sock ${rec.delaySocketMs}ms · Target ${rec.delayTargetMs}ms).`
+            );
+          }
         };
 
         return (
@@ -2754,8 +2915,22 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                           ? Math.round((usedLoop1 - recLoop1) * 10) / 10
                           : 0;
                       const timerChanged = rec.timerKickAllMs !== report.usedConfig.timerKickAllMs;
-                      const sockChanged = rec.delaySocketMs !== report.usedConfig.delaySocketMs;
-                      const targetChanged = rec.delayTargetMs !== report.usedConfig.delayTargetMs;
+                      const recIsWingchun =
+                        (rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'wingchun';
+                      const usedSockVal = recIsWingchun
+                        ? (report.usedConfig.delaySocketWingchunMs ?? duelConfig.delaySocketWingchunMs ?? 10)
+                        : report.usedConfig.delaySocketMs;
+                      const recSockVal = recIsWingchun
+                        ? (rec.delaySocketWingchunMs ?? usedSockVal)
+                        : rec.delaySocketMs;
+                      const sockChanged = recSockVal !== usedSockVal;
+                      const usedDelayVal = recIsWingchun
+                        ? (report.usedConfig.delayWingchunMs ?? duelConfig.delayWingchunMs ?? 2000)
+                        : report.usedConfig.delayTargetMs;
+                      const recDelayVal = recIsWingchun
+                        ? (rec.delayWingchunMs ?? usedDelayVal)
+                        : rec.delayTargetMs;
+                      const targetChanged = recDelayVal !== usedDelayVal;
                       const expectedArrival =
                         rec.expectedPostZeroArrivalMs ??
                         (typeof rec.minRttMs === 'number' && rec.minRttMs > 0
@@ -2863,11 +3038,11 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                               <div className="mt-1 flex items-baseline gap-1.5 text-xs">
                                 {sockChanged && (
                                   <span className="opacity-60 line-through">
-                                    {report.usedConfig.delaySocketMs}ms
+                                    {usedSockVal}ms
                                   </span>
                                 )}
                                 <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                                  {rec.delaySocketMs}ms
+                                  {recSockVal}ms
                                 </span>
                                 {!sockChanged && (
                                   <span className={`text-[9px] uppercase ${theme.textMuted}`}>Optimal</span>
@@ -2876,18 +3051,16 @@ export const DuelView: React.FC<DuelViewProps> = React.memo(({
                             </div>
                             <div className={`rounded-lg border p-2.5 ${theme.cardBg} ${theme.cardBorder}`}>
                               <div className={`text-[9px] font-bold uppercase ${theme.textMuted}`}>
-                                {(rec.kickMethod ?? report.usedConfig.kickMethod ?? kickMethod) === 'wingchun'
-                                  ? 'DELAY WINGCHUN'
-                                  : 'DELAY TARGET'}
+                                {recIsWingchun ? 'DELAY WINGCHUN' : 'DELAY TARGET'}
                               </div>
                               <div className="mt-1 flex items-baseline gap-1.5 text-xs">
                                 {targetChanged && (
                                   <span className="opacity-60 line-through">
-                                    {report.usedConfig.delayTargetMs}ms
+                                    {usedDelayVal}ms
                                   </span>
                                 )}
                                 <span className={`font-bold ${theme.isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
-                                  {rec.delayTargetMs}ms
+                                  {recDelayVal}ms
                                 </span>
                                 {!targetChanged && (
                                   <span className={`text-[9px] uppercase ${theme.textMuted}`}>Optimal</span>

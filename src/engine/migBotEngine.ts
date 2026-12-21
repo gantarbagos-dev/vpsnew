@@ -435,7 +435,9 @@ export class MigBotEngine {
     timerKickAllMs: 850,
     kickLimit: KICK_RATE_LIMIT_DEFAULT,
     delaySocketMs: 10,
-    delayTargetMs: 2000,
+    delaySocketWingchunMs: 10,
+    delayTargetMs: 10,
+    delayWingchunMs: 2000,
     loopCount: 50,
     autoLoop: true,
     targetOrder: 'ascending',
@@ -622,7 +624,9 @@ export class MigBotEngine {
       timerKickAllMs: number;
       kickLimit: number;
       delaySocketMs: number;
+      delaySocketWingchunMs?: number;
       delayTargetMs: number;
+      delayWingchunMs?: number;
       loopCount: number;
       autoLoop?: boolean;
       kickMethod?: KickMethod;
@@ -1049,7 +1053,9 @@ export class MigBotEngine {
         timerKickAllMs: Math.max(0, this.duelConfig.timerKickAllMs || 0),
         kickLimit: this.getEffectiveKickLimit(),
         delaySocketMs: Math.max(0, this.duelConfig.delaySocketMs || 0),
+        delaySocketWingchunMs: Math.max(0, this.duelConfig.delaySocketWingchunMs ?? 10),
         delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
+        delayWingchunMs: Math.max(0, this.duelConfig.delayWingchunMs ?? 2000),
         loopCount: Math.max(1, this.duelConfig.loopCount || 1),
         autoLoop: this.duelConfig.kickMethod === 'wingchun' || this.duelConfig.autoLoop === true,
         kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun',
@@ -1445,13 +1451,22 @@ export class MigBotEngine {
       outcome = 'draw';
     }
 
-    const currTimer = Math.max(0, Math.round(session.usedConfig.timerKickAllMs));
-    const currSock = Math.max(0, session.usedConfig.delaySocketMs);
-    const currTarget = Math.max(0, session.usedConfig.delayTargetMs);
     const kickMethod: KickMethod =
       (session.usedConfig.kickMethod ?? this.duelConfig.kickMethod) === 'rotary'
         ? 'rotary'
         : 'wingchun';
+    const currTimer = Math.max(0, Math.round(session.usedConfig.timerKickAllMs));
+    const currSockRotary = Math.max(0, session.usedConfig.delaySocketMs);
+    const currSockWingchun = Math.max(
+      0,
+      session.usedConfig.delaySocketWingchunMs ?? this.duelConfig.delaySocketWingchunMs ?? 10
+    );
+    const currSock = kickMethod === 'rotary' ? currSockRotary : currSockWingchun;
+    const currTarget = Math.max(0, session.usedConfig.delayTargetMs);
+    const currWingchun = Math.max(
+      0,
+      session.usedConfig.delayWingchunMs ?? this.duelConfig.delayWingchunMs ?? 2000
+    );
     const socketApplyEvery = Math.max(
       1,
       Math.min(
@@ -1553,10 +1568,10 @@ export class MigBotEngine {
 
     const rotaryModeDesc = isRotary
       ? `Mode Rotary (/${socketApplyEvery} socket · /${targetApplyEvery} target · ${readySockets} socket aktif)`
-      : `Mode Wingchun (${readySockets} socket → 1:1 target · Delay Wingchun ${currTarget}ms)`;
+      : `Mode Wingchun (${readySockets} socket → 1:1 target · Delay Wingchun ${currWingchun}ms)`;
 
-    // 1. Optimasi DELAY SOCKET & DELAY TARGET supaya SELALU lebih bagus / lebih cepat dari set yang dipakai
-    // (tidak memaksa memperlambat ke safeBalancedSockMs jika burst aman / 0 limit rejection)
+    // 1. Optimasi DELAY SOCKET & DELAY TARGET (khusus Rotary) supaya SELALU lebih bagus / lebih cepat
+    // (Delay Wingchun independen dan tidak mempengaruhi Delay Target)
     if (rateLimitRejections > 0 || failRatio >= 0.25) {
       const backoffFloor = Math.max(strictFloorMs, safeFastSockMs, isRotary ? 0.3 : 0.8);
       const backoffBase = Math.max(
@@ -1564,23 +1579,31 @@ export class MigBotEngine {
         currSock >= safeFastSockMs ? currSock * 1.15 : backoffFloor * 1.2
       );
       recSock = this.ceilTenths(Math.min(45, Math.max(backoffFloor, backoffBase)));
-      recTarget = this.ceilTenths(
-        Math.min(50, Math.max(recSock * 1.15, currTarget >= recSock ? currTarget * 1.1 : recSock * 1.15))
-      );
+      recTarget = isRotary
+        ? this.ceilTenths(
+            Math.min(50, Math.max(recSock * 1.15, currTarget >= recSock ? currTarget * 1.1 : recSock * 1.15))
+          )
+        : currTarget;
       reasons.push(
-        `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop; naikkan jeda ke ${recSock}/${recTarget} ms agar bebas reject.`
+        isRotary
+          ? `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop; naikkan jeda ke ${recSock}/${recTarget} ms agar bebas reject.`
+          : `Terdeteksi penolakan server (${rateLimitRejections > 0 ? `${rateLimitRejections} rate-limit` : `${jobsFailed}/${totalJobs} gagal`}) pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop; naikkan DELAY SOCKET ke ${recSock} ms agar bebas reject.`
       );
     } else if (fitsInSingleBurst) {
       // Total vote per socket <= safeMicroBurstCap (limit /500ms): seluruh duel muat di 1 burst instan, bebas limit!
       recSock = 0;
-      recTarget = 0;
-      if (currSock > 0 || currTarget > 0) {
+      recTarget = isRotary ? 0 : currTarget;
+      if (isRotary ? currSock > 0 || currTarget > 0 : currSock > 0) {
         reasons.push(
-          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: pangkas DELAY SOCKET (${currSock}→0 ms) & ${isRotary ? 'DELAY TARGET' : 'DELAY WINGCHUN'} (${currTarget}→0 ms) agar Loop 1 tembak instan.`
+          isRotary
+            ? `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: pangkas DELAY SOCKET (${currSock}→0 ms) & DELAY TARGET (${currTarget}→0 ms) agar Loop 1 tembak instan.`
+            : `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: pangkas DELAY SOCKET (${currSock}→0 ms) agar Loop 1 tembak instan.`
         );
       } else {
         reasons.push(
-          `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: jeda 0/0 ms sudah kecepatan maksimal bebas limit.`
+          isRotary
+            ? `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: jeda 0/0 ms sudah kecepatan maksimal bebas limit.`
+            : `Total ${totalKicksPerSocket} kick/socket <= limit ${kickLimitUsed}/500ms: DELAY SOCKET 0 ms sudah kecepatan maksimal bebas limit.`
         );
       }
     } else if (rateLimitWaitsCount === 0) {
@@ -1591,15 +1614,21 @@ export class MigBotEngine {
         } else {
           recSock = trimFasterDelay(currSock, currSock > safeFastSockMs ? 0.55 : 0.45);
         }
-        recTarget =
-          currTarget > recSock * 1.5 && safeFastSockMs > 0 && recSock >= safeFastSockMs
-            ? this.ceilTenths(Math.max(recSock, recSock * 1.04))
-            : trimFasterDelay(currTarget, 0.45);
-        if (recTarget < recSock && currTarget >= currSock && recSock > 0) {
-          recTarget = recSock;
+        if (isRotary) {
+          recTarget =
+            currTarget > recSock * 1.5 && safeFastSockMs > 0 && recSock >= safeFastSockMs
+              ? this.ceilTenths(Math.max(recSock, recSock * 1.04))
+              : trimFasterDelay(currTarget, 0.45);
+          if (recTarget < recSock && currTarget >= currSock && recSock > 0) {
+            recTarget = recSock;
+          }
+        } else {
+          recTarget = currTarget;
         }
         reasons.push(
-          `0x limit pause pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop: percepat jeda (${currSock}/${currTarget} → ${recSock}/${recTarget} ms) supaya Loop 1 lebih unggul sebelum lawan menembak.`
+          isRotary
+            ? `0x limit pause pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop: percepat jeda (${currSock}/${currTarget} → ${recSock}/${recTarget} ms) supaya Loop 1 lebih unggul sebelum lawan menembak.`
+            : `0x limit pause pada ${loopsExecuted}/${isAutoLoop ? 'AUTO' : totalLoopsConfigured} loop: percepat DELAY SOCKET (${currSock} → ${recSock} ms) supaya Loop 1 lebih unggul sebelum lawan menembak.`
         );
       } else if (outcome === 'win') {
         if (currSock > safeBalancedSockMs) {
@@ -1609,37 +1638,56 @@ export class MigBotEngine {
         } else {
           recSock = currSock;
         }
-        if (currTarget > Math.max(recSock * 1.3, safeBalancedSockMs)) {
-          recTarget = this.ceilTenths(Math.max(recSock, currTarget * 0.75));
-        } else if (currTarget > 0.4) {
-          recTarget = this.roundTenths(Math.max(recSock, currTarget * 0.8));
+        if (isRotary) {
+          if (currTarget > Math.max(recSock * 1.3, safeBalancedSockMs)) {
+            recTarget = this.ceilTenths(Math.max(recSock, currTarget * 0.75));
+          } else if (currTarget > 0.4) {
+            recTarget = this.roundTenths(Math.max(recSock, currTarget * 0.8));
+          } else {
+            recTarget = currTarget;
+          }
+          reasons.push(
+            recSock < currSock || recTarget < currTarget
+              ? `Skuad menang bersih tanpa limit pause; rapatkan jeda (${currSock}/${currTarget} → ${recSock}/${recTarget} ms) untuk Loop 1 lebih kencang.`
+              : `Skuad menang bersih dengan jeda cepat (${recSock}/${recTarget} ms, Rotary); pertahankan jeda optimal ini.`
+          );
         } else {
           recTarget = currTarget;
+          reasons.push(
+            recSock < currSock
+              ? `Skuad menang bersih tanpa limit pause; rapatkan DELAY SOCKET (${currSock} → ${recSock} ms) untuk Loop 1 lebih kencang.`
+              : `Skuad menang bersih dengan DELAY SOCKET cepat (${recSock} ms, Wingchun); pertahankan jeda optimal ini.`
+          );
         }
-        reasons.push(
-          recSock < currSock || recTarget < currTarget
-            ? `Skuad menang bersih tanpa limit pause; rapatkan jeda (${currSock}/${currTarget} → ${recSock}/${recTarget} ms) untuk Loop 1 lebih kencang.`
-            : `Skuad menang bersih dengan jeda cepat (${recSock}/${recTarget} ms, ${isRotary ? 'Rotary' : 'Wingchun'}); pertahankan jeda optimal ini.`
-        );
       } else {
         recSock = currSock > 0 ? Math.min(currSock, safeFastSockMs) : 0;
-        recTarget = currTarget > 0 ? Math.min(currTarget, this.ceilTenths(Math.max(recSock, recSock * 1.05))) : 0;
+        recTarget = isRotary
+          ? (currTarget > 0 ? Math.min(currTarget, this.ceilTenths(Math.max(recSock, recSock * 1.05))) : 0)
+          : currTarget;
         reasons.push(
-          `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/500ms.`
+          isRotary
+            ? `Optimasi ${rotaryModeDesc}: jeda ${recSock}/${recTarget} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/500ms.`
+            : `Optimasi ${rotaryModeDesc}: DELAY SOCKET ${recSock} ms seimbang untuk burst awal (${firstBurstLoops} loop) & laju <= ${kickLimitUsed}/500ms.`
         );
       }
     } else if (enemyStruckFirst || outcome === 'loss') {
       // Kena limit pause di loop lanjutan, tapi kalah di kick #1 -> jangan memperlambat Loop 1!
       recSock = currSock > safeFastSockMs ? safeFastSockMs : trimFasterDelay(currSock, 0.6);
-      recTarget = currTarget > safeFastSockMs ? this.ceilTenths(Math.max(recSock, recSock * 1.05)) : trimFasterDelay(currTarget, 0.6);
+      recTarget = isRotary
+        ? (currTarget > safeFastSockMs ? this.ceilTenths(Math.max(recSock, recSock * 1.05)) : trimFasterDelay(currTarget, 0.6))
+        : currTarget;
       reasons.push(
-        `Kalah di kick awal walau sempat pause di loop lanjutan (${rateLimitWaitsCount}x): jaga jeda burst cepat ${recSock}/${recTarget} ms (maks ${firstBurstVotes} vote awal tetap instan bebas pause).`
+        isRotary
+          ? `Kalah di kick awal walau sempat pause di loop lanjutan (${rateLimitWaitsCount}x): jaga jeda burst cepat ${recSock}/${recTarget} ms (maks ${firstBurstVotes} vote awal tetap instan bebas pause).`
+          : `Kalah di kick awal walau sempat pause di loop lanjutan (${rateLimitWaitsCount}x): jaga DELAY SOCKET burst cepat ${recSock} ms (maks ${firstBurstVotes} vote awal tetap instan bebas pause).`
       );
     } else {
       recSock = currSock > safeFastSockMs ? safeFastSockMs : Math.min(safeBalancedSockMs, Math.max(currSock, safeFastSockMs));
-      recTarget = this.ceilTenths(Math.max(recSock, recSock * 1.05));
+      recTarget = isRotary ? this.ceilTenths(Math.max(recSock, recSock * 1.05)) : currTarget;
       reasons.push(
-        `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): haluskan jeda ke ${recSock}/${recTarget} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/500ms.`
+        isRotary
+          ? `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): haluskan jeda ke ${recSock}/${recTarget} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/500ms.`
+          : `Terjadi ${rateLimitWaitsCount}x limit pause (${rateLimitTotalWaitMs}ms): haluskan DELAY SOCKET ke ${recSock} ms agar aliran tembak stabil di bawah ${kickLimitUsed}/500ms.`
       );
     }
 
@@ -2026,8 +2074,10 @@ export class MigBotEngine {
     }
 
     return {
-      delaySocketMs: recSock,
-      delayTargetMs: recTarget,
+      delaySocketMs: isRotary ? recSock : currSockRotary,
+      delaySocketWingchunMs: isRotary ? currSockWingchun : recSock,
+      delayTargetMs: isRotary ? recTarget : currTarget,
+      delayWingchunMs: currWingchun,
       timerKickAllMs: recTimer,
       expectedPostZeroArrivalMs,
       usedExpectedPostZeroArrivalMs,
@@ -2127,7 +2177,9 @@ export class MigBotEngine {
       this.lastObservedWakeupLagMs ?? '',
       this.duelConfig.kickMethod ?? '',
       this.duelConfig.delaySocketMs,
+      this.duelConfig.delaySocketWingchunMs ?? 10,
       this.duelConfig.delayTargetMs,
+      this.duelConfig.delayWingchunMs ?? 2000,
       this.duelConfig.timerKickAllMs,
       this.duelConfig.kickLimit,
       this.duelConfig.socketDelayApply,
@@ -6320,7 +6372,7 @@ export class MigBotEngine {
     }
     this.wingchunTriggeredKeys.set(dedupeKey, nowWall);
 
-    const delayWingchunMs = Math.max(0, Number(this.duelConfig.delayTargetMs) || 0);
+    const delayWingchunMs = Math.max(0, Number(this.duelConfig.delayWingchunMs ?? 2000) || 0);
 
     const fireAllSockets = () => {
       if (this.duelConfig.kickMethod !== 'wingchun') return;
@@ -6688,7 +6740,9 @@ export class MigBotEngine {
       timerKickAllMs: Math.max(0, this.duelConfig.timerKickAllMs || 0),
       kickLimit: limit,
       delaySocketMs: Math.max(0, this.duelConfig.delaySocketMs || 0),
+      delaySocketWingchunMs: Math.max(0, this.duelConfig.delaySocketWingchunMs ?? 10),
       delayTargetMs: Math.max(0, this.duelConfig.delayTargetMs || 0),
+      delayWingchunMs: Math.max(0, this.duelConfig.delayWingchunMs ?? 2000),
       loopCount: configuredLoopCount,
       autoLoop: isAutoLoop,
       kickMethod: this.duelConfig.kickMethod === 'rotary' ? 'rotary' : 'wingchun',
@@ -6811,6 +6865,7 @@ export class MigBotEngine {
       const socketApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.socketDelayApply || 1)));
       const targetApplyEvery = Math.max(1, Math.min(5, Math.floor(cfg.targetDelayApply || 1)));
       const sockDelay = Math.max(0, cfg.delaySocketMs || 0);
+      const wingchunSockDelay = Math.max(0, cfg.delaySocketWingchunMs ?? 10);
       const targetDelay = Math.max(0, cfg.delayTargetMs || 0);
       const isAutoLoop = cfg.autoLoop === true || totalLoops >= AUTO_LOOP_SAFETY_MAX;
       const loopStartPerfMs = getPerfNow();
@@ -6934,8 +6989,8 @@ export class MigBotEngine {
             const hasMoreSocketsInLoop = sIdx + 1 < readyBots.length;
             const hasMoreLoops =
               loop < totalLoops && validTargets.some((cand) => this.isKickableTarget(cand));
-            if ((hasMoreSocketsInLoop || hasMoreLoops) && sockDelay > 0) {
-              nextFirePerfMs += sockDelay;
+            if ((hasMoreSocketsInLoop || hasMoreLoops) && wingchunSockDelay > 0) {
+              nextFirePerfMs += wingchunSockDelay;
             }
           }
 
@@ -7655,10 +7710,30 @@ export class MigBotEngine {
         changed = true;
       }
     }
+    if (
+      typeof partial.delaySocketWingchunMs === 'number' &&
+      Number.isFinite(partial.delaySocketWingchunMs)
+    ) {
+      const nextDelay = Math.max(
+        0,
+        Math.min(10_000, Math.round(partial.delaySocketWingchunMs * 1000) / 1000)
+      );
+      if (this.duelConfig.delaySocketWingchunMs !== nextDelay) {
+        this.duelConfig.delaySocketWingchunMs = nextDelay;
+        changed = true;
+      }
+    }
     if (typeof partial.delayTargetMs === 'number' && Number.isFinite(partial.delayTargetMs)) {
       const nextDelay = Math.max(0, Math.min(10_000, Math.round(partial.delayTargetMs * 1000) / 1000));
       if (this.duelConfig.delayTargetMs !== nextDelay) {
         this.duelConfig.delayTargetMs = nextDelay;
+        changed = true;
+      }
+    }
+    if (typeof partial.delayWingchunMs === 'number' && Number.isFinite(partial.delayWingchunMs)) {
+      const nextDelay = Math.max(0, Math.min(10_000, Math.round(partial.delayWingchunMs * 1000) / 1000));
+      if (this.duelConfig.delayWingchunMs !== nextDelay) {
+        this.duelConfig.delayWingchunMs = nextDelay;
         changed = true;
       }
     }
